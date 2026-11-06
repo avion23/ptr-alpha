@@ -1,0 +1,64 @@
+from datetime import date
+
+import pandas as pd
+import pytest
+from typer.testing import CliRunner
+
+from analyzer import cli
+from analyzer.persistence.database import Database
+
+
+@pytest.mark.parametrize("rule,variant", [("oldtool-july", "july"), ("oldtool-august", "august")])
+@pytest.mark.parametrize("outcome", [5.0, -5.0])
+def test_recommend_legacy_rules_use_disclosure_labels_and_positive_filter(tmp_path, monkeypatch, rule, variant, outcome):
+    with Database(tmp_path / "congress.duckdb"):
+        pass
+    people = [{"id": person, "name": {"last": person}} for person in ("A", "B", "C")]
+    purchases = pd.DataFrame([
+        {"person_id": person, "ticker": "EX", "disclosure_date": pd.Timestamp("2026-08-31"),
+         "amount_midpoint": 5000, "owner_code": "SP"}
+        for person in ("A", "B", "C")
+    ])
+    track = pd.DataFrame([
+        {"person_id": person, "ticker": "HIST", "disclosure_date": pd.Timestamp("2026-01-02"),
+         "outcome": outcome, "outcome_available_date": pd.Timestamp("2026-04-02"),
+         "window_complete": True, "entry_price": 10.0}
+        for person in ("A", "B", "C")
+    ])
+    seen = []
+
+    def inputs(db, roster, canonical_date, as_of, selected_variant):
+        seen.append((roster, canonical_date, as_of, selected_variant))
+        return purchases, track, {"variant": selected_variant, "counts": {"eligible_purchases": 3}}
+
+    def no_q1(*_):
+        raise AssertionError("legacy recommendation must not substitute Q1 member scores")
+
+    monkeypatch.setattr("analyzer.member_score_data.load_roster", lambda *_: (people, "synthetic roster"))
+    monkeypatch.setattr("analyzer.oldtool_data.load_oldtool_inputs", inputs)
+    monkeypatch.setattr(cli, "_load_member_score_inputs", no_q1)
+    result = CliRunner().invoke(cli.app, [
+        "recommend", "--rule", rule, "--as-of", "2026-08-31", "--canonical-date", "2026-09-01",
+        "--data-dir", str(tmp_path),
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [(people, date(2026, 9, 1), pd.Timestamp("2026-08-31"), variant)]
+    assert "first close on or after disclosure, not Q1" in result.output
+    assert "Bioguide identity" in result.output
+    assert "positive raw scores only" in result.output
+    if outcome > 0:
+        assert "signal_score_raw" in result.output
+        assert "EX" in result.output
+    else:
+        assert "No positive-scoring ticker" in result.output
+        assert "signal_score_raw" not in result.output
+    assert not (tmp_path / "congress.duckdb.snapshots").exists()
+
+
+def test_recommend_rejects_unknown_rule_without_opening_data(tmp_path):
+    result = CliRunner().invoke(cli.app, [
+        "recommend", "--rule", "unknown", "--as-of", "2026-08-31", "--data-dir", str(tmp_path),
+    ])
+    assert result.exit_code == 2
+    assert not (tmp_path / "congress.duckdb").exists()

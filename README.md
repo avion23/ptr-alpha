@@ -1,8 +1,6 @@
 # PTR Alpha
 
-PTR Alpha analyzes **public congressional financial disclosures**. It ingests official House and Senate records, normalizes disclosed transactions, joins market prices for retrospective analysis, and evaluates a simple public-time trading rule without using information that was private at the decision time.
-
-The production recommendation rule is deliberately small: **recent distinct congressional buyers of the same public equity**. Member-performance models are descriptive research tools, not deployment gates.
+PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. Its research recommendation signal sums the posterior edges of members with active purchases. It is not a claim that any member used inside information or that a recommendation will be profitable.
 
 ## What the project is for
 
@@ -15,10 +13,10 @@ private transaction date ---- filing delay ----> public disclosure date t
 
 PTR Alpha asks two separate questions:
 
-1. **What is publicly actionable now?** Find recent public-equity purchases disclosed by multiple distinct members.
-2. **What happened historically?** Measure executable next-session returns, SPY-relative outcomes, member-level descriptive statistics, portfolio behavior, and statistical validation.
+1. **Does a member's own past purchase outcome carry forward?** Q1 measures excess return from the transaction date. The member score is a walk-forward posterior over those outcomes.
+2. **What might a follower have earned after disclosure?** Q2 starts after the filing becomes public. It is a separate public-time outcome, not the member's informedness score or a verified portfolio profit.
 
-The system must never backdate knowledge to the private transaction date.
+The stock signal combines member scores for purchases active at a public decision date. The system must never backdate information: each score may use only disclosures and outcome windows that had matured before the scored decision time.
 
 ## Project parts
 
@@ -28,17 +26,18 @@ The system must never backdate knowledge to the private transaction date.
 | `src/analyzer/senate_efd.py` | Official Senate eFD ingestion |
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
 | `src/analyzer/persistence/` | DuckDB database facade and repositories for canonical views, generations, provenance, prices, and parse reports |
-| `src/analyzer/member_ranking/buyer_scoring.py` | Shared public-equity candidate universe and distinct-buyer scorer for live analysis and replay |
+| `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
+| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and the retained distinct-buyer analysis path |
 | `src/analyzer/setups.py`, `actors.py`, `positions.py` | Separate actor-weighted setup ranking with holdings, event, and price gates |
 | `src/analyzer/decision_snapshot.py` | Content-addressed decision receipts and append-only publication ledger |
-| `src/analyzer/member_ranking/` | Descriptive member statistics and historical diagnostic scorers |
+| `src/analyzer/member_ranking/` | Retained descriptive member rankings and historical diagnostic scorers |
 | `src/analyzer/signals/` | Historical forward-return label construction and signal reports |
 | `src/analyzer/backtest/` | Point-in-time recommendation replay and fixed-horizon evaluation |
 | `src/analyzer/portfolio/` | `equal_slot.py`: integer-share, exact-session CLI evaluation; `simulation.py`: independent fractional weighted-target Kelly research (not deployment policy) |
 | `src/analyzer/capitol_trades.py` | Capitol Trades reconciliation input; not an official canonical source |
 | `scripts/` | Audits, reparsing, OCR, staging, reconciliation, refresh, and operational tools |
 | `tests/` | Unit, integration, parser, database, replay, and CLI checks |
-| `docs/` | Current architecture/parsing docs plus explicitly historical audit/review evidence |
+| `docs/` | Architecture, scoring, parsing, and operational documentation |
 
 ## Data model
 
@@ -56,91 +55,67 @@ The canonical DuckDB contains several kinds of data:
 | Derived research data | forward returns, SPY alpha, member rankings, backtests, portfolio results, validation artifacts |
 | OCR cache | optional validated Gemini OCR responses for unresolved House PDFs |
 
-`canonical_transactions` exposes the active complete House generation plus canonical non-House sources. Normal reads exclude rows whose transaction date is after their disclosure date because those are usually OCR/date-order errors.
+`canonical_transactions` exposes accepted rows from the active House generation plus canonical non-House sources. Normal reads exclude rows whose transaction date is after their disclosure date because those are usually OCR/date-order errors.
 
 Capitol Trades is useful for **reconciliation**, but `fetch-capitol` does not write canonical transactions. Official House and Senate sources remain authoritative and are stored together in the selected canonical DuckDB; `source` and `chamber` keep their refresh boundaries separate. Read-only analysis does not union sibling legacy databases automatically, so an older `data/senate/congress.duckdb` must be refreshed/ingested into the selected `--data-dir` before that selected database can be treated as unified.
 
-## How a stock is evaluated now
+## Member score and stock recommendation
 
-The live scorer provenance is `identity_free_distinct_buyer_count_v2`.
+`member-score` estimates a member's edge from **Q1**, the excess return of that member's own purchases, measured from the first market-session close on or after the transaction date through the last close on or before transaction date + 90 calendar days. Stock and SPY use the same dates and adjusted closes.
 
-For an `as_of` date:
+The model partially pools each member's matured Q1 observations under a normal-normal prior. A unit is a member/ticker/calendar-quarter group; its episodes must have been disclosed and their Q1 outcome windows must have closed before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the amount of history. This is a statistical estimate, not a causal finding that the member trades on inside information.
 
-1. Read disclosures in `[as_of - days_back, as_of]`.
-2. Keep purchases only.
-3. Keep normalized stocks; reject explicit options/funds/bonds/private assets and quarantined ticker artifacts.
-4. Trust ordinary ticker identity only when it comes from canonical official-source provenance or an explicit resolver mapping. Reused symbols are date-gated so a filing cannot borrow another security's historical prices; for listing gates, the public disclosure date controls eligibility.
-5. Canonicalize member names and count **distinct buyers** per ticker.
-6. Require at least `min_buyers`.
-7. Set
+For `recommend --as-of t`, a purchase is active when it was disclosed by `t` and `t` is no later than 90 days after its transaction date. The stock edge is
 
 ```text
-signal_score = number_of_distinct_recent_buyers
+edge = A (m - mu)
 ```
 
-8. Sort by score descending, then ticker ascending for deterministic ties.
+where `A` marks active member-stock purchases and `m` is the member posterior mean. `recommend` ranks by this summed edge and reports uncertainty plus entry/current price references. The price references are informational; the entry-price rule is undecided. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
 
-There is no hidden member-skill multiplier, trade-size multiplier, owner multiplier, crash-hazard model, price-history requirement, or second exponential-recency coefficient in the production score.
+### Retained legacy analysis
 
-### Delayed filings
+`analyze --mode ranks` and `analyze --mode tickers` remain available in the current CLI. They are separate legacy analyses, not aliases for `member-score` or the Bayesian `recommend` signal. The historical old-tool ranking rule has not yet been ported into `recommend`; keep `analyze` and its old ranking paths until the `recommend_oldtool_rule` work item is completed and verified. Both the July and August old-list variants must be preserved during that work because their training windows differ. The port has no CLI flag yet; add future command examples only after the implementation exists in the merged CLI.
 
-A delayed filing is still actionable when it becomes public. The score uses **disclosure time**, not the private trade date. A lucrative old trade disclosed today therefore enters today's candidate window; filing delay does not separately penalize or reject it.
-
-The hard limitation is freshness of the local disclosure database. If the most recent stored disclosure is old, the program warns that the data must be refreshed.
-
-## How a member is evaluated
-
-Member ranking is **descriptive research**, not the live trading rule.
-
-For completed purchase episodes at a chosen horizon, PTR Alpha reports:
-
-- number of purchase episodes;
-- mean endpoint stock return;
-- mean SPY return on identical support;
-- mean endpoint SPY alpha;
-- observed positive-return and positive-alpha rates;
-- an empirical normal-normal partially pooled alpha estimate;
-- posterior standard deviation and shrinkage.
-
-An episode is one member/ticker/disclosure-date/horizon purchase event; duplicate rows for the same public event collapse without trade-size weighting. The ranking is sorted by `shrunk_alpha_pct`, then member name for deterministic ties.
-
-This member model is not causal. Committee membership, information access, sector exposure, market regime, ticker concentration, and disclosure-selection effects are not controlled sufficiently to interpret the member effect as skill.
+The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. They are not established estimates of a repeatable edge or actual follower profit; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
 
 ## Return math and first-principles boundary
 
-Historical executable labels use public disclosure time:
+The model keeps two questions separate:
 
 ```text
-entry session = first expected NYSE session after disclosure date
-intended end  = entry session + horizon calendar days
-exit session  = expected NYSE session on or before intended end
+Q1, member's own purchase:
+  entry = first expected NYSE session close on or after transaction date
+  exit  = expected NYSE session close on or before transaction date + 90 days
 
-stock_return = P_exit / P_entry - 1
-spy_return   = SPY_exit / SPY_entry - 1
-spy_alpha    = stock_return - spy_return
+Q2, hypothetical public-time follower outcome:
+  entry = first expected NYSE session close after disclosure date
+  exit  = expected NYSE session close on or before disclosure date + 90 days
+
+excess return = (stock_exit / stock_entry - 1)
+              - (SPY_exit / SPY_entry - 1)  # same endpoints
 ```
 
-A label is complete only when the exact expected entry/exit sessions exist for both the stock and SPY. Immature or missing endpoints remain missing; they are not converted to zero or shortened horizons.
+Q1 is used to estimate and test member informedness. Q2 is a separate measure of what a follower might have experienced after public disclosure; it is not used by the current member score or `member-score-eval`, and it is not a complete realized-portfolio return. A price label is complete only when both stock and SPY have the required endpoints. Missing or immature windows stay missing rather than becoming zero or shortened returns.
 
-The fixed-horizon CLI backtest now evaluates exactly `--horizon`. It does not replace that horizon with an Ornstein-Uhlenbeck-derived holding period.
+The existing `backtest` command is a separate public-time evaluation of the retained consensus recommendation path. It enters on the next NYSE session and evaluates the requested `--horizon`; do not interpret it as a test of the member-score model.
 
 ### What is mathematically solid
 
-- availability begins at public disclosure time;
-- next-session entry avoids same-day hindsight execution;
+- Q2 and public-time backtests start no earlier than public disclosure;
+- next-session entry avoids same-day hindsight execution for public-time returns;
 - stock and SPY use the same executable endpoints;
 - incomplete forward windows remain censored/missing;
-- consensus scoring is identity-invariant and uses no future outcomes;
-- backtest and live candidate selection share the same equity/buyer rule.
+- member scores use only units disclosed and matured before the scored date;
+- the score evaluation measures whether member history predicts later Q1 purchases; it does not produce an automatic hypothesis verdict.
 
 ### What remains heuristic research
 
-- `DECAY_LAMBDA` for the historical path-weighted return diagnostic shown by signal analysis, not member ranking or production scoring;
-- the empirical member hierarchy and its distributional assumptions;
+- the normal-normal member hierarchy, winsorisation, and stock-signal assumptions;
 - portfolio rebalance cadence, holding period, maximum position count, and any explicitly declared slippage assumption;
-- validation sensitivity results such as horizon, top-N, and rebalance cadence; the production lookback and buyer minimum stay fixed.
+- validation sensitivity results and the not-yet-ported July/August old-list variants.
 
-These must not be described as laws of the data-generating process. The current production candidate score avoids them.
+These are modeling assumptions and research choices, not laws of the data-generating process.
 
 ## Parsing: cheap vs expensive
 
@@ -157,17 +132,11 @@ All text engines are compared. `pdftotext` and Docling aggregate transactions fr
 
 When pdfplumber and pdftotext agree by multiset containment, the more complete trusted result can return without OCR.
 
-### Expensive parsing
+### Scanned filings
 
-OCR is expensive because it rasterizes pages and/or runs large external processes:
+Scanned House filings are images and may require a vision model. Transcription is started explicitly; there is no scheduled transcription job. A remaining scanned filing is read once by one Luna reader, and its rows go through the same row-level validators as other transcriptions.
 
-5. Docling OCR, unless explicitly disabled for a bounded bulk pass
-6. Tesseract OCR
-7. Optional Gemini OCR recovery for unresolved documents
-
-When text engines disagree, deterministic parsing requires complete OCR corroboration or fails the document closed. Per-document watchdogs and subprocess timeouts prevent one malformed PDF from stalling a year-long run.
-
-See [`docs/house-data-parsing.md`](docs/house-data-parsing.md) for the exact current flow and [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md) for residual risks.
+Local OCR and optional Gemini recovery are available for bounded parsing work. See [`docs/house-data-parsing.md`](docs/house-data-parsing.md) for the current parser flow and [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md) for known ingestion limitations.
 
 ## CLI
 
@@ -192,34 +161,23 @@ Common commands:
 | `ptr-alpha refresh --year 2026` | Official House fetch + parse refresh |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha fetch-capitol --all --output capitol.json --generation run-id` | Write Capitol Trades reconciliation artifact only |
-| `ptr-alpha analyze --year 2026 --mode tickers` | Current multi-buyer candidates |
+| `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
+| `ptr-alpha recommend --as-of 2026-11-01 --top 25` | Rank active stocks by summed member posterior edge |
+| `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
+| `ptr-alpha analyze --year 2026 --mode tickers` | Retained distinct-buyer ticker analysis; not the Bayesian `recommend` signal |
 | `ptr-alpha setups --as-of 2026-10-23` | Separate weighted setups; records a decision receipt by default |
-| `ptr-alpha analyze --year 2026 --ticker SPCX` | One ticker using the same `--days-back`/`--min-buyers` live rule |
-| `ptr-alpha analyze --year 2025 --mode ranks` | Descriptive member rankings |
+| `ptr-alpha analyze --year 2026 --ticker SPCX` | Analyze one ticker with the retained analysis path |
+| `ptr-alpha analyze --year 2025 --mode ranks` | Retained descriptive member rankings |
 | `ptr-alpha analyze --year 2025 --mode signals` | Historical purchase outcomes ranked by endpoint SPY alpha |
 | `ptr-alpha backtest --start 2024-01-01 --end 2025-12-31` | Fixed-horizon public-time replay |
 | `ptr-alpha portfolio --start 2024-01-01 --end 2025-12-31` | Shared-cash equal-slot portfolio simulation; optional slippage is declared in basis points |
 | `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication
 remain readable. Fetch/parse/refresh are mutating paths.
-
-### Operator quality hold
-
-An active publication `quality_hold` leaves the pinned snapshot readable, but
-readability or healthy freshness is **not new admission clearance**. Doctor
-reports `publication.quality_hold` as FAIL with the hold reason. The hold is
-already checked before coordinator startup and snapshot publication; the
-broader API admission-policy gate is under development, not a release procedure.
-Queued sources may be source-staged, not admitted or published while held.
-
-Release requires verified repair/quarantine and new source-grounded Gemini
-and GLM review, then explicit operator release through the publication guard;
-do not force publication or remove the hold just to resume a queue. A source
-model name or valid JSON does not establish fidelity to the source document.
 
 The database is single-owner, not a collection of independent writer services.
 Writable `Database` instances acquire ownership before connecting. Raw repair
@@ -250,23 +208,26 @@ days**, not the consensus window of 28 days; use `min_disclosure_lag_days`
 for a different reporting window. These output filters do not recompute the
 score using only evidence inside that window.
 
-## Validation status
+## Data quality and validation status
 
-A positive live score means only that multiple distinct members disclosed recent purchases of the same equity. It is not statistical proof of abnormal future return.
+Price coverage is partial. The 2026-11-06 price-coverage assessment reported endpoint prices for 22,870 of 26,067 score episodes (**87.74%**) on a database copy; the 90% target was not met, and independent total-return validation remained incomplete. On a separate ticker-fill copy, person ID, resolved ticker, and price were all available for 57.10% of purchase rows. These are scoped measurements, not a claim that every canonical transaction is scoreable.
 
-Descriptive member ranking is separate from recommendation generation. Older parallel optimization, member-scoring, and retrospective statistical-validation engines were removed rather than maintained as alternate implementations.
+The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis.
+
+The old-list reconstruction reported August and July 90-day SPY-relative point estimates above, but does not establish actual follower profitability. `member-score-eval` separately reports Q1 member persistence/calibration and stock adding-up with uncertainty. None of these reports is an automatic hypothesis verdict.
 
 ## Documentation
 
-- [`docs/trading-prediction-architecture.md`](docs/trading-prediction-architecture.md): first-principles prediction/evaluation architecture and remaining research roadmap.
+- [`docs/core-algorithm.md`](docs/core-algorithm.md): member posterior, stock signal, and walk-forward validity checks.
 - [`docs/house-data-parsing.md`](docs/house-data-parsing.md): current House parser and persistence behavior.
 - [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md): current ingestion risk register.
 - [`docs/adr/001-refactoring.md`](docs/adr/001-refactoring.md): historical refactoring decision record.
-- `docs/reviews/`: retained raw review artifacts, prompts, and endpoint specifications; narrative reports are not kept here. Current behavior is defined by code, tests, README, and the three current docs above.
 
 ## Tests
 
 ```bash
-PYTHONPATH=$PWD/src python3 -m pytest -q
-python3 -m ruff check .
+default_status=0; slow_status=0
+PYTHONPATH=$PWD/src python3 -m pytest -q || default_status=$?
+PYTHONPATH=$PWD/src python3 -m pytest -q -m slow || slow_status=$?
+test "$default_status" -eq 0 && test "$slow_status" -eq 0
 ```

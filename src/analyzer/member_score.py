@@ -50,10 +50,11 @@ from analyzer.excess_return import (
     HORIZON_DAYS,
     ReturnStatus,
     StartRule,
-    excess_return,
+    excess_return_for_window,
     return_window,
     session_close,
 )
+from analyzer.price_index import historical_price_exclusion
 
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
@@ -123,21 +124,90 @@ def return_keys(episodes: pd.DataFrame) -> set[tuple[str, pd.Timestamp]]:
     return keys
 
 
-def add_returns(episodes: pd.DataFrame, closes: dict) -> pd.DataFrame:
-    """Add q1 (pp), its status and exit session, and the entry close to each episode."""
+def add_returns(
+    episodes: pd.DataFrame,
+    closes: dict,
+    selections: dict | None = None,
+) -> pd.DataFrame:
+    """Add Q1 and selected-window metadata to each episode.
+
+    ``selections`` is loader-owned metadata keyed by episode index. It may select
+    a locally certified window or an evidenced terminal exit and provide only
+    that window's endpoint closes; it never changes the return calculation.
+    """
     out = episodes.copy()
-    results = [
-        excess_return(closes, ticker, start, StartRule.ON_OR_AFTER)
-        for ticker, start in zip(out["ticker"], out["transaction_date"])
-    ]
+    selections = selections or {}
+    windows = _windows(out["transaction_date"])
+    results, entries, exits, selected_closes = [], [], [], []
+    terminal_flags, terminal_statuses, window_statuses, exclusion_reasons = [], [], [], []
+    terminal_kinds, terminal_dates, terminal_sources, terminal_references = [], [], [], []
+    for index, row in out.iterrows():
+        selection = selections.get(index, {})
+        scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
+        entry = pd.Timestamp(selection.get("entry_date", scheduled_entry)).normalize()
+        exit_date = pd.Timestamp(selection.get("exit_date", scheduled_exit)).normalize()
+        row_closes = closes
+        if selection.get("endpoint_closes"):
+            row_closes = closes | selection["endpoint_closes"]
+        exclusion = historical_price_exclusion(row["ticker"], row["transaction_date"])
+        result = (
+            (math.nan, ReturnStatus.NONCOMPARABLE)
+            if exclusion
+            else excess_return_for_window(row_closes, row["ticker"], entry, exit_date)
+        )
+        results.append(result)
+        entries.append(entry)
+        exits.append(exit_date)
+        selected_closes.append(row_closes)
+        terminal_flags.append(bool(selection.get("terminal", False)))
+        terminal_statuses.append(
+            selection.get("terminal_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
+        )
+        window_statuses.append(
+            selection.get("window_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
+        )
+        terminal_kinds.append(selection.get("terminal_kind"))
+        terminal_dates.append(selection.get("terminal_event_date"))
+        terminal_sources.append(selection.get("terminal_source"))
+        terminal_references.append(selection.get("terminal_reference"))
+        exclusion_reasons.append(exclusion)
+
     out["q1"] = [value for value, _ in results]
     out["q1_status"] = [status.value for _, status in results]
-    windows = _windows(out["transaction_date"])
-    out["q1_exit"] = [windows[day][1] for day in out["transaction_date"]]
+    out["q1_entry_date"] = entries
+    out["q1_exit"] = exits
     out["q1_entry_close"] = [
-        session_close(closes, ticker, windows[day][0])
-        for ticker, day in zip(out["ticker"], out["transaction_date"])
+        math.nan
+        if exclusion
+        else session_close(
+            row_closes,
+            row.ticker,
+            entry,
+        )
+        for row, entry, exclusion, row_closes in zip(
+            out.itertuples(), entries, exclusion_reasons, selected_closes
+        )
     ]
+    out["q1_exit_close"] = [
+        math.nan
+        if exclusion
+        else session_close(
+            row_closes,
+            row.ticker,
+            exit_date,
+        )
+        for row, exit_date, exclusion, row_closes in zip(
+            out.itertuples(), exits, exclusion_reasons, selected_closes
+        )
+    ]
+    out["q1_terminal"] = terminal_flags
+    out["q1_terminal_status"] = terminal_statuses
+    out["q1_window_status"] = window_statuses
+    out["q1_terminal_kind"] = terminal_kinds
+    out["q1_terminal_event_date"] = terminal_dates
+    out["q1_terminal_source"] = terminal_sources
+    out["q1_terminal_reference"] = terminal_references
+    out["q1_exclusion_reason"] = exclusion_reasons
     return out
 
 

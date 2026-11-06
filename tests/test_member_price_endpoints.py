@@ -1,0 +1,305 @@
+from datetime import UTC, date, datetime
+
+import duckdb
+import pandas as pd
+import pytest
+
+from analyzer import member_score_data
+from analyzer.excess_return import (
+    ReturnStatus,
+    StartRule,
+    endpoint_closes,
+    excess_return,
+    return_window,
+)
+from analyzer.member_score import add_returns
+from analyzer.models import TransactionType
+from analyzer.persistence.price_repository import (
+    PriceRepository,
+    TerminalEventEvidence,
+    TerminalEventKind,
+    nyse_sessions,
+)
+from analyzer.price_source import _PRICE_BASIS
+
+
+def _connection():
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE price_generations "
+        "(ticker VARCHAR, generation VARCHAR, basis VARCHAR, created_at TIMESTAMP)"
+    )
+    conn.execute(
+        "CREATE TABLE price_generation_values "
+        "(ticker VARCHAR, generation VARCHAR, date DATE, close DOUBLE, "
+        "adjustment_factor DOUBLE, basis VARCHAR)"
+    )
+    conn.execute(
+        "CREATE TABLE price_generation_state "
+        "(ticker VARCHAR, served_generation VARCHAR, comparability VARCHAR, "
+        "alternate_generation VARCHAR, reason VARCHAR)"
+    )
+    conn.execute("CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)")
+    return conn
+
+
+def _add_generation(conn, ticker, generation, days, *, scale=1.0, state=None):
+    conn.execute(
+        "INSERT INTO price_generations VALUES (?, ?, ?, ?)",
+        [ticker, generation, _PRICE_BASIS, datetime(2024, 1, 1, tzinfo=UTC)],
+    )
+    conn.executemany(
+        "INSERT INTO price_generation_values VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (ticker, generation, day, (100.0 + i) * scale, scale, _PRICE_BASIS)
+            for i, day in enumerate(days)
+        ],
+    )
+    if state is not None:
+        conn.execute(
+            "INSERT INTO price_generation_state VALUES (?, ?, ?, NULL, NULL)",
+            [ticker, generation, state],
+        )
+
+
+def _fixture_prices(conn, ticker, end, *, status="unknown", terminal_day=None, later_day=None):
+    start = date(2024, 1, 2)
+    sessions = list(nyse_sessions(start, end).date)
+    if terminal_day and terminal_day not in sessions:
+        sessions.append(terminal_day)
+        sessions.sort()
+    if later_day and later_day not in sessions:
+        sessions.append(later_day)
+        sessions.sort()
+    _add_generation(conn, ticker, "g1", sessions, scale=1.0)
+    _add_generation(conn, ticker, "g2", sessions, scale=5.0, state=status)
+
+    spy_sessions = list(nyse_sessions(start, end).date)
+    if terminal_day and terminal_day not in spy_sessions:
+        spy_sessions.append(terminal_day)
+        spy_sessions.sort()
+    _add_generation(conn, "SPY", "spy", spy_sessions, scale=10.0, state="comparable")
+
+
+def _load_episodes(monkeypatch, conn, episodes, terminal_events=None):
+    trades = pd.DataFrame(
+        {
+            "transaction_type": [TransactionType.PURCHASE.value] * len(episodes),
+            "transaction_date": episodes["transaction_date"].to_numpy(),
+            "disclosure_date": episodes["transaction_date"].to_numpy(),
+            "source": ["house_pdf"] * len(episodes),
+        }
+    )
+
+    class Database:
+        def __init__(self):
+            self.conn = conn
+
+        def get_transactions_by_date_range(self, *args, **kwargs):
+            return trades.copy()
+
+    monkeypatch.setattr(
+        member_score_data,
+        "prepare_consensus_purchases",
+        lambda frame, **kwargs: frame.assign(
+            _ptr_floor_blocked_reason=None, _exclusion_reason=None
+        ),
+    )
+    monkeypatch.setattr(member_score_data, "build_episodes", lambda *args: (episodes.copy(), {}))
+    return member_score_data.load_priced_episodes(
+        Database(), [], date(2026, 1, 1), terminal_events=terminal_events
+    )[0]
+
+
+def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
+    conn = _connection()
+    try:
+        end = date(2024, 4, 2)
+        _fixture_prices(conn, "AAA", end)
+        before = conn.execute(
+            "SELECT ticker, served_generation, comparability "
+            "FROM price_generation_state ORDER BY ticker"
+        ).fetchall()
+        episodes = pd.DataFrame(
+            {
+                "ticker": ["AAA", "AAA"],
+                "transaction_date": pd.to_datetime(["2024-01-02", "2024-01-03"]),
+            }
+        )
+        calls = 0
+        prepare = PriceRepository.prepare_comparable_windows
+
+        def counted(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return prepare(self, *args, **kwargs)
+
+        monkeypatch.setattr(PriceRepository, "prepare_comparable_windows", counted)
+        result = _load_episodes(monkeypatch, conn, episodes)
+
+        assert calls == 1
+        assert result["q1_status"].tolist() == ["ok", "ok"]
+        assert result["q1_window_status"].tolist() == ["certified", "certified"]
+        assert result["q1_terminal_status"].tolist() == ["no_event_evidence"] * 2
+        assert result["q1_exit"].tolist() == [pd.Timestamp("2024-04-01"), pd.Timestamp("2024-04-02")]
+        assert conn.execute(
+            "SELECT ticker, served_generation, comparability "
+            "FROM price_generation_state ORDER BY ticker"
+        ).fetchall() == before
+    finally:
+        conn.close()
+
+
+def test_explicit_terminal_event_sets_actual_exit_and_uses_spy_same_session(monkeypatch):
+    conn = _connection()
+    try:
+        last_trade = date(2024, 2, 14)
+        _fixture_prices(conn, "OLD", last_trade, status="comparable", terminal_day=last_trade)
+        episodes = pd.DataFrame(
+            {"ticker": ["OLD"], "transaction_date": pd.to_datetime(["2024-01-02"])}
+        )
+        event = TerminalEventEvidence(
+            TerminalEventKind.ACQUISITION,
+            event_date=date(2024, 2, 15),
+            last_trade_date=last_trade,
+            source="issuer-test",
+            reference="release-1",
+        )
+
+        result = _load_episodes(monkeypatch, conn, episodes, {"OLD": event})
+
+        assert result.loc[0, "q1_status"] == "ok"
+        assert result.loc[0, "q1_exit"] == pd.Timestamp(last_trade)
+        assert result.loc[0, "q1_terminal"]
+        assert result.loc[0, "q1_terminal_status"] == "accepted"
+        assert result.loc[0, "q1_terminal_kind"] == "acquisition"
+        assert result.loc[0, "q1_terminal_source"] == "issuer-test"
+
+        dates = [pd.Timestamp("2024-01-02"), pd.Timestamp(last_trade)]
+        spy = conn.execute(
+            "SELECT close FROM price_generation_values "
+            "WHERE ticker='SPY' AND generation='spy' AND date=?",
+            [last_trade],
+        ).fetchone()[0]
+        entry_spy = conn.execute(
+            "SELECT close FROM price_generation_values "
+            "WHERE ticker='SPY' AND generation='spy' AND date=?",
+            [dates[0].date()],
+        ).fetchone()[0]
+        stock_entry = conn.execute(
+            "SELECT close FROM price_generation_values "
+            "WHERE ticker='OLD' AND generation='g2' AND date=?",
+            [dates[0].date()],
+        ).fetchone()[0]
+        stock_exit = conn.execute(
+            "SELECT close FROM price_generation_values "
+            "WHERE ticker='OLD' AND generation='g2' AND date=?",
+            [last_trade],
+        ).fetchone()[0]
+        expected = ((stock_exit / stock_entry - 1) - (spy / entry_spy - 1)) * 100
+        assert result.loc[0, "q1"] == pytest.approx(expected)
+    finally:
+        conn.close()
+
+
+def test_stale_post_event_price_does_not_create_a_terminal_exit(monkeypatch):
+    conn = _connection()
+    try:
+        last_trade = date(2024, 2, 14)
+        later_quote = date(2024, 2, 16)
+        _fixture_prices(
+            conn,
+            "OLD",
+            later_quote,
+            status="comparable",
+            terminal_day=last_trade,
+            later_day=later_quote,
+        )
+        episodes = pd.DataFrame(
+            {"ticker": ["OLD"], "transaction_date": pd.to_datetime(["2024-01-02"])}
+        )
+        event = TerminalEventEvidence(
+            TerminalEventKind.ACQUISITION,
+            event_date=date(2024, 2, 15),
+            last_trade_date=last_trade,
+            source="issuer-test",
+            reference="release-1",
+        )
+
+        result = _load_episodes(monkeypatch, conn, episodes, {"OLD": event})
+
+        assert result.loc[0, "q1_status"] == "missing_price"
+        assert result.loc[0, "q1_exit"] == pd.Timestamp("2024-04-01")
+        assert not result.loc[0, "q1_terminal"]
+        assert result.loc[0, "q1_terminal_status"] == "event_evidence_conflicts_with_prices"
+    finally:
+        conn.close()
+
+
+def test_current_cor_generation_is_excluded_before_fast_global_return():
+    tx = pd.Timestamp("2021-08-04")
+    entry, exit_date = return_window(tx, StartRule.ON_OR_AFTER)
+    records = []
+    for ticker, closes in {
+        "COR": (100.0, 110.0),
+        "SPY": (400.0, 420.0),
+    }.items():
+        for day, close in zip((entry, exit_date), closes):
+            records.append(
+                {
+                    "ticker": ticker,
+                    "date": day,
+                    "close": close,
+                    "price_generation_id": "served",
+                    "comparability_status": "comparable",
+                    "price_generation_basis": _PRICE_BASIS,
+                }
+            )
+    prices = pd.DataFrame(records)
+    closes = endpoint_closes(
+        prices,
+        {(ticker, day) for ticker in ("COR", "SPY") for day in (entry, exit_date)},
+    )
+    episodes = pd.DataFrame(
+        {"ticker": ["COR"], "transaction_date": pd.to_datetime([tx])}
+    )
+
+    result = add_returns(episodes, closes)
+
+    assert result.loc[0, "q1_status"] == ReturnStatus.NONCOMPARABLE.value
+    assert result.loc[0, "q1_exclusion_reason"] == "legacy_COR_issuer_history_unavailable"
+    assert pd.isna(result.loc[0, "q1_entry_close"])
+    assert pd.isna(result.loc[0, "q1_exit_close"])
+
+
+def test_q2_after_disclosure_start_rule_is_unchanged():
+    disclosed = pd.Timestamp("2024-01-03")
+    entry, exit_date = return_window(disclosed, StartRule.AFTER)
+    assert entry == pd.Timestamp("2024-01-04")
+    prices = pd.DataFrame(
+        [
+            {
+                "ticker": ticker,
+                "date": day,
+                "close": close,
+                "price_generation_id": "g1",
+                "comparability_status": "comparable",
+                "price_generation_basis": _PRICE_BASIS,
+            }
+            for ticker, day, close in [
+                ("AAA", entry, 100.0),
+                ("AAA", exit_date, 121.0),
+                ("SPY", entry, 400.0),
+                ("SPY", exit_date, 420.0),
+            ]
+        ]
+    )
+    closes = endpoint_closes(
+        prices,
+        {(ticker, day) for ticker in ("AAA", "SPY") for day in (entry, exit_date)},
+    )
+
+    value, status = excess_return(closes, "AAA", disclosed, StartRule.AFTER)
+
+    assert status is ReturnStatus.OK
+    assert value == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)

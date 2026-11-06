@@ -63,5 +63,6 @@ def load_frozen_resolver(model_dir: Path, reference_snapshot: Path) -> tuple[Iss
         "model_dir": str(model_dir.resolve()),
         "train_sha256": train_hash,
         "sec_sha256": sec_hash,
+        "split_sha256": hashlib.sha256(split_bytes).hexdigest(),
         "snapshot_path": str(reference_snapshot.resolve()),
     }

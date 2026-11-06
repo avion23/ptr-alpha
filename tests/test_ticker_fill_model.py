@@ -48,6 +48,7 @@ def test_loads_frozen_resolver_and_provenance_from_synthetic_snapshot(tmp_path, 
         "model_dir": str(model_dir.resolve()),
         "train_sha256": train_hash,
         "sec_sha256": sec_hash,
+        "split_sha256": split_hash,
         "snapshot_path": str(snapshot.resolve()),
     }
 

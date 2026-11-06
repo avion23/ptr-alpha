@@ -140,16 +140,12 @@ Local OCR and optional Gemini recovery are available for bounded parsing work. S
 
 ## CLI
 
-Use system `python3` (Python 3.11+). Never create, activate, or use a venv.
-Skip installation when dependencies are already provisioned. On externally managed
-systems, use provisioned packages rather than bypassing protections. Where
-user-site installation is permitted:
-
-```bash
-python3 -m pip install --user .
-# development
-python3 -m pip install --user ".[dev]"
-```
+Use a provisioned Python interpreter with this project's dependencies installed.
+For this checkout, the verification interpreter is
+`/home/ubuntu/insider-trading/.venv/bin/python`; the `ptr-alpha` examples below
+assume that environment's command is on `PATH`. A system `python3` may not have
+the project dependencies. Set up missing dependencies through the project's
+normal environment setup rather than bypassing OS-managed Python protections.
 
 Common commands:
 
@@ -226,8 +222,9 @@ The old-list reconstruction reported August and July 90-day SPY-relative point e
 ## Tests
 
 ```bash
+PYTHON="${PYTHON:-/home/ubuntu/insider-trading/.venv/bin/python}"
 default_status=0; slow_status=0
-PYTHONPATH=$PWD/src python3 -m pytest -q || default_status=$?
-PYTHONPATH=$PWD/src python3 -m pytest -q -m slow || slow_status=$?
+PYTHONPATH=$PWD/src "$PYTHON" -m pytest -q || default_status=$?
+PYTHONPATH=$PWD/src "$PYTHON" -m pytest -q -m slow || slow_status=$?
 test "$default_status" -eq 0 && test "$slow_status" -eq 0
 ```

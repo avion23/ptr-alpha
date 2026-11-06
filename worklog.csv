@@ -1,0 +1,2 @@
+id,status,priority,area,title,detail,owner,depends_on,created,updated,evidence
+1,done,1,ocr-admission,Per-row admission without document review,Validated row subsets admitted; replay via pipeline --replay-stored; proof on /home/ubuntu/tmp-row-admission/data,agent,,2026-11-06,2026-11-06,/home/ubuntu/tmp-row-admission/tools/after.json

@@ -7,7 +7,6 @@ import re
 import time
 from collections import Counter
 from datetime import date, timedelta
-from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -23,14 +22,85 @@ from analyzer.ticker_resolver import TickerResolver
 logger = logging.getLogger(__name__)
 
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}([.-][A-Z]{1,2})?$")
-_PRICE_OVERLAP_TOL = 0.001  # 0.1% relative disagreement means another generation.
 _PRICE_BASIS = "yfinance-adjusted-close-v1"
+# Provider-only continuity aliases not owned by TickerResolver. These keep
+# historical filing symbols addressable without changing actor/ticker policy.
+_PRICE_PROVIDER_ALIAS_MAP = {
+    "ANTM": "ELV",  # Elevance branding/ticker change effective 2022-06-28.
+    "WLTW": "WTW",  # WTW ticker change effective 2022-01-10.
+    # Same CUSIP; https://marshmclennan.com/news-events/2025/december/marsh-mclennan-to-change-nyse-symbol-to-mrsh.html
+    "MMC": "MRSH",  # Ticker-only change effective 2026-01-14.
+}
 # Of 6,042 fetch pairs whose factors and independent dividend/split checks pass,
 # p90 max-normalized close disagreement is 1.0033 ppm. A 10% margin gives
 # 1.1036 ppm; round up to the next 0.1 ppm. The large disagreement tail remains
 # disqualifying evidence. Factor checks retain the separately measured 2 ppm.
 _PRICE_CERTIFICATION_REL_TOL = 1.2e-6
 _PRICE_FACTOR_CERTIFICATION_REL_TOL = 2e-6
+
+
+def _compare_price_paths(
+    old: pd.Series, new: pd.Series, tolerance: float
+) -> dict:
+    """Compare two positive price paths after removing their level scale."""
+    overlap = old.index.intersection(new.index).sort_values()
+    result = {
+        "comparable": False,
+        "scale": None,
+        "max_normalized_error": None,
+        "overlap_count": len(overlap),
+        "reason": "",
+    }
+    if old.index.has_duplicates or new.index.has_duplicates:
+        result["reason"] = "price paths contain duplicate dates"
+        return result
+    if len(overlap) < 2:
+        result["reason"] = (
+            f"only {len(overlap)} overlapping dates; at least 2 required"
+        )
+        return result
+
+    old_values = pd.to_numeric(old.reindex(overlap), errors="coerce").to_numpy(
+        dtype="float64"
+    )
+    new_values = pd.to_numeric(new.reindex(overlap), errors="coerce").to_numpy(
+        dtype="float64"
+    )
+    if (
+        not np.isfinite(old_values).all()
+        or not np.isfinite(new_values).all()
+        or (old_values <= 0).any()
+        or (new_values <= 0).any()
+    ):
+        result["reason"] = "overlapping values must be finite and positive"
+        return result
+
+    scale = float(old_values[-1] / new_values[-1])
+    if not math.isfinite(scale) or scale <= 0:
+        result["reason"] = "overlapping values produce an invalid level scale"
+        return result
+    old_returns = old_values / old_values[-1]
+    new_returns = new_values / new_values[-1]
+    error = float(np.abs(old_returns / new_returns - 1.0).max())
+    result.update(
+        scale=scale,
+        max_normalized_error=error,
+        comparable=error <= tolerance,
+        reason=(
+            f"max normalized relative difference {error:.8g} "
+            f"{'within' if error <= tolerance else 'exceeds'} {tolerance:.1g}"
+        ),
+    )
+    return result
+
+
+def compare_price_return_paths(old: pd.Series, new: pd.Series) -> dict:
+    """Compare whole-overlap returns, ignoring a single constant level scale.
+
+    ``scale`` is ``old_anchor / new_anchor`` at the last shared date. At least
+    two finite, positive shared closes are required to compare a return.
+    """
+    return _compare_price_paths(old, new, _PRICE_CERTIFICATION_REL_TOL)
 
 
 def resolve_setup_quotes(
@@ -202,18 +272,21 @@ class YFinancePriceSource:
         adjusted_prices = self._extract_field_prices(
             data, "Adj Close", fetch_resolved, required=False
         )
-        adjustment_factors = None
-        if adjusted_prices is not None:
+        price_basis = _PRICE_BASIS
+        if adjusted_prices is None:
+            # Keep the response diagnosable, but _merge_price_generation will
+            # reject it without factors and will not persist or serve these raw
+            # Close observations as adjusted prices.
+            new_prices = raw_prices
+            price_basis = "yfinance-close-only-unverified"
+            adjustment_factors = pd.DataFrame(
+                np.nan, index=raw_prices.index, columns=raw_prices.columns
+            )
+        else:
             adjustment_factors = adjusted_prices.divide(raw_prices).replace(
                 [np.inf, -np.inf], np.nan
             )
             new_prices = adjusted_prices
-        else:
-            # Legacy test doubles and provider responses without Adj Close are
-            # retained as price observations, but cannot normalize filed refs.
-            new_prices = raw_prices
-        if adjustment_factors is None:
-            adjustment_factors = pd.DataFrame(np.nan, index=raw_prices.index, columns=raw_prices.columns)
         adjustment_factors = self._normalize_price_index(adjustment_factors)
         new_prices = self._normalize_price_index(new_prices)
         new_prices = _clip_price_window(new_prices, start, end)
@@ -241,12 +314,12 @@ class YFinancePriceSource:
                 f"Read-only mode: merging {len(new_prices.columns)} fetched tickers with cache"
             )
             prices, generation_states = _merge_price_generation(
-                self.db, new_prices, adjustment_factors, _PRICE_BASIS,
+                self.db, new_prices, adjustment_factors, price_basis,
                 persist=False, cached_prices=cached_prices,
             )
         else:
             prices, generation_states = _merge_price_generation(
-                self.db, new_prices, adjustment_factors, _PRICE_BASIS,
+                self.db, new_prices, adjustment_factors, price_basis,
                 persist=True, cached_prices=cached_prices,
             )
             logger.info(f"Cached {len(new_prices.columns)} ticker generations")
@@ -655,9 +728,9 @@ def certify_adjusted_price_generations(
     ``factor[t] = prod(1 - cash_d / raw_close_before_ex_date_d)`` for d > t.
     The prior session close is used because the cash distribution is removed
     from the pre-ex-date share price. ``raw = adjusted_close / adjustment_factor``
-    recovers the raw close associated with that generation. A non-dividend
-    factor step is accepted only when it is a rational split ratio and it
-    cancels a raw split-like move without leaving a split-sized adjusted move.
+    recovers Yahoo's split-adjusted Close for that generation. Yahoo Close is
+    already split-adjusted, so a non-dividend adjustment-factor step is not
+    accepted as split evidence.
     """
     if len(generations) < 2:
         return {
@@ -711,26 +784,17 @@ def certify_adjusted_price_generations(
             a, b = normalized[generation_a], normalized[generation_b]
             overlap = a.index.intersection(b.index)
             pair_overlaps.append(len(overlap))
-            if len(overlap) < 2:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": (
-                        f"independent fetches {generation_a} and {generation_b} share "
-                        f"{len(overlap)} dates; at least 2 required to compare returns"
-                    ),
-                    "stats": {"fetch_count": len(normalized), "min_pair_overlap": min(pair_overlaps)},
-                }
-            a_ratio = a.loc[overlap, "close"] / a.loc[overlap[-1], "close"]
-            b_ratio = b.loc[overlap, "close"] / b.loc[overlap[-1], "close"]
-            error = float(((a_ratio / b_ratio) - 1.0).abs().max())
-            max_fetch_error = max(max_fetch_error, error)
-            if error > _PRICE_CERTIFICATION_REL_TOL:
+            close_check = compare_price_return_paths(a["close"], b["close"])
+            if close_check["max_normalized_error"] is not None:
+                max_fetch_error = max(
+                    max_fetch_error, close_check["max_normalized_error"]
+                )
+            if not close_check["comparable"]:
                 return {
                     "certified": False, "generation_id": selected,
                     "reason": (
                         f"independent fetches disagree: {generation_a}/{generation_b} "
-                        f"max normalized relative difference {error:.8g} exceeds "
-                        f"{_PRICE_CERTIFICATION_REL_TOL:.1g}"
+                        f"{close_check['reason']}"
                     ),
                     "stats": {
                         "fetch_count": len(normalized),
@@ -739,22 +803,36 @@ def certify_adjusted_price_generations(
                         "max_normalized_factor_error": max_factor_fetch_error,
                     },
                 }
-            a_factor = (
-                a.loc[overlap, "adjustment_factor"]
-                / a.loc[overlap[-1], "adjustment_factor"]
+            factor_check = _compare_price_paths(
+                a["adjustment_factor"], b["adjustment_factor"],
+                _PRICE_FACTOR_CERTIFICATION_REL_TOL,
             )
-            b_factor = (
-                b.loc[overlap, "adjustment_factor"]
-                / b.loc[overlap[-1], "adjustment_factor"]
-            )
-            factor_error = float(((a_factor / b_factor) - 1.0).abs().max())
-            max_factor_fetch_error = max(max_factor_fetch_error, factor_error)
-            if factor_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
+            if factor_check["max_normalized_error"] is not None:
+                max_factor_fetch_error = max(
+                    max_factor_fetch_error, factor_check["max_normalized_error"]
+                )
+            if not factor_check["comparable"]:
                 return {
                     "certified": False, "generation_id": selected,
                     "reason": (
                         f"independent adjustment factors disagree: {generation_a}/{generation_b} "
-                        f"max normalized relative difference {factor_error:.8g} exceeds "
+                        f"{factor_check['reason']}"
+                    ),
+                    "stats": {
+                        "fetch_count": len(normalized),
+                        "min_pair_overlap": min(pair_overlaps),
+                        "max_normalized_fetch_error": max_fetch_error,
+                        "max_normalized_factor_error": max_factor_fetch_error,
+                    },
+                }
+            scale_error = abs(factor_check["scale"] / close_check["scale"] - 1.0)
+            if scale_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
+                return {
+                    "certified": False, "generation_id": selected,
+                    "reason": (
+                        f"independent adjusted-close/factor scales disagree: "
+                        f"{generation_a}/{generation_b} relative difference "
+                        f"{scale_error:.8g} exceeds "
                         f"{_PRICE_FACTOR_CERTIFICATION_REL_TOL:.1g}"
                     ),
                     "stats": {
@@ -793,10 +871,10 @@ def certify_adjusted_price_generations(
         expected_dividend_step = np.ones(len(frame), dtype="float64")
         for action in in_range.itertuples(index=False):
             position = dates.get_indexer([action.ex_date])[0]
-            if position <= 0:
+            if position < 0:
                 return {
                     "certified": False, "generation_id": selected,
-                    "reason": f"{generation}: dividend {action.ex_date.date()} lacks ex-date/prior-session prices",
+                    "reason": f"{generation}: dividend {action.ex_date.date()} lacks an ex-date price",
                     "stats": {
                         "fetch_count": len(normalized),
                         "min_pair_overlap": min(pair_overlaps),
@@ -804,6 +882,10 @@ def certify_adjusted_price_generations(
                         "max_normalized_factor_error": max_factor_fetch_error,
                     },
                 }
+            # The first stored session has no in-generation prior close, so the
+            # event's factor transition is outside this generation's evidence.
+            if position == 0:
+                continue
             amount = float(action.cash_amount)
             event_factor = 1.0 - amount / raw[position - 1]
             if not math.isfinite(event_factor) or event_factor <= 0:
@@ -822,8 +904,6 @@ def certify_adjusted_price_generations(
         # the factor ratio must be 1 unless a split is independently explained.
         factor_changes = factors[1:] / factors[:-1]
         raw_changes = raw[1:] / raw[:-1]
-        close_changes = close[1:] / close[:-1]
-        split_positions: set[int] = set()
         for offset, observed_factor_change in enumerate(factor_changes):
             transition = offset + 1
             component_change = (
@@ -833,32 +913,21 @@ def certify_adjusted_price_generations(
             if local_error <= _PRICE_FACTOR_CERTIFICATION_REL_TOL:
                 max_dividend_error = max(max_dividend_error, local_error)
                 continue
-            split_ratio = Fraction(float(component_change)).limit_denominator(100)
-            rational_ratio = float(split_ratio)
-            if (
-                split_ratio.numerator == split_ratio.denominator
-                or abs(rational_ratio / component_change - 1.0)
-                > _PRICE_FACTOR_CERTIFICATION_REL_TOL
-                or not 0.5 <= raw_changes[offset] * component_change <= 2.0
-                or not 0.5 <= close_changes[offset] <= 2.0
-            ):
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": f"{generation}: unexplained adjustment-factor step on {dates[transition].date()}",
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                    },
-                }
-            explained_splits += 1
-            split_positions.add(transition)
+            return {
+                "certified": False, "generation_id": selected,
+                "reason": f"{generation}: unexplained adjustment-factor step on {dates[transition].date()}",
+                "stats": {
+                    "fetch_count": len(normalized),
+                    "min_pair_overlap": min(pair_overlaps),
+                    "max_normalized_fetch_error": max_fetch_error,
+                    "max_normalized_factor_error": max_factor_fetch_error,
+                },
+            }
 
-        # A raw split-sized jump without a corresponding accepted factor step
-        # is not explained by the served total-return series.
+        # A split-sized jump in Yahoo Close contradicts the split-adjusted
+        # source semantics and cannot be repaired by inferring a factor ratio.
         for offset, raw_change in enumerate(raw_changes):
-            if (raw_change <= 0.5 or raw_change >= 2.0) and (offset + 1) not in split_positions:
+            if raw_change <= 0.5 or raw_change >= 2.0:
                 return {
                     "certified": False, "generation_id": selected,
                     "reason": f"{generation}: raw split-like jump lacks factor evidence on {dates[offset + 1].date()}",
@@ -893,7 +962,12 @@ def certify_adjusted_price_generations(
 def publish_price_generation_certification(db, ticker: str, certification: dict, old_state: dict):
     """Publish certification via the same persisted generation-state owner."""
     if certification.get("certified"):
-        generation = certification["generation_id"]
+        generation = (
+            old_state.get("generation_id")
+            if old_state.get("comparability_status") == "comparable"
+            and old_state.get("generation_id")
+            else certification["generation_id"]
+        )
         _set_generation_state(
             db, ticker, generation, "comparable", None, certification["reason"]
         )
@@ -902,6 +976,24 @@ def publish_price_generation_certification(db, ticker: str, certification: dict,
             "comparability_status": "comparable",
             "alternate_generation": None,
             "reason": certification["reason"],
+        }
+    if (
+        old_state.get("comparability_status") == "comparable"
+        and old_state.get("generation_id")
+    ):
+        alternate = certification.get("generation_id")
+        reason = (
+            "served generation remains comparable; alternate certification failed: "
+            f"{certification.get('reason', 'no evidence')}"
+        )
+        _set_generation_state(
+            db, ticker, old_state["generation_id"], "comparable", alternate, reason
+        )
+        return {
+            "generation_id": old_state["generation_id"],
+            "comparability_status": "comparable",
+            "alternate_generation": alternate,
+            "reason": reason,
         }
     served = old_state.get("generation_id")
     alternate = certification.get("generation_id")
@@ -1052,14 +1144,10 @@ def price_generation_factors(
 
 
 def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cached_prices):
-    """Merge only numerically compatible series; divergent values stay versioned.
+    """Extend a served history only after returns and adjustment basis agree.
 
-    Canonical evidence is gathered in a constant number of batched reads (one
-    schema check, one state read, one history read, one factor read) before
-    any decision; the per-ticker comparison logic and every persisted row are
-    unchanged relative to the per-ticker reads this replaces. Writes retain
-    their original per-ticker order, including partial persistence on failure
-    when the caller does not own a transaction.
+    Existing overlap rows stay untouched. A new level scale is applied to the
+    incoming closes and factors together, and only when both paths verify it.
     """
     output = (
         cached_prices.copy()
@@ -1088,6 +1176,29 @@ def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cach
     for ticker in incoming_map:
         incoming = incoming_map[ticker]
         factors = incoming_factor_map[ticker]
+        factors = pd.to_numeric(factors.reindex(incoming.index), errors="coerce")
+        factor_values = factors.to_numpy(dtype="float64")
+        if basis == "yfinance-close-only-unverified" or (
+            not np.isfinite(factor_values).all()
+            or (factor_values <= 0).any()
+        ):
+            prior = state_map.get(str(ticker).strip().upper(), {})
+            states[ticker] = {
+                "generation_id": prior.get("generation_id"),
+                "comparability_status": prior.get("comparability_status", "unknown"),
+                "alternate_generation": prior.get("alternate_generation"),
+                "reason": (
+                    "incoming Close-only prices are unverified; Adj Close "
+                    "adjustment-factor evidence is missing"
+                    if basis == "yfinance-close-only-unverified"
+                    else "incoming price generation lacks finite positive "
+                    "adjustment-factor evidence"
+                ),
+                "overlap_count": 0,
+                "max_relative_divergence": None,
+            }
+            continue
+
         candidate_generation = _generation_id(ticker, incoming, factors, basis)
         table_series, old_factors = old_values.get(
             ticker, (pd.Series(dtype=float), pd.Series(dtype=float))
@@ -1098,68 +1209,156 @@ def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cach
             old = cached_prices[ticker].dropna().astype(float)
             old_all = old
             old_factors = pd.Series(np.nan, index=old.index, dtype=float)
-        overlap = old.index.intersection(incoming.index)
-        mismatch = False
-        max_relative = 0.0
-        rel = None
-        if len(overlap):
-            denom = incoming.reindex(overlap).abs().replace(0, np.nan)
-            rel = (old.reindex(overlap) - incoming.reindex(overlap)).abs() / denom
-            max_relative = float(rel.max()) if rel.notna().any() else 0.0
-            mismatch = bool((rel > _PRICE_OVERLAP_TOL).any())
-
-        if mismatch or (not old.empty and not len(overlap)):
-            reason = (
-                f"price comparability unknown: {int((rel > _PRICE_OVERLAP_TOL).sum())} "
-                f"overlaps exceed {_PRICE_OVERLAP_TOL:.1%} (max {max_relative:.5%})"
-                if mismatch else "price comparability unknown: no overlapping prices"
+        current = state_map.get(str(ticker).strip().upper())
+        if not current or not current.get("generation_id"):
+            current = (
+                legacy_price_generation_state(ticker, old_all)
+                if not old_all.empty
+                else {
+                    "generation_id": None,
+                    "comparability_status": "unknown",
+                    "alternate_generation": None,
+                    "reason": "price comparability unknown: no served generation",
+                }
             )
-            # The batched state snapshot equals the per-ticker re-read this
-            # branch used to issue: nothing has written this ticker's state or
-            # price history between the batch read and here.
-            served = (
-                state_map.get(str(ticker).strip().upper())
-                or legacy_price_generation_state(ticker, table_series)
-            ).get("generation_id")
+        served = current.get("generation_id")
+
+        if old_all.empty:
+            generation = candidate_generation
             if persist:
-                if not old_all.empty and served:
-                    if basis_map is None:
-                        basis_map = price_generation_basis_map(
-                            db, schema_exists=schema_ready
-                        )
-                    old_basis = basis_map.get(
-                        (str(ticker).strip().upper(), str(served)),
-                        "legacy-unverified",
-                    )
-                    _store_generation(db, ticker, served, old_all, old_factors, old_basis)
-                    _store_generation(db, ticker, candidate_generation, incoming, factors, basis)
-                    _set_generation_state(db, ticker, served, "unknown", candidate_generation, reason)
+                db.upsert_prices(new_prices[[ticker]])
+                _store_generation(db, ticker, generation, incoming, factors, basis)
+                _set_generation_state(db, ticker, generation, "comparable")
+            if ticker not in output.columns:
+                output[ticker] = np.nan
+            output = output.reindex(output.index.union(incoming.index))
+            output.loc[incoming.index, ticker] = incoming
             states[ticker] = {
-                "generation_id": served, "comparability_status": "unknown",
-                "alternate_generation": candidate_generation, "reason": reason,
-                "overlap_count": len(overlap), "max_relative_divergence": max_relative,
+                "generation_id": generation,
+                "comparability_status": "comparable",
+                "alternate_generation": None,
+                "reason": None,
+                "overlap_count": 0,
+                "max_relative_divergence": None,
             }
             continue
 
-        merged = old_all.combine_first(incoming)
-        merged.update(incoming)
-        merged_factors = old_factors.reindex(merged.index)
-        merged_factors.update(factors)
-        generation = _generation_id(ticker, merged, merged_factors, basis)
-        if persist:
-            db.upsert_prices(new_prices[[ticker]])
-            _store_generation(db, ticker, generation, merged, merged_factors, basis)
+        if basis_map is None:
+            basis_map = price_generation_basis_map(db, schema_exists=schema_ready)
+        old_basis = basis_map.get(
+            (str(ticker).strip().upper(), str(served)), "legacy-unverified"
+        )
+        old_factors = pd.to_numeric(
+            old_factors.reindex(old_all.index), errors="coerce"
+        )
+        old_factor_values = old_factors.to_numpy(dtype="float64")
+        old_factors_valid = (
+            np.isfinite(old_factor_values).all() and (old_factor_values > 0).all()
+        )
+        close_check = compare_price_return_paths(old_all, incoming)
+        overlap_count = close_check["overlap_count"]
+        max_relative = close_check["max_normalized_error"]
+        reason = None
+
+        if not old_factors_valid or old_basis == "legacy-unverified" or not served:
+            reason = (
+                "price comparability unknown: served history lacks verified "
+                "adjustment-factor metadata"
+            )
+        elif current.get("comparability_status") != "comparable":
+            reason = (
+                "price comparability unknown: existing served generation is not comparable"
+            )
+        elif not close_check["comparable"]:
+            reason = f"price comparability unknown: {close_check['reason']}"
+        else:
+            factor_check = _compare_price_paths(
+                old_factors, factors, _PRICE_FACTOR_CERTIFICATION_REL_TOL
+            )
+            if not factor_check["comparable"]:
+                reason = (
+                    "price comparability unknown: adjustment-factor paths do not verify "
+                    f"({factor_check['reason']})"
+                )
+            else:
+                scale_error = abs(factor_check["scale"] / close_check["scale"] - 1.0)
+                if scale_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
+                    reason = (
+                        "price comparability unknown: adjusted-close and "
+                        f"adjustment-factor scales disagree ({scale_error:.8g})"
+                    )
+
+        if reason is not None:
+            preserve_served_comparability = (
+                current.get("comparability_status") == "comparable"
+                and old_factors_valid
+                and old_basis != "legacy-unverified"
+                and bool(served)
+            )
+            served_status = (
+                "comparable" if preserve_served_comparability else "unknown"
+            )
+            state_reason = (
+                "served generation remains comparable; alternate generation rejected: "
+                f"{reason}"
+                if preserve_served_comparability
+                else reason
+            )
+            if persist and served:
+                if (str(ticker).strip().upper(), str(served)) not in basis_map:
+                    _store_generation(
+                        db, ticker, served, old_all, old_factors, old_basis
+                    )
+                _store_generation(
+                    db, ticker, candidate_generation, incoming, factors, basis
+                )
+                _set_generation_state(
+                    db, ticker, served, served_status, candidate_generation,
+                    state_reason,
+                )
+            states[ticker] = {
+                "generation_id": served,
+                "comparability_status": served_status,
+                "alternate_generation": candidate_generation,
+                "reason": state_reason,
+                "overlap_count": overlap_count,
+                "max_relative_divergence": max_relative,
+            }
+            continue
+
+        # Convert the incoming generation onto the served generation's scale.
+        # Retain old overlapping values exactly; only genuinely new dates enter
+        # the canonical prices table.
+        scale = close_check["scale"]
+        scaled_incoming = incoming * scale
+        scaled_factors = factors * scale
+        merged = old_all.combine_first(scaled_incoming)
+        merged_factors = old_factors.combine_first(scaled_factors)
+        new_dates = incoming.index.difference(old_all.index)
+        generation = (
+            _generation_id(ticker, merged, merged_factors, old_basis)
+            if len(new_dates)
+            else served
+        )
+        if persist and len(new_dates):
+            db.upsert_prices(
+                pd.DataFrame({ticker: scaled_incoming.reindex(new_dates)})
+            )
+        if persist and len(new_dates):
+            _store_generation(db, ticker, generation, merged, merged_factors, old_basis)
             _set_generation_state(db, ticker, generation, "comparable")
-        if ticker not in output.columns:
-            output[ticker] = np.nan
-        # Incoming dates may extend the existing index (first merge for this
-        # ticker into a cached frame): grow the frame before .loc assignment.
-        output = output.reindex(output.index.union(incoming.index))
-        output.loc[incoming.index, ticker] = incoming
+        if len(new_dates):
+            if ticker not in output.columns:
+                output[ticker] = np.nan
+            output = output.reindex(output.index.union(new_dates))
+            output.loc[new_dates, ticker] = scaled_incoming.reindex(new_dates)
         states[ticker] = {
-            "generation_id": generation, "comparability_status": "comparable",
-            "alternate_generation": None, "reason": None,
-            "overlap_count": len(overlap), "max_relative_divergence": max_relative,
+            "generation_id": generation,
+            "comparability_status": "comparable",
+            "alternate_generation": None,
+            "reason": None,
+            "overlap_count": overlap_count,
+            "max_relative_divergence": max_relative,
         }
     return output.sort_index(), states
 
@@ -1216,13 +1415,21 @@ def _expand_rename_aliases(tickers: list[str]) -> set[str]:
     expanded: set[str] = set()
     for t in tickers:
         normalized = str(t).strip().upper()
-        if normalized in resolver.RENAME_MAP:
-            new_symbol, _ = resolver.RENAME_MAP[normalized]
+        provider_alias = _price_provider_alias(normalized, resolver)
+        if provider_alias:
             expanded.add(t)
-            expanded.add(new_symbol)
+            expanded.add(provider_alias)
         else:
             expanded.add(t)
     return expanded
+
+
+def _price_provider_alias(ticker: str, resolver: TickerResolver) -> str | None:
+    normalized = str(ticker).strip().upper()
+    if normalized in _PRICE_PROVIDER_ALIAS_MAP:
+        return _PRICE_PROVIDER_ALIAS_MAP[normalized]
+    rename = resolver.RENAME_MAP.get(normalized)
+    return rename[0] if rename else None
 
 
 def _resolve_tickers(all_tickers: list[str]) -> tuple[dict, dict]:
@@ -1238,8 +1445,9 @@ def _resolve_tickers(all_tickers: list[str]) -> tuple[dict, dict]:
     raw_to_yf: dict[str, str] = {}
     for raw, resolution in resolutions.items():
         normalized = str(raw).strip().upper()
-        if normalized in resolver.RENAME_MAP:
-            raw_to_yf[raw] = resolver.RENAME_MAP[normalized][0]
+        provider_alias = _price_provider_alias(normalized, resolver)
+        if provider_alias:
+            raw_to_yf[raw] = provider_alias
         else:
             raw_to_yf[raw] = resolution.price_symbol
     yf_to_raw: dict[str, str] = {}
@@ -1305,14 +1513,21 @@ def fetch_dividend_events(
     """Cash dividend ex-dates per ticker from provider corporate actions.
 
     Full history per ticker (ex-dates years back still contaminate old cost
-    bases at replay). One request per ticker, paced; per-ticker failures are
-    swallowed and logged — a missing row means unknown, never clean, and the
-    scoring gate only fires on known events. Never raises for fetch issues.
+    bases at replay). Fetch each provider symbol once and materialize its
+    events under both the provider symbol and any requested historical alias.
+    Per-provider failures are logged; a missing row means unknown, never clean.
+    Never raises for fetch issues.
     """
     rows = []
+    resolver = TickerResolver()
+    provider_aliases: dict[str, set[str]] = {}
     for ticker in sorted({str(t).strip().upper() for t in tickers if str(t).strip()}):
+        provider = _price_provider_alias(ticker, resolver) or ticker
+        provider_aliases.setdefault(provider, set()).update({ticker, provider})
+
+    for provider in sorted(provider_aliases):
         try:
-            actions = yf.Ticker(ticker).actions
+            actions = yf.Ticker(provider).actions
             if actions is None or actions.empty or "Dividends" not in actions.columns:
                 continue
             pays = actions.loc[actions["Dividends"].fillna(0) > 0, "Dividends"]
@@ -1321,11 +1536,16 @@ def fetch_dividend_events(
                 amount = float(cash)
                 if pd.isna(day) or not math.isfinite(amount) or amount <= 0:
                     continue
-                rows.append(
-                    {"ticker": ticker, "ex_date": day.date(), "cash_amount": amount}
+                rows.extend(
+                    {
+                        "ticker": alias,
+                        "ex_date": day.date(),
+                        "cash_amount": amount,
+                    }
+                    for alias in sorted(provider_aliases[provider])
                 )
         except Exception as exc:  # noqa: BLE001 - per-ticker fetch isolation
-            logger.warning("Dividend fetch failed for %s: %s", ticker, exc)
+            logger.warning("Dividend fetch failed for %s: %s", provider, exc)
         if sleep_s > 0:
             time.sleep(sleep_s)
     return pd.DataFrame(rows, columns=["ticker", "ex_date", "cash_amount"])

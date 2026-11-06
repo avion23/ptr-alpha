@@ -95,11 +95,11 @@ class EligibilityTests(unittest.TestCase):
         self.assertIn("MSFT", eligible)
         self.assertIn("BK->BNY", excluded.get("renamed_resolves_via_successor", []))
 
-    def test_retired_symbol_with_no_successor_is_excluded(self):
+    def test_historically_retired_symbol_stays_eligible_for_history(self):
         eligible, excluded = refresh_prices.select_eligible_assets(["EA", "MSFT"])
-        self.assertNotIn("EA", eligible)
+        self.assertIn("EA", eligible)
         self.assertIn("MSFT", eligible)
-        self.assertIn("EA", excluded.get("retired_no_successor", []))
+        self.assertNotIn("retired_no_successor", excluded)
 
 
 class EndDateTests(unittest.TestCase):
@@ -182,7 +182,11 @@ class RefreshPipelineTests(unittest.TestCase):
         dates = _nyse_dates(start, end)
         tickers = list(dict.fromkeys([*tickers, "SPY"]))
         return pd.DataFrame(
-            {("Close", t): [100.0 + i for i in range(len(dates))] for t in tickers},
+            {
+                (field, ticker): [100.0 + i for i in range(len(dates))]
+                for field in ("Close", "Adj Close")
+                for ticker in tickers
+            },
             index=dates,
         )
 
@@ -197,6 +201,10 @@ class RefreshPipelineTests(unittest.TestCase):
                 ("Close", "MSFT"): [200.0, 0.0, np.nan, 205.0],
                 ("Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
                 ("Close", "ZZZ"): [10.0, 11.0, 12.0, 13.0],
+                ("Adj Close", "AAPL"): [100.0, 101.0, 102.0, 103.0],
+                ("Adj Close", "MSFT"): [200.0, 0.0, np.nan, 205.0],
+                ("Adj Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
+                ("Adj Close", "ZZZ"): [10.0, 11.0, 12.0, 13.0],
             },
             index=dates,
         )
@@ -238,6 +246,8 @@ class RefreshPipelineTests(unittest.TestCase):
             {
                 ("Close", "BNY"): [50.0, 51.0, 52.0, 53.0],
                 ("Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
+                ("Adj Close", "BNY"): [50.0, 51.0, 52.0, 53.0],
+                ("Adj Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
             },
             index=dates,
         )
@@ -300,6 +310,12 @@ class RefreshPipelineTests(unittest.TestCase):
                     for d in dates
                 ],
                 ("Close", "SPY"): [400.0 + i for i in range(len(dates))],
+                ("Adj Close", "AAPL"): [100.0 + i for i in range(len(dates))],
+                ("Adj Close", "MSFT"): [
+                    200.0 if d < pd.Timestamp("2024-01-02") + pd.Timedelta(days=1) else np.nan
+                    for d in dates
+                ],
+                ("Adj Close", "SPY"): [400.0 + i for i in range(len(dates))],
             },
             index=dates,
         )
@@ -318,7 +334,10 @@ class RefreshPipelineTests(unittest.TestCase):
         def call_dependent(self_, fetch_resolved, start, end):
             if fetch_resolved == ["MSFT"]:
                 return pd.DataFrame(
-                    {("Close", "MSFT"): [200.0, 201.0, 202.0, 203.0]},
+                    {
+                        ("Close", "MSFT"): [200.0, 201.0, 202.0, 203.0],
+                        ("Adj Close", "MSFT"): [200.0, 201.0, 202.0, 203.0],
+                    },
                     index=dates,
                 )
             if fetch_resolved == ["ZZZ"]:
@@ -327,6 +346,8 @@ class RefreshPipelineTests(unittest.TestCase):
                 {
                     ("Close", "AAPL"): [100.0, 101.0, 102.0, 103.0],
                     ("Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
+                    ("Adj Close", "AAPL"): [100.0, 101.0, 102.0, 103.0],
+                    ("Adj Close", "SPY"): [400.0, 401.0, 402.0, 403.0],
                 },
                 index=dates,
             )
@@ -347,6 +368,7 @@ class RefreshPipelineTests(unittest.TestCase):
         self.assertIn("AAPL", report.eligible_assets)
         self.assertIn("MSFT", report.eligible_assets)
         self.assertIn("ZZZ", report.unavailable_tickers)
+        self.assertIn("no usable price rows", report.unavailable_reasons["ZZZ"])
         self.assertIn("ZZZ", report.unresolved_tickers)
         check = Database(self.temp_db, read_only=True)
         try:
@@ -359,6 +381,300 @@ class RefreshPipelineTests(unittest.TestCase):
             check.close()
         self.assertEqual(count, 12)  # AAPL(4) + MSFT(4) + SPY(4)
         self.assertEqual(tickers, {"AAPL", "MSFT", "SPY"})
+
+    def test_refresh_reports_individual_provider_error(self):
+        self._seed_transactions(["ZZZ"])
+        report = self._run(pd.DataFrame())
+        self.assertIn("ZZZ", report.unavailable_tickers)
+        self.assertIn(
+            "No price data could be fetched from yfinance",
+            report.unavailable_reasons["ZZZ"],
+        )
+
+
+class CanonicalMergeTests(unittest.TestCase):
+    BASIS = "yfinance-adjusted-close-v1"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.canonical_path = self.tmp / "canonical.duckdb"
+        self.source_path = self.tmp / "source.duckdb"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _seed_generation(self, path, ticker, prices, factors):
+        from analyzer.price_source import (
+            _set_generation_state,
+            _generation_id,
+            _store_generation,
+            ensure_price_generation_schema,
+        )
+
+        generation = _generation_id(ticker, prices, factors, self.BASIS)
+        db = Database(path)
+        try:
+            db.upsert_prices(pd.DataFrame({ticker: prices}))
+            ensure_price_generation_schema(db)
+            _store_generation(db, ticker, generation, prices, factors, self.BASIS)
+            _set_generation_state(db, ticker, generation, "comparable")
+        finally:
+            db.close()
+        return generation
+
+    def _merge(self):
+        return refresh_prices.merge_temp_into_canonical(
+            self.source_path, self.canonical_path, ["COST"]
+        )
+
+    def test_scale_only_overlap_promotes_without_rewriting_existing_prices(self):
+        dates = pd.to_datetime(
+            ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+        )
+        old = pd.Series([100.0, 110.0, 121.0, 133.1], index=dates)
+        old_factors = pd.Series(0.5, index=dates)
+        source_dates = pd.to_datetime(
+            ["2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
+        )
+        source = pd.Series([220.0, 242.0, 266.2, 292.82], index=source_dates)
+        source_factors = pd.Series(1.000001, index=source_dates)
+        self._seed_generation(
+            self.canonical_path, "COST", old, old_factors
+        )
+        source_generation = self._seed_generation(
+            self.source_path, "COST", source, source_factors
+        )
+
+        stats = self._merge()
+        self.assertEqual(stats["price_conflict_tickers"], 0)
+        self.assertEqual(stats["price_unknown_tickers"], 0)
+        self.assertEqual(stats["prices_added"], 1)
+
+        db = Database(self.canonical_path, read_only=True)
+        try:
+            values = db.conn.execute(
+                "SELECT date,close FROM prices WHERE ticker='COST' ORDER BY date"
+            ).fetchall()
+            state = db.conn.execute(
+                "SELECT served_generation,comparability,alternate_generation "
+                "FROM price_generation_state WHERE ticker='COST'"
+            ).fetchone()
+            factor_rows = db.conn.execute(
+                "SELECT date,adjustment_factor FROM price_generation_values "
+                "WHERE ticker='COST' AND generation=? ORDER BY date",
+                [state[0]],
+            ).fetchall()
+            generation_hash = db.conn.execute(
+                "SELECT value_hash FROM price_generations "
+                "WHERE ticker='COST' AND generation=?",
+                [state[0]],
+            ).fetchone()[0]
+        finally:
+            db.close()
+
+        merged = pd.Series([row[1] for row in values], index=pd.to_datetime([row[0] for row in values]))
+        merged_factors = pd.Series(
+            [row[1] for row in factor_rows],
+            index=pd.to_datetime([row[0] for row in factor_rows]),
+        )
+        self.assertEqual(merged.loc[dates].tolist(), old.tolist())
+        self.assertEqual(merged.loc[pd.Timestamp("2024-01-08")], 146.41)
+        self.assertEqual(merged_factors.loc[dates].tolist(), old_factors.tolist())
+        price_scale = old.iloc[-1] / source.loc[pd.Timestamp("2024-01-05")]
+        factor_scale = old_factors.iloc[-1] / source_factors.loc[pd.Timestamp("2024-01-05")]
+        self.assertLess(abs(factor_scale / price_scale - 1.0), 2e-6)
+        self.assertEqual(
+            merged_factors.loc[pd.Timestamp("2024-01-08")],
+            source_factors.iloc[-1] * price_scale,
+        )
+        self.assertNotEqual(
+            merged_factors.loc[pd.Timestamp("2024-01-08")],
+            source_factors.iloc[-1] * factor_scale,
+        )
+        old_returns = [round(old.iloc[i] / old.iloc[i - 1] - 1, 4) for i in range(1, len(old))]
+        merged_old_returns = [
+            round(merged.loc[dates[i]] / merged.loc[dates[i - 1]] - 1, 4)
+            for i in range(1, len(old))
+        ]
+        self.assertEqual(merged_old_returns, old_returns)
+        self.assertEqual(state[1:], ("comparable", None))
+        self.assertTrue(state[0].startswith("yahoo:"))
+        self.assertNotEqual(state[0], source_generation)
+        from analyzer.price_source import _generation_id, canonical_price_hash
+
+        self.assertEqual(
+            generation_hash,
+            canonical_price_hash("COST", merged, self.BASIS, state[0]),
+        )
+        self.assertEqual(
+            state[0],
+            _generation_id("COST", merged, merged_factors, self.BASIS),
+        )
+
+    def test_divergent_return_path_preserves_served_state_and_records_alternate(self):
+        old_dates = pd.to_datetime(
+            ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+        )
+        old = pd.Series([100.0, 110.0, 121.0, 133.1], index=old_dates)
+        old_generation = self._seed_generation(
+            self.canonical_path,
+            "COST",
+            old,
+            pd.Series(0.5, index=old_dates),
+        )
+        source_dates = pd.to_datetime(
+            ["2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
+        )
+        source = pd.Series([220.0, 242.0, 300.0, 310.0], index=source_dates)
+        source_generation = self._seed_generation(
+            self.source_path,
+            "COST",
+            source,
+            pd.Series(1.0, index=source_dates),
+        )
+
+        stats = self._merge()
+        self.assertEqual(stats["price_conflict_tickers"], 1)
+        self.assertEqual(stats["prices_added"], 0)
+        self.assertEqual(
+            refresh_prices.verify_consumption(
+                self.source_path, self.canonical_path, ["COST"]
+            ),
+            0,
+        )
+        db = Database(self.canonical_path)
+        try:
+            db.conn.execute(
+                "DELETE FROM prices WHERE ticker='COST' AND date=DATE '2024-01-04'"
+            )
+            db.publish_snapshot()
+        finally:
+            db.close()
+        self.assertEqual(
+            refresh_prices.verify_consumption(
+                self.source_path, self.canonical_path, ["COST"]
+            ),
+            1,
+        )
+        db = Database(self.canonical_path, read_only=True)
+        try:
+            rows = db.conn.execute(
+                "SELECT date,close FROM prices WHERE ticker='COST' ORDER BY date"
+            ).fetchall()
+            state = db.conn.execute(
+                "SELECT served_generation,comparability,alternate_generation,reason "
+                "FROM price_generation_state WHERE ticker='COST'"
+            ).fetchone()
+        finally:
+            db.close()
+        self.assertEqual([row[1] for row in rows], [100.0, 110.0, 133.1])
+        self.assertEqual(state[0], old_generation)
+        self.assertEqual(state[1], "comparable")
+        self.assertEqual(state[2], source_generation)
+        self.assertIn("price comparability unknown", state[3])
+
+    def test_legacy_source_metadata_is_not_assumed_comparable(self):
+        old_dates = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+        old = pd.Series([100.0, 110.0, 121.0], index=old_dates)
+        old_generation = self._seed_generation(
+            self.canonical_path,
+            "COST",
+            old,
+            pd.Series(0.5, index=old_dates),
+        )
+        source = pd.Series(
+            [220.0, 242.0, 266.2],
+            index=pd.to_datetime(["2024-01-03", "2024-01-04", "2024-01-05"]),
+        )
+        source_db = Database(self.source_path)
+        try:
+            source_db.upsert_prices(pd.DataFrame({"COST": source}))
+        finally:
+            source_db.close()
+
+        stats = self._merge()
+        self.assertEqual(stats["price_unknown_tickers"], 1)
+        self.assertEqual(stats["prices_added"], 0)
+        db = Database(self.canonical_path, read_only=True)
+        try:
+            state = db.conn.execute(
+                "SELECT served_generation,comparability,alternate_generation,reason "
+                "FROM price_generation_state WHERE ticker='COST'"
+            ).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(state[0], old_generation)
+        self.assertEqual(state[1], "comparable")
+        self.assertTrue(state[2].startswith("refresh-unverified:"))
+        self.assertIn("metadata is missing", state[3])
+
+    def test_unknown_served_state_remains_unknown_on_rejected_alternate(self):
+        from analyzer.price_source import _set_generation_state
+
+        old_dates = pd.to_datetime(
+            ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+        )
+        old = pd.Series([100.0, 110.0, 121.0, 133.1], index=old_dates)
+        old_generation = self._seed_generation(
+            self.canonical_path, "COST", old, pd.Series(0.5, index=old_dates)
+        )
+        db = Database(self.canonical_path)
+        try:
+            _set_generation_state(
+                db, "COST", old_generation, "unknown", "prior-alternate", "prior finding"
+            )
+        finally:
+            db.close()
+
+        source_dates = pd.to_datetime(
+            ["2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
+        )
+        source = pd.Series([220.0, 242.0, 300.0, 310.0], index=source_dates)
+        source_generation = self._seed_generation(
+            self.source_path, "COST", source, pd.Series(1.0, index=source_dates)
+        )
+
+        stats = self._merge()
+        self.assertEqual(stats["price_unknown_tickers"], 1)
+        db = Database(self.canonical_path, read_only=True)
+        try:
+            state = db.conn.execute(
+                "SELECT served_generation,comparability,alternate_generation "
+                "FROM price_generation_state WHERE ticker='COST'"
+            ).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(state, (old_generation, "unknown", source_generation))
+
+    def test_consumption_still_detects_missing_accepted_candidate_rows(self):
+        canonical_path = self.tmp / "accepted-canonical.duckdb"
+        source_path = self.tmp / "accepted-source.duckdb"
+        old_dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
+        old = pd.Series([100.0, 110.0], index=old_dates)
+        old_factors = pd.Series(0.5, index=old_dates)
+        source_dates = pd.to_datetime(
+            ["2024-01-02", "2024-01-03", "2024-01-04"]
+        )
+        source = pd.Series([100.0, 110.0, 120.0], index=source_dates)
+        source_factors = pd.Series(0.5, index=source_dates)
+        self._seed_generation(canonical_path, "AAA", old, old_factors)
+        self._seed_generation(source_path, "AAA", source, source_factors)
+
+        refresh_prices.merge_temp_into_canonical(source_path, canonical_path, ["AAA"])
+        db = Database(canonical_path)
+        try:
+            db.conn.execute(
+                "DELETE FROM prices WHERE ticker='AAA' AND date=DATE '2024-01-04'"
+            )
+            db.publish_snapshot()
+        finally:
+            db.close()
+
+        self.assertEqual(
+            refresh_prices.verify_consumption(source_path, canonical_path, ["AAA"]),
+            1,
+        )
+
 
 class SnapshotManifestTests(unittest.TestCase):
     def setUp(self):

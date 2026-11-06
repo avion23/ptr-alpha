@@ -73,42 +73,54 @@ class PriceSnapshot:
 def _compute_ticker_coverage(
     prices: pd.DataFrame, ticker: str, requested_start: date, requested_end: date
 ) -> dict:
-    if ticker not in prices.columns:
-        return {
-            "first": None,
-            "last": None,
-            "days": 0,
-            "gaps": 0,
-        }
+    # Use the full requested window so missing leading and trailing sessions
+    # count alongside internal gaps. These are coverage gaps only; no lifecycle
+    # or terminal status is inferred from a missing quote.
+    from analyzer.persistence.price_repository import nyse_sessions
 
-    series = prices[ticker].dropna()
-    if series.empty:
-        return {
-            "first": None,
-            "last": None,
-            "days": 0,
-            "gaps": 0,
-        }
+    expected_dates = nyse_sessions(requested_start, requested_end)
+    expected_set = set(expected_dates)
+    if ticker in prices.columns:
+        series = prices[ticker].dropna()
+        normalized_dates = pd.DatetimeIndex(series.index).normalize()
+        start_ts = pd.Timestamp(requested_start).normalize()
+        end_ts = pd.Timestamp(requested_end).normalize()
+        in_window = (normalized_dates >= start_ts) & (normalized_dates <= end_ts)
+        series = series.loc[in_window]
+        normalized_dates = normalized_dates[in_window]
+        actual_dates = sorted(set(normalized_dates) & expected_set)
+        first = normalized_dates.min() if len(normalized_dates) else None
+        last = normalized_dates.max() if len(normalized_dates) else None
+        days = len(series)
+    else:
+        actual_dates = []
+        first = last = None
+        days = 0
 
-    first = series.index.min()
-    last = series.index.max()
-    days = len(series)
-
-    # Count expected exchange sessions, not generic weekdays. Generic business
-    # days incorrectly call ordinary market holidays missing observations.
-    from analyzer.persistence.price_repository import NYSE_HOLIDAYS
-
-    expected_dates = pd.bdate_range(first, last)
-    holidays = NYSE_HOLIDAYS.holidays(start=first, end=last)
-    expected_dates = expected_dates.difference(holidays)
-    actual_dates = set(pd.DatetimeIndex(series.index).normalize())
-    gaps = sum(1 for d in expected_dates if d not in actual_dates)
+    if actual_dates:
+        first_session = actual_dates[0]
+        last_session = actual_dates[-1]
+        first_pos = expected_dates.get_loc(first_session)
+        last_pos = expected_dates.get_loc(last_session)
+        leading_gaps = first_pos
+        trailing_gaps = len(expected_dates) - last_pos - 1
+        internal_gaps = last_pos - first_pos + 1 - len(actual_dates)
+    else:
+        # With no observed sessions, the requested window is entirely an
+        # unobserved leading span; this does not mean the series is terminal.
+        leading_gaps = len(expected_dates)
+        internal_gaps = 0
+        trailing_gaps = 0
+    gaps = leading_gaps + internal_gaps + trailing_gaps
 
     return {
-        "first": str(first.date()) if hasattr(first, "date") else str(first),
-        "last": str(last.date()) if hasattr(last, "date") else str(last),
+        "first": first.date().isoformat() if first is not None else None,
+        "last": last.date().isoformat() if last is not None else None,
         "days": days,
         "gaps": gaps,
+        "leading_gaps": leading_gaps,
+        "internal_gaps": internal_gaps,
+        "trailing_gaps": trailing_gaps,
     }
 
 
@@ -146,7 +158,10 @@ def create_snapshot(
     prices = prices.dropna(axis=0, how="all")
 
     if prices.empty:
-        coverage_by_ticker = {}
+        coverage_by_ticker = {
+            ticker: _compute_ticker_coverage(prices, ticker, start, end)
+            for ticker in tickers
+        }
         resolved = 0
         unresolved = tuple(tickers)
         total_rows = 0

@@ -5,6 +5,7 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -2084,23 +2085,81 @@ def member_score(
     print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
 
 
+class RecommendationRule(str, Enum):
+    SUMMED_EDGE = "summed-edge"
+    OLDTOOL_JULY = "oldtool-july"
+    OLDTOOL_AUGUST = "oldtool-august"
+
+
+def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
+    import json
+
+    from analyzer.member_score_data import load_roster
+    from analyzer.oldtool_data import load_oldtool_inputs
+    from analyzer.oldtool_ranking import (
+        LegacyVariant,
+        ReturnBasis,
+        ScoreFilter,
+        rank_oldtool_tickers,
+    )
+
+    variant = LegacyVariant.JULY_12657CA7 if rule is RecommendationRule.OLDTOOL_JULY else LegacyVariant.AUGUST_ACCB30F9
+    people, roster_label = load_roster(Path(roster) if roster else None)
+    frame_date = _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD", date.today())
+    with Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True) as db:
+        purchases, track, metadata = load_oldtool_inputs(
+            db, people, frame_date, decision,
+            "july" if variant is LegacyVariant.JULY_12657CA7 else "august",
+        )
+        ranked = rank_oldtool_tickers(
+            purchases, track, as_of=decision, variant=variant,
+            return_basis=ReturnBasis.LEGACY_DISCLOSURE_ON_OR_AFTER, return_horizon_days=90,
+            score_origin="ticker_history", score_filter=ScoreFilter.POSITIVE_ONLY,
+            top_n=min(top, 20),
+        )
+        snapshot_path = str(db.db_path)
+    print(f"snapshot: {snapshot_path}")
+    print(roster_label)
+    print(f"as of: {decision.date()}; rule: {variant.value}; positive raw scores only; legacy top-20 cap")
+    print("Training return: first close on or after disclosure, not Q1 or strictly-after-disclosure Q2.")
+    print("Port adaptations: Bioguide identity and current purchase eligibility; July original had no positive filter.")
+    print(json.dumps(metadata, default=str))
+    if ranked.empty:
+        print("No positive-scoring ticker has at least three qualifying distinct buyers.")
+        return
+    names = {person["id"]: person["name"].get("official_full") or person["name"]["last"] for person in people}
+    ranked["buyers"] = ranked["buyers"].map(lambda buyers: "; ".join(names.get(person, person) for person in buyers))
+    print(ranked[["ticker", "signal_score", "signal_score_raw", "num_buyers", "scored_buyers",
+                  "score_origin", "partial_windows_used", "buyers"]].to_string(
+        index=False, float_format=lambda value: f"{value:.3f}",
+    ))
+    print("Scores are legacy buyer-history averages in percentage points, not summed posterior edges or profit forecasts.")
+
+
 @app.command("recommend")
 def recommend(
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
-    top: int = typer.Option(25, "--top", help="Number of stocks to print"),
+    top: int = typer.Option(25, "--top", help="Number of stocks to print; legacy rules cap at 20"),
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
+    rule: RecommendationRule = typer.Option(  # noqa: B008
+        RecommendationRule.SUMMED_EDGE, "--rule", help="Summed member edge or either positive-only legacy port"
+    ),
 ):
-    """Rank stocks by the summed scores of the members who bought them (read-only).
+    """Rank stocks by summed member edge or either positive-only legacy rule (read-only).
 
-    A purchase is active when disclosed by --as-of and not older than 90 days.
-    Entry reference, latest close and their ratio are information only.
+    Summed-edge purchases are active through transaction date + 90 days.
+    Legacy rules require three distinct buyers in a 28-day disclosure window.
+    Entry/current price references on the summed-edge list are information only.
     """
     from analyzer.member_score import active_purchases, score_as_of, stock_signal
     from analyzer.member_score_data import latest_closes
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
+    if rule is not RecommendationRule.SUMMED_EDGE:
+        _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date)
+        return
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
         data_dir, roster, canonical_date
     )

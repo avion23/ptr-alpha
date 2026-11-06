@@ -386,7 +386,7 @@ def _refusal_reason(result, candidate) -> str:
 def run_pipeline(
     data_dir: str | Path, years: list[int] | None = None, *,
     local_workers: int = 3, gemini_workers: int = 0, glm_workers: int = 0,
-    refresh_recipe: bool = False, publish_every: int = 100,
+    refresh_recipe: bool = False,
     lease_seconds: int = 3600, database: Database | None = None,
     doc_ids: list[str] | None = None, extract_doc_ids: list[str] | None = None,
     replay_only: bool = False,
@@ -398,7 +398,8 @@ def run_pipeline(
 
     ``replay_only`` re-ingests stored API results of documents without canonical
     rows through the current admission path: no worker, dispatch or escalation.
-    Each run publishes one snapshot after the batch finishes.
+    Each successful run publishes one snapshot after the batch finishes. A failed
+    run retains committed admissions without replacing the published snapshot.
     """
     assert_publication_allowed(Path(data_dir) / "congress.duckdb")
     from analyzer.download import HouseTransactionSource
@@ -411,8 +412,8 @@ def run_pipeline(
         capacities = dict.fromkeys(capacities, 0)
     elif any(type(n) is not int or n < 0 for n in capacities.values()) or not any(capacities.values()):
         raise ValueError("worker slots must be nonnegative, with at least one enabled lane")
-    if publish_every < 1 or lease_seconds < 1:
-        raise ValueError("publish_every and lease_seconds must be positive")
+    if lease_seconds < 1:
+        raise ValueError("lease_seconds must be positive")
     lanes = [lane for lane, n in capacities.items() if n]
     recipes = {lane: extraction_recipe(lane) for lane in lanes}
     base = Path(data_dir).resolve()

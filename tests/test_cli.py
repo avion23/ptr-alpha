@@ -59,7 +59,7 @@ class TestCliApp(unittest.TestCase):
         self.assertEqual(json.loads(result.output), summary)
         run.assert_called_once_with("fixture-data", [2024], local_workers=3,
                                     gemini_workers=0, glm_workers=0,
-                                    refresh_recipe=False, publish_every=100)
+                                    refresh_recipe=False)
         with (
             patch("analyzer.ocr.coordinator.run_pipeline") as run,
             patch("analyzer.ocr.coordinator.pipeline_status", return_value=summary) as status,

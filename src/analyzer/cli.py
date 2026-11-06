@@ -782,7 +782,6 @@ def pipeline(
     gemini_workers: int = typer.Option(0, min=0, help="Explicit billable Gemini slots; zero disables Gemini"),
     glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
     refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
-    publish_every: int = typer.Option(100, min=1),
     replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored GLM/Gemini results of documents without canonical rows; no workers, no dispatch, one snapshot"),
 ):
     """Run the durable document coordinator, or inspect its published status."""
@@ -805,7 +804,7 @@ def pipeline(
             routed_scope["extract_doc_ids"] = extract_doc_id
         result = run_pipeline(data_dir, year, local_workers=local_workers,
                               gemini_workers=gemini_workers, glm_workers=glm_workers,
-                              refresh_recipe=refresh_recipe, publish_every=publish_every, **routed_scope)
+                              refresh_recipe=refresh_recipe, **routed_scope)
     print(json.dumps(result, default=str))
     if not status:
         _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))

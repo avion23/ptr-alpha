@@ -319,6 +319,52 @@ def test_original_cor_identity_keeps_historical_price_guard():
         conn.close()
 
 
+@pytest.mark.parametrize("reverse_input", [False, True])
+def test_largest_amount_row_keeps_its_classification_deterministically(reverse_input):
+    rows = [
+        {
+            "id": 1,
+            "doc_id": "largest-within",
+            "person_id": "A000001",
+            "issuer_id": "CIK-A",
+            "sic2": "36",
+            "transaction_date": pd.Timestamp("2024-01-02"),
+            "direction": "purchase",
+            "ticker": "AAA",
+            "amount_midpoint": 500.0,
+            "jurisdiction_state": "WITHIN",
+            "jurisdiction_reason": None,
+            "J": 1,
+        },
+        {
+            "id": 2,
+            "doc_id": "smaller-unknown",
+            "person_id": "A000001",
+            "issuer_id": "CIK-A",
+            "sic2": "36",
+            "transaction_date": pd.Timestamp("2024-01-02"),
+            "direction": "purchase",
+            "ticker": "AAA",
+            "amount_midpoint": 50.0,
+            "jurisdiction_state": "UNKNOWN",
+            "jurisdiction_reason": "assignment_missing",
+            "J": pd.NA,
+        },
+    ]
+    if reverse_input:
+        rows.reverse()
+
+    episodes, collapsed = jurisdiction_data._collapse_refilings(pd.DataFrame(rows))
+
+    assert collapsed == 1
+    assert len(episodes) == 1
+    assert episodes.loc[0, "amount_midpoint"] == 500.0
+    assert episodes.loc[0, "doc_id"] == "largest-within"
+    assert episodes.loc[0, "jurisdiction_state"] == "WITHIN"
+    assert episodes.loc[0, "J"] == 1
+    assert episodes.loc[0, "sic2"] == "36"
+
+
 def test_empty_canonical_input_returns_explicit_priced_frame():
     conn = _db()
     try:

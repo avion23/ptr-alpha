@@ -312,6 +312,8 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
                            normalization_recipe=candidate["normalization_recipe"],
                            raw_row_count=candidate["raw_row_count"],
+                           cleared_notification_claims=sum(
+                               1 for row in candidate["rows"] if row["cleared_notification_claim"]),
                            dropped_rows={key: len(value) if isinstance(value, list) else value
                                          for key, value in candidate["findings"].items()}),
             raw_count=candidate["raw_row_count"],

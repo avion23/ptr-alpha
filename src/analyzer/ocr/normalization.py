@@ -350,14 +350,11 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         if conflicts:
             findings.setdefault("raw_cell_consistency", []).extend(conflicts)
             continue
+        # validate_transactions already cleared a notification claim dated after
+        # filing and kept the lot; record that clearing on the row.
         notification_claim = _strict_date(_tx_notification_date(claim))
-        if notification_claim is not None and notification_claim > filing:
-            findings.setdefault("notification_after_filing", []).append({
-                "source_occurrence": source_occurrence,
-                "field": "notification_date", "notification_date": notification_claim.isoformat(),
-                "filing_date": filing.isoformat(),
-            })
-            continue
+        row["cleared_notification_claim"] = (notification_claim.isoformat()
+                                             if notification_claim is not None and notification_claim > filing else None)
         row["raw_instrument_type"] = row.get("raw_instrument_type", row.get("instrument_type"))
         row["raw_strike_price"] = row.get("raw_strike_price", row.get("strike_price"))
         try:

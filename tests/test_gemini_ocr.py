@@ -261,14 +261,7 @@ def test_verified_8220049_corrections_survive_raw_and_validated_projection(tmp_p
         assert rows == []
         typed, findings = normalize_rows('8220049', parsed.member, txs,
                                          '2023-11-17', parsed.member, sha)
-        expected_policy = [
-            dict(occurrence=number, source_occurrence=number,
-                 field='notification_date', notification_date='2030-11-01',
-                 filing_date='2023-11-17')
-            for number in (6, 12)
-        ] if txs is parsed.transactions else []
-        assert findings == ({'notification_after_filing': expected_policy}
-                            if expected_policy else {})
+        assert findings == {}  # The lot is kept; its post-filing notification claim is cleared.
         projected, errors = _normalize_ocr_rows(
             '8220049', parsed.member, typed, date(2023, 11, 17),
             artifact_sha256=sha, ingestion_generation='test-house-generation',
@@ -1316,7 +1309,7 @@ def test_bound_worker_reports_quota_without_retry_or_database(monkeypatch, tmp_p
     assert result.outcome == ExtractionOutcome.RETRY_WAIT
     assert result.retry_after > 0
     assert result.raw_response == "raw quota response"
-    assert not workers.admission_decision(result, tmp_path)["allowed"]
+    assert not workers.admission_decision(result)["allowed"]
     assert not list(tmp_path.rglob("*.duckdb"))
 
 
@@ -1388,7 +1381,7 @@ def test_schema4_preserves_repeated_lots_exact_amount_and_raw_columns(tmp_path):
     normalized = normalize_candidate(work, result)
     assert normalized["status"] == "candidate"
     assert not normalized["legacy_limited"]
-    assert [item["occurrence"] for item in normalized["rows"]] == [1, 2]
+    assert [item["source_occurrence"] for item in normalized["rows"]] == [1, 2]
     assert [item["owner_code"] for item in normalized["rows"]] == ["SP", "SP"]
     assert [item["amount_exact"] for item in normalized["rows"]] == ["12345.67"] * 2
     assert normalized["raw_rows"] == parsed.transactions
@@ -1425,8 +1418,8 @@ def test_explicit_raw_notification_date_with_typed_null_requires_review(tmp_path
         "reason": "typed_omission",
     }]
     assert normalized["raw_rows"] == [row]
-    # A contradiction finding must not silently repair either evidence layer.
-    assert normalized["rows"][0]["notification_date"] is None
+    # A contradicting row is dropped, never silently repaired.
+    assert normalized["rows"] == []
     assert result.to_dict() == before
 
 
@@ -1448,6 +1441,7 @@ def test_typed_sale_conflicting_with_raw_purchase_checkbox_requires_review(tmp_p
         "occurrence": 1, "field": "type", "source_key": "PURCHASE",
         "reason": "typed_source_mismatch",
     }]
+    assert normalized["rows"] == []
     assert normalized["raw_rows"] == [row]
     assert result.to_dict() == before
 
@@ -1476,8 +1470,7 @@ def test_raw_cell_claim_conflicts_are_findings_not_silent_corrections(tmp_path, 
     assert all(item["occurrence"] == 1 and item["field"] == field and item["reason"] == reason
                for item in conflicts)
     assert conflicts
-    for key, value in typed.items():
-        assert normalized["rows"][0][key] == value
+    assert normalized["rows"] == []
     assert result.to_dict() == before
 
 

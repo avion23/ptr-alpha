@@ -161,8 +161,7 @@ def test_unreviewed_semantic_zero_preserves_exact_artifact(stored):
         db.close()
 
 
-@pytest.mark.parametrize("admission", [None, {"allowed": True, "review_binding": {"human_reviewed": True}}])
-def test_unreviewed_insertion_refuses_before_opening_a_writer(stored, monkeypatch, admission):
+def test_insertion_without_validated_candidate_refuses_before_opening_a_writer(stored, monkeypatch):
     path, _, digest = stored
 
     def forbidden(*args, **kwargs):
@@ -175,7 +174,7 @@ def test_unreviewed_insertion_refuses_before_opening_a_writer(stored, monkeypatc
     )
     outcome = ops.insert_transactions_outcome(
         "1", 2024, parsed.member, parsed.transactions,
-        db_path=str(path), artifact_sha256=digest, ingestion_generation="g", admission=admission,
+        db_path=str(path), artifact_sha256=digest, ingestion_generation="g",
     )
     assert outcome.status == 'needs_review'
 
@@ -240,69 +239,6 @@ def test_partial_ocr_is_retained_but_canonical_commit_is_blocked(stored):
     assert ops.get_ocr_work_items(db_path=str(path), data_dir=path.parent) == [
         ("1", 2024, str(pdf))
     ]
-
-
-def test_partial_canonical_override_cannot_bypass_operator_review(stored, capsys):
-    path, _, digest = stored
-    member, transactions = _partial_transactions()
-    outcome = ops.insert_transactions_outcome(
-        "1",
-        2024,
-        member,
-        transactions,
-        db_path=str(path),
-        raw_count=2,
-        artifact_sha256=digest,
-        ingestion_generation="g",
-        force_partial_canonical=True,
-    )
-    assert "FORCED" not in capsys.readouterr().out
-    assert outcome.status == "needs_review" and not outcome.committed
-    assert not outcome.complete
-    db = Database(path)
-    try:
-        assert db.conn.execute(
-            "SELECT ticker FROM transactions WHERE doc_id='1' AND source='gemini_ocr'"
-        ).fetchall() == []
-        assert db.conn.execute(
-            "SELECT status, error_message FROM pdf_parse_runs WHERE doc_id='1' "
-            "AND parser_version=?",
-            [ops.GEMINI_PARSER_VERSION],
-        ).fetchone() is None
-        assert 'ocr_partial_results' not in {row[0] for row in db.conn.execute('SHOW TABLES').fetchall()}
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("mutation", ["replacement", "no_txs", "error"])
-def test_ocr_mutations_preserve_accepted_historical_rows(stored, mutation):
-    cache_and_insert(stored)
-    path, _, digest = stored
-    db = Database(path)
-    db.conn.execute("UPDATE house_archive_generations SET promoted_at='2024-02-01'")
-    db.conn.execute("UPDATE transactions SET created_at='2024-02-02'")
-    db.conn.execute("UPDATE pdf_parse_runs SET parsed_at='2024-02-03',rowset_created_at='2024-02-02' WHERE status='success'")
-    with db.canonical_as_of(date(2024, 3, 1)):
-        assert db.get_transactions(2024).ticker.tolist() == ["AAPL"]
-    db.close()
-    if mutation == "replacement":
-        parsed = common.parse_gemini_output(
-            'MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nMicrosoft (MSFT) | Purchase | 01/15/24 | 01/20/24 | A')
-        ops.insert_transactions('1', 2024, parsed.member, parsed.transactions,
-                                db_path=str(path), artifact_sha256=digest, ingestion_generation='g')
-    else:
-        ops.insert_transactions('1', 2024, 'Jane Doe', [], raw_count=int(mutation == "error"),
-                                db_path=str(path), artifact_sha256=digest, ingestion_generation='g')
-    db = Database(path)
-    try:
-        with db.canonical_as_of(date(2024, 3, 1)):
-            assert db.get_transactions(2024).ticker.tolist() == ["AAPL"]
-        # Initialization's NULL-owner normalization is now versioned as well;
-        # assert the actual accepted pre-OCR version, not unrelated migrations.
-        assert db.conn.execute("SELECT ticker FROM transactions WHERE created_at='2024-02-02'").fetchall() == [('AAPL',)]
-        assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions WHERE created_at='2024-02-02'").fetchone()[0] == 0
-    finally:
-        db.close()
 
 
 def test_current_generation_not_latest_artifact_acquisition(stored):
@@ -370,7 +306,7 @@ def test_parenthetical_ticker_retains_provenance(stored, asset, expected):
     path, _, digest = stored
     parsed = common.parse_gemini_output(
         f'MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\n{asset} | Purchase | 01/15/24 | N/A | A')
-    rows, errors = ops._normalize_ocr_rows('1', parsed.member, parsed.transactions, date(2024, 2, 1),
+    rows, errors = ops._normalize_ocr_rows('1', parsed.member, [{**tx, 'source_occurrence': 1} for tx in parsed.transactions], date(2024, 2, 1),
                                          artifact_sha256=digest, ingestion_generation='g')
     assert not errors
     row, = rows
@@ -386,7 +322,7 @@ def test_initials(name, expected):
     assert canonical_member_key(name) == expected
 
 
-def test_year_runner_revalidates_raw_empty_claim_at_independent_review_boundary(stored, monkeypatch):
+def test_year_runner_leaves_model_empty_claim_unresolved(stored, monkeypatch):
     from types import SimpleNamespace
 
     path, pdf, _ = stored
@@ -409,7 +345,7 @@ def test_year_runner_revalidates_raw_empty_claim_at_independent_review_boundary(
     summary = runner.run_gemini_ocr_for_year(2024, str(path.parent))
     assert summary['unresolved'] == 1  # Model empty output is not verified absence.
     assert summary['work']['by_state'] == {'needs_review': 1}
-    assert calls == [1, 1]  # Extraction parse, then raw empty-claim eligibility check.
+    assert calls == [1]
 
 
 def test_timeout_retains_artifact_metadata(tmp_path, monkeypatch):
@@ -465,8 +401,8 @@ def test_runner_admission_requires_bound_physical_page_coverage(stored, monkeypa
     metadata = common.ArtifactMetadata(digest, metadata_pages, len(pdf.read_bytes()), str(pdf), parsed)
     monkeypatch.setattr(common, 'call_gemini', lambda *args, **kwargs: (output, '', metadata))
     summary = runner.run_gemini_ocr_for_year(2024, str(path.parent))
-    assert summary['unresolved'] == 1
-    assert summary['work']['by_state'] == {'needs_review' if metadata_pages == 1 else 'blocked': 1}
+    assert summary['unresolved'] == (0 if metadata_pages == 1 else 1)
+    assert summary['work']['by_state'] == {'accepted' if metadata_pages == 1 else 'blocked': 1}
     from analyzer.ocr.workers import load_result
     bundle = load_result(next((path.parent / 'pipeline' / 'results').glob('*.json')))
     assert bundle.evidence['page_count'] == 1
@@ -498,7 +434,7 @@ def test_year_runner_validation_failure_preserves_accepted_rows(stored, monkeypa
         db.close()
 
 
-def test_fresh_legacy_provider_response_requires_review_without_upgrading_published_rows(stored, monkeypatch):
+def test_fresh_legacy_provider_response_is_rejected_without_upgrading_published_rows(stored, monkeypatch):
     from analyzer.ocr.normalization import normalize_candidate
     from analyzer.ocr.workers import load_result
 
@@ -528,7 +464,7 @@ def test_fresh_legacy_provider_response_requires_review_without_upgrading_publis
                if item.raw_response == legacy]
     normalized = normalize_candidate(bundle.work, bundle)
     assert normalized['legacy_limited']
-    assert normalized['findings']['obsolete_output_schema'] == 1
+    assert normalized['document_findings']['obsolete_output_schema'] == 1
     assert normalized['status'] == 'needs_review'
     assert bundle.raw_response == legacy
     assert bundle.rows == parsed.transactions

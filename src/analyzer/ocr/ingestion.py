@@ -2117,6 +2117,7 @@ def _verified_final_admission(conn, doc_id, admission):
             "raw_result_id": admission["raw_result_id"],
             "raw_row_count": admission["raw_row_count"],
             "admitted_row_count": len(expected), "dropped_rows": admission["dropped_rows"],
+            "cleared_notification_claims": admission["cleared_notification_claims"],
             "final_projection_sha256": digest}
 
 

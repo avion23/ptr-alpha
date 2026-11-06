@@ -397,8 +397,8 @@ def run_pipeline(
     results may escalate to configured API lanes; a retry is not an escalation.
 
     ``replay_only`` re-ingests stored API results of documents without canonical
-    rows through the current admission path: no worker, dispatch or escalation,
-    and one snapshot publication at the end.
+    rows through the current admission path: no worker, dispatch or escalation.
+    Each run publishes one snapshot after the batch finishes.
     """
     assert_publication_allowed(Path(data_dir) / "congress.duckdb")
     from analyzer.download import HouseTransactionSource
@@ -438,9 +438,6 @@ def run_pipeline(
                 extraction_scope = [item for item in scope if item["doc_id"] in requested]
             source = HouseTransactionSource(settings, db=db)
             stack.callback(source.close)
-            # Ownership may follow price, metadata, or other maintenance writes.
-            # A document-only signature cannot establish whole-database freshness.
-            publication = None if replay_only else db.publish_snapshot()
             scoped = {(s["archive_year"], s["generation_id"], s["doc_id"]): s for s in scope}
             scoped_doc_ids = sorted({s["doc_id"] for s in scope})
             extraction_doc_ids = sorted({s["doc_id"] for s in extraction_scope})
@@ -895,8 +892,6 @@ def run_pipeline(
                             glm_limit = min(glm_workers, glm_limit + 1)
                             glm_successes = 0
                     completed += 1
-                    if completed % publish_every == 0:
-                        publication = db.publish_snapshot()
             for year, generation in unresolved:
                 if not db.get_unresolved_house_doc_ids(year, generation):
                     db.mark_house_generation_parse_complete(year, generation)

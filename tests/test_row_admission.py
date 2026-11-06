@@ -232,6 +232,18 @@ def test_a_normal_run_publishes_one_snapshot_not_one_per_admitted_document(env, 
     assert len(list((root / "congress.duckdb.snapshots").glob("*.duckdb"))) <= 2
 
 
+def test_normal_run_publishes_exactly_one_snapshot_for_the_batch(env, monkeypatch):
+    db, root = env
+    for doc in ("a", "b", "c"):
+        publish(bundle(register(db, root, doc), [row()]), root)
+    snapshots = root / "congress.duckdb.snapshots"
+    before = len(list(snapshots.glob("*.duckdb"))) if snapshots.exists() else 0
+
+    run_normal(db, root, monkeypatch)
+
+    assert len(list(snapshots.glob("*.duckdb"))) - before == 1
+
+
 def test_replay_admits_the_stored_result_with_the_most_admitted_rows(env):
     db, root = env
     glm = register(db, root, "d", ExtractionLane.GLM)

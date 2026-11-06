@@ -181,7 +181,24 @@ def excess_return(
     status is OK. Callers decide maturity from :func:`return_window`; this
     function only prices the window.
     """
-    entry, exit_date = return_window(start, rule, horizon_days)
+    return excess_return_for_window(
+        closes, ticker, *return_window(start, rule, horizon_days)
+    )
+
+
+def excess_return_for_window(
+    closes: dict[tuple[str, int], tuple[float, object, object, object]],
+    ticker: str,
+    entry,
+    exit_date,
+) -> tuple[float, ReturnStatus]:
+    """Price selected endpoint sessions using the shared Q1/Q2 calculation.
+
+    Window selection (including an evidenced terminal exit) belongs to the
+    caller; this function only prices the supplied sessions.
+    """
+    entry = pd.Timestamp(entry).normalize()
+    exit_date = pd.Timestamp(exit_date).normalize()
     if exit_date < entry:
         return math.nan, ReturnStatus.EMPTY_WINDOW
     keys = [

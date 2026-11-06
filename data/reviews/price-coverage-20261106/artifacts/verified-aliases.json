@@ -1,0 +1,28 @@
+[
+  {
+    "ticker": "MMC",
+    "provider": "MRSH",
+    "relation": "same_security_rename",
+    "evidence_url": "https://marshmclennan.com/news-events/2025/december/marsh-mclennan-to-change-nyse-symbol-to-mrsh.html"
+  },
+  {
+    "ticker": "ANTM",
+    "provider": "ELV",
+    "relation": "same_security_rename",
+    "evidence_url": "https://www.elevancehealth.com/newsroom/anthem-inc-shareholders-approve-corporate-rebranding-new-name"
+  },
+  {
+    "ticker": "WLTW",
+    "provider": "WTW",
+    "relation": "same_security_rename",
+    "evidence_url": "https://investors.wtwco.com/news-releases/news-release-details/willis-towers-watson-announces-nasdaq-ticker-symbol-change-wltw"
+  },
+  {
+    "ticker": "UTX",
+    "provider": "RTX",
+    "relation": "verified_preterminal_history",
+    "last_session": "2020-04-02",
+    "evidence_url": "https://www.sec.gov/Archives/edgar/data/101829/000114036120008397/nc10010681x2_ex99-2.htm",
+    "unverified_after": "2020-04-03 distribution of CARR and OTIS requires a three-security basket; no post-event RTX substitution"
+  }
+]

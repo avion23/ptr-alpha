@@ -63,19 +63,6 @@ new source-grounded Gemini plus GLM review are required before explicit manual
 release through the publication guard; no force bypass. Model names and valid
 JSON alone are not source-fidelity evidence.
 
-`cron/backlog_ocr.sh` now invokes that coordinator once, with three local and
-two GLM slots (Gemini disabled), rather than running `glm_stage.py` year loops.
-The six-hour deadline reserves five minutes for backup/doctor work; both tail
-steps use the remaining deadline. Its wrapper `flock` prevents duplicate cron
-invocations but is not a substitute for the database owner lease. GLM quota
-exhaustion uses lane-local backoff for the configured two GLM provider slots,
-with retries/blocked work in structured status, not a billing/quota probe;
-no leftover-count regex claims quota exhaustion or archive completion.
-The existing backup preserves the staged GLM audit corpus, not the canonical
-database or the coordinator spool. Coordinator, backup, and doctor failures
-all make the wrapper fail. This tracked change does not deploy a crontab or
-modify running processes.
-
 - `cron/crontab.txt` — source of truth (`@REPO@` placeholder).
 - `cron/install.sh` — dry-run diff / `-y` apply with timestamped backup.
 - `cron/weekly_prices.sh` — Tue/Thu/Sat 00:17 UTC: refresh + merge + snapshot.

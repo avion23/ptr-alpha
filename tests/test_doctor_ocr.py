@@ -1,11 +1,9 @@
-"""OCR pipeline observability: doctor staging/cron checks + freshness.
+"""OCR pipeline observability: doctor staging checks + freshness.
 
 Review finding 12 (ocr-pipeline-astra-review-20261018.md): ``glm_stage.py
-stage`` exits 0 even when individual documents error and ``backlog_ocr.sh``
-returns only the doctor status, so an entirely broken OCR drain can look
-successful. These tests pin the fail-loud monitors that close that gap:
-staging disposition counts with retry/audit starvation, nightly drain
-engagement, OCR staging freshness, and House ingestion freshness.
+stage`` exits 0 even when individual documents error. These tests pin the
+fail-loud monitors that close that gap: staging disposition counts with
+retry/audit starvation, OCR staging freshness, and House ingestion freshness.
 
 Every case runs in temporary directories with injected clocks; no network,
 and ``data/congress.duckdb`` is never opened.
@@ -342,16 +340,6 @@ class OcrStagingCheckTest(TestCase):
             ),
             patch.object(
                 doctor_mod,
-                "_staging_backup_check",
-                return_value=FreshnessCheck("staging.backup.freshness", "fresh", True),
-            ),
-            patch.object(
-                doctor_mod,
-                "_ocr_cron_check",
-                return_value=FreshnessCheck("cron.ocr.engagement", "fresh", True),
-            ),
-            patch.object(
-                doctor_mod,
                 "_heartbeat",
                 return_value=FreshnessCheck("doctor.alive", "fresh", True),
             ),
@@ -361,17 +349,13 @@ class OcrStagingCheckTest(TestCase):
                 return_value=FreshnessCheck("crontab.contract", "synthetic", True),
             ),
         ):
-            results = doctor_mod.check(
-                SimpleNamespace(), staging_root=root, ocr_log_root=root / "logs"
-            )
+            results = doctor_mod.check(SimpleNamespace(), staging_root=root)
 
         self.assertEqual(
             [
                 "fixture.monitoring",
                 "artifacts.consumed",
                 "staging.ocr.backlog",
-                "staging.backup.freshness",
-                "cron.ocr.engagement",
                 "doctor.alive",
                 "crontab.contract",
             ],
@@ -393,7 +377,6 @@ class OcrStagingCheckTest(TestCase):
         self.assertEqual(1, exit_code, output.getvalue())
         self.assertIn("[UNKNOWN] staging.ocr.backlog", output.getvalue())
         self.assertIn("[PASS] fixture.monitoring", output.getvalue())
-        self.assertIn("[PASS] cron.ocr.engagement", output.getvalue())
         self.assertIn("doctor: 1 CHECK(S) FAILED", output.getvalue())
 
 
@@ -476,141 +459,6 @@ def test_asset_review_info_counts_only_successful_unaudited_records(tmp_path):
     )
 
 
-def test_staging_backup_freshness_missing_empty_stale_and_fresh(tmp_path):
-    fix = "run bash cron/backlog_ocr.sh manually or wait for the 03:30 UTC cron; the wrapper snapshots after staging"
-    missing = doctor_mod._staging_backup_check(tmp_path / "missing", now=NOW)
-    assert missing.mark == "FAIL"
-    assert fix in missing.detail
-
-    empty_root = tmp_path / "empty"
-    empty_root.mkdir()
-    empty = doctor_mod._staging_backup_check(empty_root, now=NOW)
-    assert empty.mark == "FAIL"
-    assert fix in empty.detail
-
-    stale_root = tmp_path / "stale"
-    stale_root.mkdir()
-    stale_tar = stale_root / "glm-backlog-old.tar.gz"
-    stale_tar.write_bytes(b"snapshot")
-    os.utime(stale_tar, (NOW - 8.1 * 86_400, NOW - 8.1 * 86_400))
-    stale = doctor_mod._staging_backup_check(stale_root, now=NOW)
-    assert stale.mark == "FAIL"
-    assert "8.1d old" in stale.detail
-    assert fix in stale.detail
-
-    fresh_root = tmp_path / "fresh"
-    fresh_root.mkdir()
-    fresh_tar = fresh_root / "glm-backlog-new.tar.gz"
-    fresh_tar.write_bytes(b"snapshot")
-    os.utime(fresh_tar, (NOW - 8 * 86_400, NOW - 8 * 86_400))
-    fresh = doctor_mod._staging_backup_check(fresh_root, now=NOW)
-    assert fresh.mark == "PASS", fresh.detail
-    assert "limit 8d" in fresh.detail
-
-
-class OcrCronEngagementTest(TestCase):
-    def test_fresh_completed_run_passes(self):
-        log_root = Path(tempfile.mkdtemp())
-        _write_run_dir(log_root, "20261031", log_text="doctor exit=0\n")
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("doctor exit=0", check.detail)
-
-    def test_never_fired_fails_with_install_command_when_cron_line_absent(self):
-        with patch.object(
-            doctor_mod.subprocess,
-            "run",
-            return_value=SimpleNamespace(returncode=0, stdout="0 2 * * * prices\n"),
-        ):
-            check = doctor_mod._ocr_cron_check(
-                Path(tempfile.mkdtemp()) / "absent", today=TODAY
-            )
-        self.assertFalse(check.ok)
-        self.assertIn("never fired", check.detail)
-        self.assertIn("cron/install.sh", check.detail)
-
-    def test_never_fired_says_awaiting_schedule_when_cron_line_present(self):
-        with patch.object(
-            doctor_mod.subprocess,
-            "run",
-            return_value=SimpleNamespace(
-                returncode=0,
-                stdout="30 3 * * * /srv/insider-trading/cron/backlog_ocr.sh\n",
-            ),
-        ):
-            check = doctor_mod._ocr_cron_check(
-                Path(tempfile.mkdtemp()) / "absent", today=TODAY
-            )
-        self.assertFalse(check.ok)
-        self.assertIn(
-            "installed in crontab; awaiting first scheduled firing at 03:30 UTC",
-            check.detail,
-        )
-        self.assertNotIn("cron/install.sh", check.detail)
-
-    def test_run_dir_boundary_2d_passes_3d_is_dead(self):
-        log_root = Path(tempfile.mkdtemp())
-        _write_run_dir(log_root, "20261030")  # 2d before TODAY
-        self.assertTrue(doctor_mod._ocr_cron_check(log_root, today=TODAY).ok)
-        dead_root = Path(tempfile.mkdtemp())
-        _write_run_dir(dead_root, "20261029")  # 3d before TODAY
-        check = doctor_mod._ocr_cron_check(dead_root, today=TODAY)
-        self.assertFalse(check.ok)
-        self.assertIn("drain is dead", check.detail)
-        self.assertIn("20261029", check.detail)
-
-    def test_missing_run_log_fails_as_truncated(self):
-        log_root = Path(tempfile.mkdtemp())
-        _write_run_dir(log_root, "20261101", make_log=False)
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("in progress", check.detail)
-
-    def test_recent_run_without_doctor_exit_is_in_progress(self):
-        log_root = Path(tempfile.mkdtemp())
-        run_dir = _write_run_dir(
-            log_root,
-            "20261101",
-            log_text="ocr backlog start\n--- staging year 2017 ---\n",
-        )
-        started = NOW - 2 * 3600
-        os.utime(run_dir, (started, started))
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY, now=NOW)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("in progress", check.detail)
-        self.assertIn("2.0h old", check.detail)
-
-    def test_old_run_without_doctor_exit_fails_as_truncated(self):
-        log_root = Path(tempfile.mkdtemp())
-        run_dir = _write_run_dir(
-            log_root,
-            "20261101",
-            log_text="ocr backlog start\n--- staging year 2017 ---\n",
-        )
-        started = NOW - 8 * 3600
-        os.utime(run_dir, (started, started))
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("no 'doctor exit=' line", check.detail)
-        self.assertIn("truncated", check.detail)
-
-    def test_nonzero_doctor_exit_in_log_fails(self):
-        log_root = Path(tempfile.mkdtemp())
-        _write_run_dir(log_root, "20261101", log_text="doctor exit=3\n")
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY)
-        self.assertFalse(check.ok)
-        self.assertIn("doctor exit=3", check.detail)
-
-    def test_junk_entries_ignored_newest_wins(self):
-        log_root = Path(tempfile.mkdtemp())
-        (log_root / "notes").mkdir()
-        _write_run_dir(log_root, "20261001", log_text="doctor exit=0\n")
-        _write_run_dir(log_root, "20261101", log_text="doctor exit=0\n")
-        check = doctor_mod._ocr_cron_check(log_root, today=TODAY)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("20261101", check.detail)
-
-
 def _ocr_start(stamp: str) -> str:
     return f"ocr backlog start: {stamp} UTC (repo /fixture @ abc123)\n"
 
@@ -619,136 +467,6 @@ def _ocr_skip(log_root: Path, stamp: str = "2026-11-01T03:30:00+00:00") -> str:
     return _ocr_start(stamp) + (
         f"another drain is running (lock: {log_root}/drain.lock); exiting\n"
     )
-
-
-@pytest.mark.parametrize(
-    "winner,modified,held,expected",
-    [
-        ("doctor exit=0\n", "2026-11-01T04:28:00+00:00", False, True),
-        ("doctor exit=3\n", "2026-11-01T04:28:00+00:00", False, False),
-        ("--- staging year 2020 ---\n", "2026-11-01T04:28:00+00:00", False, False),
-        # A completion before the skipped launch does not prove overlap.
-        ("doctor exit=0\n", "2026-11-01T02:28:00+00:00", False, False),
-        # Touching the log well past the winner's run budget is not completion evidence.
-        ("doctor exit=0\n", "2026-11-01T11:28:00+00:00", False, False),
-        # A lock still held at noon cannot revive an overnight truncated winner.
-        ("--- staging year 2020 ---\n", "2026-11-01T04:28:00+00:00", True, False),
-    ],
-)
-def test_ocr_cross_midnight_lock_skip_requires_fresh_overlapping_winner(
-    tmp_path, winner, modified, held, expected
-):
-    root = tmp_path / "logs"
-    run = _write_run_dir(
-        root, "20261031",
-        log_text=_ocr_start("2026-10-31T22:33:00+00:00") + winner,
-    )
-    stamp = datetime.fromisoformat(modified).timestamp()
-    os.utime(run / "run.log", (stamp, stamp))
-    _write_run_dir(root, "20261101", log_text=_ocr_skip(root))
-    with patch.object(doctor_mod, "_ocr_drain_lock_held", return_value=held):
-        check = doctor_mod._ocr_cron_check(root, today=TODAY, now=NOW)
-    assert check.ok is expected, check.detail
-    assert "lock-skipped" in check.detail
-    if expected:
-        assert "overlapping winner 20261031 completed with doctor exit=0" in check.detail
-
-
-@pytest.mark.parametrize("held", [False, True])
-def test_ocr_lock_skip_only_never_proves_work(tmp_path, held):
-    _write_run_dir(tmp_path, "20261101", log_text=_ocr_skip(tmp_path))
-    with patch.object(doctor_mod, "_ocr_drain_lock_held", return_value=held):
-        check = doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW)
-    assert not check.ok, check.detail
-
-
-@pytest.mark.parametrize("held,staging,expected", [(True, True, True), (False, True, False), (True, False, False)])
-def test_ocr_lock_skip_active_winner_needs_bounded_timestamp_staging_and_lock(
-    tmp_path, held, staging, expected
-):
-    _write_run_dir(
-        tmp_path, "20261031",
-        log_text=_ocr_start("2026-10-31T22:33:00+00:00")
-        + ("--- staging year 2020 ---\n" if staging else ""),
-    )
-    _write_run_dir(tmp_path, "20261101", log_text=_ocr_skip(tmp_path))
-    now = datetime(2026, 11, 1, 4, tzinfo=timezone.utc).timestamp()
-    with patch.object(doctor_mod, "_ocr_drain_lock_held", return_value=held):
-        check = doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=now)
-    assert check.ok is expected, check.detail
-
-
-@pytest.mark.parametrize("tail,held,expected", [
-    ("", False, False),
-    ("--- staging year 2020 ---\n", False, False),
-    ("--- staging year 2020 ---\n", True, True),
-    ("doctor exit=4\n", False, False),
-    ("doctor exit=0\n", False, True),
-    ("  [PASS] cron.ocr.engagement: old doctor exit=0\n", False, False),
-])
-def test_ocr_latest_appended_invocation_cannot_inherit_old_success(
-    tmp_path, tail, held, expected
-):
-    run = _write_run_dir(
-        tmp_path, "20261101",
-        log_text=_ocr_start("2026-11-01T01:00:00+00:00") + "doctor exit=0\n"
-        + _ocr_start("2026-11-01T11:00:00+00:00") + tail,
-    )
-    os.utime(run, (NOW, NOW))
-    with patch.object(doctor_mod, "_ocr_drain_lock_held", return_value=held):
-        check = doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW)
-    assert check.ok is expected, check.detail
-
-
-@pytest.mark.parametrize("trailing", ["", "doctor exit=0\n"])
-def test_ocr_same_file_skip_does_not_retimestamp_an_earlier_completion(tmp_path, trailing):
-    _write_run_dir(
-        tmp_path, "20261101",
-        log_text=_ocr_start("2026-11-01T01:00:00+00:00") + "doctor exit=0\n"
-        + _ocr_skip(tmp_path) + trailing,
-    )
-    check = doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW)
-    assert not check.ok, check.detail
-
-
-def test_ocr_stale_winner_and_repeated_skips_do_not_keep_cron_alive(tmp_path):
-    run = _write_run_dir(
-        tmp_path, "20261029",
-        log_text=_ocr_start("2026-10-29T22:33:00+00:00") + "doctor exit=0\n",
-    )
-    os.utime(run / "run.log", (NOW, NOW))
-    _write_run_dir(tmp_path, "20261031", log_text=_ocr_skip(tmp_path, "2026-10-31T03:30:00+00:00"))
-    _write_run_dir(tmp_path, "20261101", log_text=_ocr_skip(tmp_path))
-    assert not doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW).ok
-
-
-def test_ocr_latest_failed_winner_is_not_hidden_by_older_success(tmp_path):
-    run = _write_run_dir(
-        tmp_path, "20261031",
-        log_text=_ocr_start("2026-10-31T12:00:00+00:00") + "doctor exit=0\n"
-        + _ocr_start("2026-10-31T22:33:00+00:00") + "doctor exit=2\n",
-    )
-    stamp = datetime(2026, 11, 1, 4, tzinfo=timezone.utc).timestamp()
-    os.utime(run / "run.log", (stamp, stamp))
-    _write_run_dir(tmp_path, "20261101", log_text=_ocr_skip(tmp_path))
-    assert not doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW).ok
-
-
-def test_ocr_truncated_timestamped_run_is_not_revived_by_directory_mtime(tmp_path):
-    run = _write_run_dir(
-        tmp_path, "20261101",
-        log_text=_ocr_start("2026-11-01T01:00:00+00:00") + "--- staging year 2020 ---\n",
-    )
-    os.utime(run, (NOW, NOW))
-    with patch.object(doctor_mod, "_ocr_drain_lock_held", return_value=False):
-        check = doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW)
-    assert not check.ok, check.detail
-    assert "truncated" in check.detail
-
-
-def test_ocr_skip_for_another_lock_cannot_use_recent_directory_grace(tmp_path):
-    _write_run_dir(tmp_path, "20261101", log_text=_ocr_skip(tmp_path / "other"))
-    assert not doctor_mod._ocr_cron_check(tmp_path, today=TODAY, now=NOW).ok
 
 
 class MonitoringChecksContractTest(TestCase):
@@ -861,7 +579,6 @@ class DoctorIntegrationTest(TestCase):
         rc, output = self._run(staging, logs)
         self.assertIn("[PASS] staging.ocr.backlog", output)
         self.assertIn("promoted-consumed-absent 0", output)
-        self.assertIn("[PASS] cron.ocr.engagement", output)
         self.assertIn("[PASS] ocr.staging.freshness", output)
         self.assertIn("[PASS] house.ingestion.freshness", output)
         self.assertIn("[PASS] dividends.populated", output)
@@ -882,15 +599,6 @@ class DoctorIntegrationTest(TestCase):
         self.assertIn("[FAIL] staging.ocr.backlog", output)
         self.assertIn("retry starved", output)
 
-    def test_dead_drain_cron_fails(self):
-        staging = Path(tempfile.mkdtemp(prefix="stag-"))
-        logs = Path(tempfile.mkdtemp(prefix="logs-"))
-        dead = (date.today() - timedelta(days=5)).strftime("%Y%m%d")
-        _write_run_dir(logs, dead)
-        rc, output = self._run(staging, logs)
-        self.assertEqual(1, rc, output)
-        self.assertIn("[FAIL] cron.ocr.engagement", output)
-        self.assertIn("drain is dead", output)
 
     def test_missing_staging_dir_is_unknown_not_a_crash(self):
         rc, output = self._run(

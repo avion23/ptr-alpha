@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from analyzer.oldtool_ranking import ReturnBasis, rank_oldtool_tickers
+from analyzer.oldtool_ranking import ReturnBasis, ScoreFilter, rank_oldtool_tickers
 
 AS_OF = pd.Timestamp("2026-08-31")
 
@@ -35,7 +35,13 @@ def _track(rows):
     )
 
 
-def _rank(purchases, track, variant, score_origin="member_history"):
+def _rank(
+    purchases,
+    track,
+    variant,
+    score_origin="member_history",
+    score_filter=ScoreFilter.ORIGINAL_VARIANT,
+):
     return rank_oldtool_tickers(
         purchases,
         track,
@@ -44,6 +50,7 @@ def _rank(purchases, track, variant, score_origin="member_history"):
         return_basis=ReturnBasis.Q1_OWN_PURCHASE,
         return_horizon_days=90,
         score_origin=score_origin,
+        score_filter=score_filter,
     )
 
 
@@ -68,6 +75,12 @@ def test_july_and_august_keep_distinct_legacy_rules_and_return_basis():
 
     july = _rank(purchases, track, "july_12657ca7").iloc[0]
     august = _rank(purchases, track, "august_accb30f9").iloc[0]
+    july_owner_mode = _rank(
+        purchases,
+        track,
+        "july_12657ca7",
+        score_filter=ScoreFilter.POSITIVE_ONLY,
+    ).iloc[0]
 
     july_members = {
         "A": (20 * (130 / 3) + 10) / 21,
@@ -82,6 +95,7 @@ def test_july_and_august_keep_distinct_legacy_rules_and_return_basis():
     assert july["signal_score"] == pytest.approx(round(july_raw * 1.025 * 0.95, 2))
     assert july["training_lookback"] == "calendar_year"
     assert july["window_policy"] == "partial_allowed"
+    assert july["episode_cluster_policy"] == "adjacent_gap_14d"
     assert july["partial_windows_used"] == 1
     assert july["num_buyers"] == 3
 
@@ -100,12 +114,18 @@ def test_july_and_august_keep_distinct_legacy_rules_and_return_basis():
     assert july["training_start"] == pd.Timestamp("2026-01-01")
     assert august["training_start"] == AS_OF - pd.Timedelta(days=1095)
     assert august["window_policy"] == "complete_only"
+    assert august["episode_cluster_policy"] == "episode_start_gap_14d"
     assert august["partial_windows_used"] == 0
     assert august["scored_buyers"] == 2
     assert august["positive_raw_filter"]
+    assert july["member_identity_basis"] == "bioguide_person_id_port_adaptation"
+    assert july["legacy_source_identity_basis"] == "raw_member_key"
+    assert august["legacy_source_identity_basis"] == "canonical_member_key"
     assert july["return_basis"] == "q1_transaction_date"
-    assert july["legacy_return_convention"] == "disclosure_date_previous_close"
+    assert july["legacy_return_convention"] == "legacy_disclosure_on_or_after"
     assert july["return_basis"] != july["legacy_return_convention"]
+    assert july_owner_mode["score_filter_mode"] == "positive_only"
+    assert july_owner_mode["positive_raw_filter"]
     q2 = rank_oldtool_tickers(
         purchases,
         track,
@@ -114,8 +134,20 @@ def test_july_and_august_keep_distinct_legacy_rules_and_return_basis():
         return_basis=ReturnBasis.Q2_AFTER_DISCLOSURE,
         return_horizon_days=90,
         score_origin="member_history",
+        score_filter=ScoreFilter.ORIGINAL_VARIANT,
     )
     assert q2.iloc[0]["return_basis"] == "q2_after_public_disclosure"
+    legacy_basis = rank_oldtool_tickers(
+        purchases,
+        track,
+        as_of=AS_OF,
+        variant="july_12657ca7",
+        return_basis=ReturnBasis.LEGACY_DISCLOSURE_ON_OR_AFTER,
+        return_horizon_days=90,
+        score_origin="member_history",
+        score_filter=ScoreFilter.ORIGINAL_VARIANT,
+    )
+    assert legacy_basis.iloc[0]["return_basis"] == "legacy_disclosure_on_or_after"
     assert "TWO" not in set(_rank(purchases, track, "july_12657ca7")["ticker"])
 
 
@@ -130,18 +162,37 @@ def test_july_keeps_nonpositive_raw_scores_but_august_filters_them():
         [(person, "NEG", "2026-01-10", -10, "2026-08-31", True) for person in "ABC"]
     )
 
+    # Pinned source: 12657ca7 had no post-score positivity filter; accb30f9
+    # filters signal_score_raw > 0. The port-only mode opts July into that same
+    # filter without changing the source-parity mode.
     july = _rank(purchases, track, "july_12657ca7")
     august = _rank(purchases, track, "august_accb30f9")
+    july_positive = _rank(
+        purchases,
+        track,
+        "july_12657ca7",
+        score_filter=ScoreFilter.POSITIVE_ONLY,
+    )
+    august_positive = _rank(
+        purchases,
+        track,
+        "august_accb30f9",
+        score_filter=ScoreFilter.POSITIVE_ONLY,
+    )
 
     assert len(july) == 1
     assert july.iloc[0]["signal_score_raw"] < 0
     assert august.empty
+    assert july_positive.empty
+    assert august_positive.empty
+    assert july.iloc[0]["score_filter_mode"] == "original_variant"
+    assert july_positive.empty
 
 
 def test_ticker_history_fallback_is_explicit_and_variant_thresholds_differ():
     purchases = _purchases(
         [
-            (person, "HIST", f"2026-08-{day}", 10_000, "SP")
+            (person, "HIST", f"2026-08-{day}", 100_000, "DC")
             for person, day in zip("ABC", (29, 30, 31))
         ]
     )
@@ -151,10 +202,16 @@ def test_ticker_history_fallback_is_explicit_and_variant_thresholds_differ():
             ("Y", "HIST", "2026-01-11", 7, "2026-08-31", True),
         ]
     )
+    # Pinned source: 12657ca7 and accb30f9 buyer_scoring.py fallback returns
+    # before _final_result, so these factors must not change the raw mean.
+    track["entry_price"] = 2.5  # fallback uses raw signals, before the $3 member gate
 
     assert _rank(purchases, track, "july_12657ca7").empty
     fallback = _rank(purchases, track, "july_12657ca7", "ticker_history")
     assert fallback.iloc[0]["signal_score_raw"] == pytest.approx(6)
+    assert fallback.iloc[0]["signal_score"] == pytest.approx(6)
+    assert fallback.iloc[0]["size_factor"] == 1
+    assert fallback.iloc[0]["owner_factor"] == 1
     assert fallback.iloc[0]["score_origin"] == "ticker_history"
     assert _rank(purchases, track, "august_accb30f9", "ticker_history").empty
 
@@ -195,6 +252,53 @@ def test_track_record_entry_price_gate_consumes_caller_price():
     assert result.iloc[0]["minimum_entry_price"] == 3.0
 
 
+def test_14_day_amount_weighted_episode_matches_pinned_source():
+    purchases = _purchases(
+        [(person, "NOW", "2026-08-31", 10_000, "SP") for person in "ABC"]
+    )
+    track = _track(
+        [
+            ("A", "HIST", "2026-01-01", -10, "2026-01-01", True),
+            ("A", "HIST", "2026-01-15", 10, "2026-01-15", True),
+            ("B", "HIST", "2026-01-01", 0, "2026-01-01", True),
+            ("C", "HIST", "2026-01-01", 0, "2026-01-01", True),
+        ]
+    )
+    track["amount_midpoint"] = [1, 9, 1, 1]
+
+    # Pinned source: accb30f9 signals/filters.py groups through day 14 and
+    # amount-weights each episode's total_spy_alpha_pct before member shrinkage.
+    result = _rank(purchases, track, "july_12657ca7")
+
+    assert result.iloc[0]["signal_score_raw"] == pytest.approx(8 / 3)
+
+
+def test_july_chains_adjacent_14_day_gaps_but_august_anchors_episode_start():
+    purchases = _purchases(
+        [(person, "NOW", "2026-08-31", 10_000, "SP") for person in "ABC"]
+    )
+    track = _track(
+        [
+            ("A", "HIST", "2026-01-01", 0, "2026-01-01", True),
+            ("A", "HIST", "2026-01-11", 10, "2026-01-11", True),
+            ("A", "HIST", "2026-01-21", 20, "2026-01-21", True),
+            ("B", "HIST", "2026-01-01", 0, "2026-01-01", True),
+            ("C", "HIST", "2026-01-01", 0, "2026-01-01", True),
+        ]
+    )
+    track["amount_midpoint"] = [1, 9, 2, 1, 1]
+
+    # Pinned source: July 12657ca7 uses adjacent disclosure gaps; August
+    # accb30f9 compares each row with its episode's first disclosure.
+    july = _rank(purchases, track, "july_12657ca7").iloc[0]
+    august = _rank(purchases, track, "august_accb30f9").iloc[0]
+
+    assert july["signal_score_raw"] == pytest.approx(65 / 18)
+    assert august["signal_score_raw"] == pytest.approx(
+        np.mean([87 / 11, 145 / 21, 145 / 21])
+    )
+
+
 def test_only_outcomes_available_as_of_are_used_and_metadata_is_required():
     purchases = _purchases(
         [
@@ -215,6 +319,17 @@ def test_only_outcomes_available_as_of_are_used_and_metadata_is_required():
             variant="july_12657ca7",
             return_horizon_days=90,
             score_origin="member_history",
+            score_filter=ScoreFilter.ORIGINAL_VARIANT,
+        )
+    with pytest.raises(TypeError):
+        rank_oldtool_tickers(
+            purchases,
+            track,
+            as_of=AS_OF,
+            variant="july_12657ca7",
+            return_basis=ReturnBasis.Q1_OWN_PURCHASE,
+            return_horizon_days=90,
+            score_origin="member_history",
         )
     with pytest.raises(ValueError, match="90-day"):
         rank_oldtool_tickers(
@@ -225,4 +340,5 @@ def test_only_outcomes_available_as_of_are_used_and_metadata_is_required():
             return_basis=ReturnBasis.Q1_OWN_PURCHASE,
             return_horizon_days=60,
             score_origin="member_history",
+            score_filter=ScoreFilter.ORIGINAL_VARIANT,
         )

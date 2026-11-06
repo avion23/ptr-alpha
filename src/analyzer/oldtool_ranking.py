@@ -2,8 +2,8 @@
 
 ``track_record.outcome`` must be supplied by the shared return calculator in
 percentage points. This module never prices a return. ``return_basis`` records
-which shared outcome was supplied; Q1 and Q2 are not aliases for the old
-tool's previous-close-on-disclosure convention.
+which shared outcome was supplied. The pinned source uses the first close on or
+after disclosure; Q1 and Q2 are distinct return bases, not aliases for it.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ BUYER_RECENCY_DECAY = 0.03
 LEGACY_HORIZON_DAYS = 90
 MIN_ENTRY_PRICE = 3.0
 TICKER_HISTORY_MIN_TRADES = {"july_12657ca7": 2, "august_accb30f9": 3}
-LEGACY_RETURN_CONVENTION = "disclosure_date_previous_close"
+LEGACY_RETURN_CONVENTION = "legacy_disclosure_on_or_after"
 
 
 class LegacyVariant(str, Enum):
@@ -32,6 +32,12 @@ class LegacyVariant(str, Enum):
 class ReturnBasis(str, Enum):
     Q1_OWN_PURCHASE = "q1_transaction_date"
     Q2_AFTER_DISCLOSURE = "q2_after_public_disclosure"
+    LEGACY_DISCLOSURE_ON_OR_AFTER = "legacy_disclosure_on_or_after"
+
+
+class ScoreFilter(str, Enum):
+    POSITIVE_ONLY = "positive_only"
+    ORIGINAL_VARIANT = "original_variant"
 
 
 _RESULT_COLUMNS = [
@@ -48,15 +54,19 @@ _RESULT_COLUMNS = [
     "return_basis",
     "return_horizon_days",
     "legacy_return_convention",
+    "member_identity_basis",
+    "legacy_source_identity_basis",
     "minimum_entry_price",
     "training_lookback",
     "training_start",
     "training_end",
     "window_policy",
+    "episode_cluster_policy",
     "partial_windows_used",
     "candidate_window_anchor",
     "candidate_window_start",
     "positive_raw_filter",
+    "score_filter_mode",
 ]
 
 
@@ -69,27 +79,46 @@ def rank_oldtool_tickers(
     return_basis: ReturnBasis | str,
     return_horizon_days: int,
     score_origin: Literal["member_history", "ticker_history"],
+    score_filter: ScoreFilter | str,
     top_n: int = 20,
 ) -> pd.DataFrame:
     """Rank tickers from point-in-time purchases and precomputed outcomes.
 
-    ``purchases`` requires ``person_id``, ``ticker`` and ``disclosure_date``;
-    ``track_record`` additionally requires ``outcome`` (from the caller's
-    shared return function), ``outcome_available_date``, ``window_complete``
-    and the caller-supplied ``entry_price`` used by the legacy $3 quality gate.
+    Input contract: ``purchases`` requires Bioguide ``person_id``, ``ticker``
+    and ``disclosure_date``; optional ``amount_midpoint``/``owner_code`` feed
+    July buyer-history factors. ``track_record`` requires ``person_id``,
+    ``ticker``, ``disclosure_date``, shared-return ``outcome`` in percentage
+    points, ``outcome_available_date``, boolean ``window_complete`` and
+    caller-supplied ``entry_price`` from the declared basis (for the legacy $3
+    quality gate). Optional ``amount_midpoint`` supplies 14-day episode weights.
+    Outcomes are used only if both disclosure and availability are <= ``as_of``.
+    The $3 gate applies to member history; ticker-history fallback deliberately
+    uses raw rows without that gate, matching its source early return.
     The explicit ``score_origin='ticker_history'`` permits the original ticker
     history fallback only when no current buyer has member history; otherwise
     the buyer-history score is used. ``member_history`` forbids that fallback.
 
-    July uses calendar-year history, allows known partial windows, anchors its
-    28-day buyer window at the latest supplied disclosure, applies size/owner
-    factors and does not filter nonpositive raw scores. August uses 1095 days,
-    complete windows only, anchors at ``as_of``, and filters raw scores <= 0.
-    Both use exactly three distinct Bioguide buyers, prior strength 20, and
-    90-day outcomes. ``return_basis`` is required and copied to each result row.
+    July's source used raw member keys; both variants use Bioguide ids here as
+    an explicit port adaptation. July uses calendar-year history, allows known
+    partial windows, anchors its 28-day buyer window at the latest supplied
+    disclosure and applies size/owner factors to member-history scores; its
+    ticker-history fallback returns early without those factors. August uses
+    1095 days, complete windows only, anchors at ``as_of`` and has neutral
+    factors. July clusters 14-day episodes by adjacent disclosure gaps; August
+    measures each gap from the episode's first disclosure. Both use three or
+    more distinct buyers, prior strength 20 and 90-day outcomes.
+
+    ``score_origin`` is mandatory: ``member_history`` forbids fallback and
+    ``ticker_history`` explicitly allows the source fallback. ``score_filter``
+    is also mandatory: ``positive_only`` filters raw scores <= 0 for either
+    variant; ``original_variant`` preserves July's unfiltered and August's
+    positive-only source behavior. ``return_basis`` names the caller's actual
+    outcome: Q1, Q2, or the legacy first-close-on-or-after-disclosure basis
+    (``signals/core.py`` at the pinned revisions).
     """
     variant = LegacyVariant(variant)
     return_basis = ReturnBasis(return_basis)
+    score_filter = ScoreFilter(score_filter)
     if score_origin not in {"member_history", "ticker_history"}:
         raise ValueError("score_origin must be 'member_history' or 'ticker_history'")
     if return_horizon_days != LEGACY_HORIZON_DAYS:
@@ -110,14 +139,17 @@ def rank_oldtool_tickers(
         require_complete = False
         anchor_at_as_of = False
         apply_factors = True
-        positive_raw_filter = False
     else:
         training_start = as_of - pd.Timedelta(days=1095)
         training_lookback = "1095_days"
         require_complete = True
         anchor_at_as_of = True
         apply_factors = False
-        positive_raw_filter = True
+
+    positive_raw_filter = score_filter is ScoreFilter.POSITIVE_ONLY or (
+        score_filter is ScoreFilter.ORIGINAL_VARIANT
+        and variant is LegacyVariant.AUGUST_ACCB30F9
+    )
 
     history_window = track.loc[
         track["disclosure_date"].between(training_start, as_of, inclusive="both")
@@ -129,7 +161,7 @@ def rank_oldtool_tickers(
     training = history_window.loc[history_window["entry_price"] >= MIN_ENTRY_PRICE]
     member_partial_windows = int((~training["window_complete"]).sum())
 
-    episodes = _collapse_track_records(training)
+    episodes = _collapse_track_records(training, variant)
     member_scores = _member_scores(episodes)
     training_outcomes = history_window
     if anchor_at_as_of:
@@ -182,7 +214,11 @@ def rank_oldtool_tickers(
         else:
             continue
 
-        size_factor, owner_factor = _legacy_factors(ticker_purchases, apply_factors)
+        if actual_score_origin == "ticker_history":
+            # The original fallback returned early, before size/owner factors.
+            size_factor, owner_factor = 1.0, 1.0
+        else:
+            size_factor, owner_factor = _legacy_factors(ticker_purchases, apply_factors)
         signal_score = round(raw_score * size_factor * owner_factor, 2)
         if positive_raw_filter and raw_score <= 0:
             continue
@@ -202,6 +238,10 @@ def rank_oldtool_tickers(
                 "return_basis": return_basis.value,
                 "return_horizon_days": return_horizon_days,
                 "legacy_return_convention": LEGACY_RETURN_CONVENTION,
+                "member_identity_basis": "bioguide_person_id_port_adaptation",
+                "legacy_source_identity_basis": "raw_member_key"
+                if variant is LegacyVariant.JULY_12657CA7
+                else "canonical_member_key",
                 "minimum_entry_price": MIN_ENTRY_PRICE,
                 "training_lookback": training_lookback,
                 "training_start": training_start,
@@ -209,12 +249,16 @@ def rank_oldtool_tickers(
                 "window_policy": "complete_only"
                 if require_complete
                 else "partial_allowed",
+                "episode_cluster_policy": "adjacent_gap_14d"
+                if variant is LegacyVariant.JULY_12657CA7
+                else "episode_start_gap_14d",
                 "partial_windows_used": partial_windows_used,
                 "candidate_window_anchor": "as_of"
                 if anchor_at_as_of
                 else "latest_disclosure",
                 "candidate_window_start": candidate_window_start,
                 "positive_raw_filter": positive_raw_filter,
+                "score_filter_mode": score_filter.value,
             }
         )
 
@@ -284,12 +328,13 @@ def _clean_track_record(
         & out["outcome_available_date"].notna()
         & (out["disclosure_date"] <= as_of)
         & (out["outcome_available_date"] <= as_of)
-        & (out["entry_price"] >= MIN_ENTRY_PRICE)
         & finite
     ].copy()
 
 
-def _collapse_track_records(track: pd.DataFrame) -> pd.DataFrame:
+def _collapse_track_records(
+    track: pd.DataFrame, variant: LegacyVariant
+) -> pd.DataFrame:
     if track.empty:
         return pd.DataFrame(columns=["person_id", "ticker", "outcome"])
     work = track.sort_values(["person_id", "ticker", "disclosure_date"]).reset_index(
@@ -300,11 +345,18 @@ def _collapse_track_records(track: pd.DataFrame) -> pd.DataFrame:
         dates = work.loc[positions, "disclosure_date"]
         episode = 0
         episode_start = None
+        previous_day = None
         for position, day in dates.items():
-            if episode_start is None or (day - episode_start).days > 14:
+            boundary = (
+                previous_day
+                if variant is LegacyVariant.JULY_12657CA7
+                else episode_start
+            )
+            if boundary is None or (day - boundary).days > 14:
                 episode += 1
                 episode_start = day
             work.loc[position, "_episode"] = episode
+            previous_day = day
 
     work["_weight"] = (
         pd.to_numeric(work["amount_midpoint"], errors="coerce").fillna(1.0)

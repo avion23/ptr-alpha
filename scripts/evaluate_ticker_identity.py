@@ -195,7 +195,7 @@ def prepare(snapshot, output):
     print(json.dumps(metadata))
 
 
-def write_enrichment(conn, rows):
+def write_enrichment(conn, rows, *, accept_tickers):
     """Add derived columns, without changing any accepted source row or receipt."""
     conn.execute("""CREATE TABLE congress_row_enrichment (
         id INTEGER PRIMARY KEY, inferred_ticker VARCHAR, person_id VARCHAR,
@@ -207,8 +207,10 @@ def write_enrichment(conn, rows):
             conn.execute("INSERT INTO congress_row_enrichment SELECT * FROM enrichment_input")
         finally:
             conn.unregister("enrichment_input")
-    conn.execute("""CREATE VIEW enriched_congress_transactions AS
-        SELECT c.* REPLACE(COALESCE(c.ticker, e.inferred_ticker) AS ticker),
+    conn.execute(f"""CREATE VIEW enriched_congress_transactions AS
+        SELECT c.* REPLACE(COALESCE(c.ticker,
+            CASE WHEN {str(accept_tickers).upper()} THEN e.inferred_ticker END) AS ticker),
+               e.inferred_ticker AS proposed_ticker,
                e.person_id, e.ticker_reason, e.ticker_support, e.person_reason
         FROM canonical_transactions c LEFT JOIN congress_row_enrichment e USING (id)""")
 
@@ -301,11 +303,30 @@ def measure(snapshot, output, scratch):
     # Precision is an actual acceptance criterion, not a sweep target.
     if not resolved or correct / len(resolved) < .99:
         raise ValueError("Holdout precision <99%; do not apply this resolver")
+    enrich(snapshot, output, scratch)
+
+
+def enrich(snapshot, output, scratch):
+    """Continue proof/reporting from the saved result; NEVER re-evaluate labels.
+
+    A failed holdout permits candidate audits and the independent identity proof,
+    but leaves every ticker in the enriched view unchanged.
+    """
+    split = json.loads((output / "split.json").read_text())
+    if str(snapshot.resolve()) != split["snapshot"]:
+        raise ValueError("Snapshot differs from fixed experiment")
+    holdout_result = json.loads((output / "holdout-result.json").read_text())
+    accept_tickers = bool(holdout_result["resolved"]) and holdout_result["precision"] >= .99
+    train = json.loads((output / "train.json").read_text())
+    resolver = AssetNameResolver((r["description"], r["ticker"]) for r in train)
     scratch.mkdir(parents=True, exist_ok=True)
     copy = scratch / "congress.duckdb"
     if copy.exists():
         raise ValueError("Scratch database already exists")
     subprocess.run(["cp", "--reflink=always", str(snapshot), str(copy)], check=True)
+    # Published snapshots are 0444; cp deliberately retains that mode.
+    # Only this new scratch copy becomes writable, never the source snapshot.
+    copy.chmod(0o600)
     people = MemberResolver(json.loads((output / "roster.json").read_text()))
     with duckdb.connect(str(copy), config={"threads": 2}) as conn:
         conn.execute("CREATE TEMP TABLE before_canonical AS SELECT * FROM canonical_transactions")
@@ -334,7 +355,7 @@ def measure(snapshot, output, scratch):
         price_coverage(conn, official)
         conn.execute("BEGIN TRANSACTION")
         try:
-            write_enrichment(conn, enrichments)
+            write_enrichment(conn, enrichments, accept_tickers=accept_tickers)
             proof = {}
             for table, baseline in [("canonical_transactions", "before_canonical"), ("transactions", "before_transactions")]:
                 proof[table + "_lost_or_changed"] = conn.execute(f"SELECT count(*) FROM (SELECT * FROM {baseline} EXCEPT ALL SELECT * FROM {table})").fetchone()[0]
@@ -362,12 +383,17 @@ def measure(snapshot, output, scratch):
                "person_matched_rows": sum(bool(r["person_id"]) for r in official),
                "legacy_member_key_rows": sum(bool(r["member_key"]) for r in official),
                "ticker_before": sum(bool(r["ticker"]) for r in official),
-               "ticker_after": sum(bool(r["after_ticker"]) for r in official),
+               "ticker_after": sum(bool(r["after_ticker"] if accept_tickers else r["ticker"]) for r in official),
+               "proposed_ticker_after": sum(bool(r["after_ticker"]) for r in official),
+               "ticker_holdout_passed": accept_tickers,
+               "accepted_gains": len(gains) if accept_tickers else 0,
                "gained": len(gains), "gained_with_price": sum(r["after_price"] for r in gains),
                "purchase_ticker_before": sum(bool(r["ticker"]) for r in purchase),
-               "purchase_ticker_after": sum(bool(r["after_ticker"]) for r in purchase),
+               "purchase_ticker_after": sum(bool(r["after_ticker"] if accept_tickers else r["ticker"]) for r in purchase),
+               "proposed_purchase_ticker_after": sum(bool(r["after_ticker"]) for r in purchase),
                "headline_before": sum(bool(r["member_key"]) and r["before_price"] for r in purchase),
-               "headline_after": sum(bool(r["person_id"]) and r["after_price"] for r in purchase),
+               "headline_after": sum(bool(r["person_id"]) and r["after_price" if accept_tickers else "before_price"] for r in purchase),
+               "proposed_headline_after": sum(bool(r["person_id"]) and r["after_price"] for r in purchase),
                "holdout": holdout_result, "preservation": proof,
                "person_reasons": dict(Counter(r["person_reason"] for r in official)),
                "untickered_reasons": dict(Counter(r["ticker_reason"] for r in official if not r["ticker"]))}
@@ -381,7 +407,8 @@ def measure(snapshot, output, scratch):
         gained = [r for r in rows if not r["ticker"] and r["after_ticker"]]
         by_source.append({"year": year, "source": source, "filing_kind": kind, "total": len(rows),
                           "ticker_before": sum(bool(r["ticker"]) for r in rows),
-                          "ticker_after": sum(bool(r["after_ticker"]) for r in rows), "gained": len(gained),
+                          "ticker_after": sum(bool(r["after_ticker"] if accept_tickers else r["ticker"]) for r in rows),
+                          "proposed_ticker_after": sum(bool(r["after_ticker"]) for r in rows), "gained": len(gained),
                           "gained_with_price": sum(r["after_price"] for r in gained)})
     save_csv(output / "coverage-by-year-source.csv", by_source)
     audit_fields = ["id", "doc_id", "source", "member", "transaction_date", "asset_description", "after_ticker", "ticker_support", "after_price", "person_id"]
@@ -405,7 +432,7 @@ def measure(snapshot, output, scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["prepare", "roster", "measure"])
+    parser.add_argument("phase", choices=["prepare", "roster", "measure", "enrich"])
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scratch", type=Path)
@@ -416,8 +443,10 @@ def main():
         download_roster(args.output, args.snapshot)
     elif args.scratch is None:
         parser.error("measure requires --scratch")
-    else:
+    elif args.phase == "measure":
         measure(args.snapshot, args.output, args.scratch)
+    else:
+        enrich(args.snapshot, args.output, args.scratch)
 
 
 if __name__ == "__main__":

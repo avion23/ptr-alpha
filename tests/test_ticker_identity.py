@@ -115,6 +115,16 @@ def test_scratch_enrichment_preserves_canonical_rows(tmp_path):
         conn.execute("insert into transactions values (1, 'Bob Smith', NULL), (2, 'Other', 'X')")
         conn.execute("create view canonical_transactions as select * from transactions")
         before = conn.execute("select * from canonical_transactions order by id").fetchall()
-        write_enrichment(conn, [(1, "F", "A000001", "exact_official_issuer", 1, "bioguide_service_match")])
+        write_enrichment(conn, [(1, "F", "A000001", "exact_official_issuer", 1, "bioguide_service_match")], accept_tickers=True)
         assert conn.execute("select * from canonical_transactions order by id").fetchall() == before
         assert conn.execute("select id, ticker, person_id from enriched_congress_transactions order by id").fetchall() == [(1, "F", "A000001"), (2, "X", None)]
+
+
+def test_failed_precision_never_applies_ticker_candidates(tmp_path):
+    from scripts.evaluate_ticker_identity import write_enrichment
+
+    with duckdb.connect(str(tmp_path / "copy.duckdb")) as conn:
+        conn.execute("create table canonical_transactions (id integer, ticker varchar)")
+        conn.execute("insert into canonical_transactions values (1, NULL)")
+        write_enrichment(conn, [(1, "F", "A000001", "exact_official_issuer", 1, "bioguide_service_match")], accept_tickers=False)
+        assert conn.execute("select ticker, proposed_ticker, person_id from enriched_congress_transactions").fetchone() == (None, "F", "A000001")

@@ -68,6 +68,11 @@ EXEMPT = {
     "scripts/rebuild_staged.py:_verify_senate_phase": 4,  # Senate generation/report reconciliation only.
     "scripts/reconcile_blotter.py:get_congressional": 1,  # Current blotter reconciliation, no as-of API.
     "scripts/reconcile_untickered.py:_canonical_rows": 1,  # Current untickered reconciliation.
+    "scripts/evaluate_ticker_identity.py:official_pairs": 1,  # Fixed published-snapshot quality benchmark, not a trading decision.
+    "scripts/evaluate_ticker_identity.py:download_roster": 1,  # Snapshot name inventory for roster alias downloads only.
+    "scripts/evaluate_ticker_identity.py:write_enrichment": 1,  # Derived view on a new scratch reflink; source rows untouched.
+    "scripts/evaluate_ticker_identity.py:enrich": 5,  # Full-snapshot coverage/preservation audit, never a point-in-time score.
+    "scripts/evaluate_ticker_issuer.py:apply_copy": 7,  # Pinned-snapshot copy coverage and row preservation; never a score or trading decision.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "scripts/reparse_all.py:_persisted_house_generation_counts": 1,  # Ingestion reconciliation.

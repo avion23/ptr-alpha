@@ -203,6 +203,52 @@ def _price_selections(
     return selections, terminal_spy_sessions
 
 
+def price_episodes(db, episodes: pd.DataFrame, terminal_events=None) -> pd.DataFrame:
+    """Attach the shared Q1 outcome and endpoint metadata to prepared episodes."""
+    if episodes.empty:
+        return add_returns(episodes, {})
+    tickers = sorted(set(episodes["ticker"]) | {"SPY"})
+    prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
+    keys = return_keys(episodes)
+    closes = endpoint_closes(prices, keys)
+    initial = add_returns(episodes, closes)
+    selections, terminal_spy_sessions = _price_selections(
+        db, episodes, prices, initial, terminal_events
+    )
+    if terminal_spy_sessions:
+        closes = endpoint_closes(prices, keys | terminal_spy_sessions)
+    recovered = [
+        index for index, selection in selections.items() if selection.get("endpoint_closes")
+    ]
+    priced = initial.copy()
+    if recovered:
+        updated = add_returns(
+            episodes.loc[recovered],
+            closes,
+            {index: selections[index] for index in recovered},
+        )
+        for column in updated:
+            priced.loc[updated.index, column] = updated[column]
+    for index, selection in selections.items():
+        if "terminal_status" in selection:
+            priced.at[index, "q1_terminal_status"] = selection["terminal_status"]
+        if "window_status" in selection:
+            priced.at[index, "q1_window_status"] = selection["window_status"]
+        if selection.get("window_status") != "certified":
+            continue
+        status = priced.at[index, "q1_status"]
+        if status == "missing_price":
+            detail = "benchmark_endpoint_unavailable"
+        elif status == "noncomparable":
+            detail = "benchmark_not_comparable"
+        else:
+            continue
+        priced.at[index, "q1_window_status"] = detail
+        if selection.get("terminal"):
+            priced.at[index, "q1_terminal_status"] = detail
+    return priced
+
+
 @canonical_decision("canonical_date")
 def load_priced_episodes(
     db,
@@ -247,45 +293,7 @@ def load_priced_episodes(
         "episodes": len(episodes),
     }
 
-    tickers = sorted(set(episodes["ticker"]) | {"SPY"})
-    prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
-    keys = return_keys(episodes)
-    closes = endpoint_closes(prices, keys)
-    initial = add_returns(episodes, closes)
-    selections, terminal_spy_sessions = _price_selections(
-        db, episodes, prices, initial, terminal_events
-    )
-    if terminal_spy_sessions:
-        closes = endpoint_closes(prices, keys | terminal_spy_sessions)
-    recovered = [
-        index for index, selection in selections.items() if selection.get("endpoint_closes")
-    ]
-    priced = initial.copy()
-    if recovered:
-        updated = add_returns(
-            episodes.loc[recovered],
-            closes,
-            {index: selections[index] for index in recovered},
-        )
-        for column in updated:
-            priced.loc[updated.index, column] = updated[column]
-    for index, selection in selections.items():
-        if "terminal_status" in selection:
-            priced.at[index, "q1_terminal_status"] = selection["terminal_status"]
-        if "window_status" in selection:
-            priced.at[index, "q1_window_status"] = selection["window_status"]
-        if selection.get("window_status") != "certified":
-            continue
-        status = priced.at[index, "q1_status"]
-        if status == "missing_price":
-            detail = "benchmark_endpoint_unavailable"
-        elif status == "noncomparable":
-            detail = "benchmark_not_comparable"
-        else:
-            continue
-        priced.at[index, "q1_window_status"] = detail
-        if selection.get("terminal"):
-            priced.at[index, "q1_terminal_status"] = detail
+    priced = price_episodes(db, episodes, terminal_events)
     return priced, names, funnel
 
 

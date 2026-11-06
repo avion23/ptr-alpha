@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime
+from numbers import Integral, Real
 
 import pandas as pd
 
@@ -44,24 +45,20 @@ _SAMPLE_COLUMNS = (
 
 
 def _missing(value) -> bool:
-    try:
-        return bool(pd.isna(value))
-    except (TypeError, ValueError):
-        return False
+    return value is None or bool(pd.isna(value))
 
 
 def _identifier(value) -> str | None:
-    if _missing(value):
+    if _missing(value) or not isinstance(value, str):
         return None
-    text = str(value).strip()
+    text = value.strip()
     return text or None
 
 
 def _transaction_day(value) -> date | None:
-    parsed = pd.to_datetime(value, errors="coerce")
-    if _missing(parsed):
+    if _missing(value) or not isinstance(value, (date, datetime)):
         return None
-    timestamp = pd.Timestamp(parsed)
+    timestamp = pd.Timestamp(value)
     if timestamp.tz is not None:
         timestamp = timestamp.tz_localize(None)
     return timestamp.date()
@@ -76,10 +73,9 @@ def _sic2(value) -> str | None:
             return None
         number = int(text)
     else:
-        try:
-            numeric = float(value)
-        except (OverflowError, TypeError, ValueError):
+        if isinstance(value, bool) or not isinstance(value, (Integral, Real)):
             return None
+        numeric = float(value)
         if not math.isfinite(numeric) or not numeric.is_integer():
             return None
         number = int(numeric)
@@ -89,54 +85,22 @@ def _sic2(value) -> str | None:
 
 
 def _jurisdiction(value) -> int | None:
-    if _missing(value):
+    if _missing(value) or isinstance(value, str):
         return None
-    if isinstance(value, str):
-        text = value.strip()
-        if text not in {"0", "1"}:
-            return None
-        return int(text)
-    try:
-        numeric = float(value)
-    except (OverflowError, TypeError, ValueError):
+    if not isinstance(value, (Integral, Real)):
         return None
+    numeric = float(value)
     if not math.isfinite(numeric) or numeric not in {0.0, 1.0}:
         return None
     return int(numeric)
 
 
 def _direction(value) -> str | None:
-    if not isinstance(value, str):
-        return None
-    direction = value.strip().lower()
-    return direction if direction in {"purchase", "sale"} else None
+    return value if value in {"purchase", "sale"} else None
 
 
 def _q1_status(value) -> str | None:
-    value = getattr(value, "value", value)
-    if not isinstance(value, str):
-        return None
-    return value.strip().lower()
-
-
-def _validate_unique_episode_keys(
-    episodes: pd.DataFrame, days: list[date | None]
-) -> None:
-    seen = set()
-    for position, (_, row) in enumerate(episodes.iterrows()):
-        day = days[position]
-        day_key = day if day is not None else ("invalid", repr(row["transaction_date"]))
-        key = (
-            _identifier(row["person_id"]),
-            _identifier(row["issuer_id"]),
-            day_key,
-            _direction(row["direction"]) or _identifier(row["direction"]),
-        )
-        if key in seen:
-            raise ValueError(
-                "episodes must be unique by person_id, issuer_id, transaction_date, direction"
-            )
-        seen.add(key)
+    return value if isinstance(value, str) and value == "ok" else None
 
 
 def prepare_jurisdiction_sample(
@@ -152,15 +116,13 @@ def prepare_jurisdiction_sample(
     if missing_columns:
         raise ValueError(f"episodes missing columns: {sorted(missing_columns)}")
 
-    days = [_transaction_day(value) for value in episodes["transaction_date"]]
-    _validate_unique_episode_keys(episodes, days)
-
     exclusions: Counter[str] = Counter()
     unknown_j_by_direction: Counter[str] = Counter()
     base: list[dict[str, object]] = []
+    seen_episode_keys = set()
 
-    for position, (_, row) in enumerate(episodes.iterrows()):
-        day = days[position]
+    for _, row in episodes.iterrows():
+        day = _transaction_day(row["transaction_date"])
         if day is None:
             exclusions["invalid_transaction_date"] += 1
             continue
@@ -184,14 +146,19 @@ def prepare_jurisdiction_sample(
         if direction is None:
             exclusions["unsupported_direction"] += 1
             continue
+        key = (person_id, issuer_id, day, direction)
+        if key in seen_episode_keys:
+            raise ValueError(
+                "episodes must be unique by person_id, issuer_id, transaction_date, direction"
+            )
+        seen_episode_keys.add(key)
         if _q1_status(row["q1_status"]) != "ok":
             exclusions["q1_not_mature_and_priced"] += 1
             continue
-        try:
-            q1 = float(row["q1"])
-        except (OverflowError, TypeError, ValueError):
+        if isinstance(row["q1"], bool) or not isinstance(row["q1"], Real):
             exclusions["nonfinite_q1"] += 1
             continue
+        q1 = float(row["q1"])
         if not math.isfinite(q1):
             exclusions["nonfinite_q1"] += 1
             continue
@@ -322,8 +289,9 @@ def _two_way_cluster_variance(
         n_intersections / (n_intersections - 1) * hc1 * intersection_meat
     )
     variance = member_component + month_component - intersection_component
-    if not math.isfinite(variance) or variance <= 0:
-        return None, "nonpositive_or_nonfinite_cluster_variance", cluster_counts
+    # Zero variance is valid (SE=0); only negative or non-finite estimates fail.
+    if not math.isfinite(variance) or variance < 0:
+        return None, "negative_or_nonfinite_cluster_variance", cluster_counts
     return variance, None, cluster_counts
 
 
@@ -368,6 +336,8 @@ def _estimate_contrast(sample: pd.DataFrame) -> dict[str, object]:
     mean0 = math.fsum(group0) / n0
     mean1 = math.fsum(group1) / n1
     estimate = mean1 - mean0
+    # Keep the computable contrast even if its clustered uncertainty is invalid.
+    base["estimate_pp"] = estimate
     influences = [
         (1.0 / n1 if int(j) == 1 else -1.0 / n0)
         * (float(y) - (mean1 if int(j) == 1 else mean0))

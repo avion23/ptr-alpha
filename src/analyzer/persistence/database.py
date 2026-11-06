@@ -26,6 +26,7 @@ from analyzer.persistence.ownership import (
 from analyzer.persistence.parse_run_repository import ParseRunRepository
 from analyzer.persistence.price_repository import PriceRepository
 from analyzer.persistence.source_report_repository import SourceReportRepository
+from analyzer.persistence.ticker_overlay_repository import TickerOverlayRepository
 from analyzer.persistence.transaction_repository import (
     SOURCE_TRANSACTION_COLUMNS,
     TransactionRepository,
@@ -90,11 +91,12 @@ class Database:
                 if str(db_path) != ":memory:":
                     self.db_path = self.db_path.expanduser().resolve()
                 self.conn = duckdb.connect(str(self.db_path))
+            self._bind_repositories()
             if read_only:
                 self._init_canonical_transactions_view()
             else:
+                self._ticker_overlay.init_schema()
                 self._init_schema()
-            self._bind_repositories()
             if not read_only:
                 self.work.init_schema()
         except Exception as error:
@@ -113,6 +115,7 @@ class Database:
         self._metadata = MetadataRepository(self.conn)
         self._parse_runs = ParseRunRepository(self.conn)
         self._source_reports = SourceReportRepository(self.conn)
+        self._ticker_overlay = TickerOverlayRepository(self.conn)
         self._work = WorkRepository(self.conn)
 
     @property
@@ -159,7 +162,8 @@ class Database:
                 self.conn = duckdb.connect(str(self.db_path))
                 # Preserve repository references held by the owner/coordinator.
                 for repository in (self._transactions, self._prices, self._metadata,
-                                   self._parse_runs, self._source_reports, self._work):
+                                   self._parse_runs, self._source_reports,
+                                   self._ticker_overlay, self._work):
                     repository.conn = self.conn
             except Exception:
                 self.close()
@@ -208,6 +212,18 @@ class Database:
     @property
     def source_reports(self) -> SourceReportRepository:
         return self._source_reports
+
+    def apply_ticker_fills(self, manifest: str | Path) -> dict[str, int]:
+        """Apply a source-identity-bound ticker manifest under writer ownership.
+
+        Overlay knowledge begins at batch application time. Historical
+        ``canonical_as_of`` views never backdate a later resolution.
+        """
+        if self._read_only or self._closed:
+            raise DatabaseError("Ticker fills require an open writer database")
+        return self._ticker_overlay.apply_ticker_fills(
+            manifest, canonical_as_of=self.canonical_as_of
+        )
 
     # -- schema init (stays here) ---------------------------------------------
 
@@ -415,6 +431,8 @@ class Database:
         self, as_of: date | None = None, *, temporary: bool = False
     ) -> None:
         view_kind = "TEMP VIEW" if self._read_only or temporary else "VIEW"
+        tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
+        has_ticker_overlay = "ticker_overlay" in tables
         # Dates are inclusive; normalized ISO literals cannot inject SQL.
         boundary = (
             f"DATE '{pd.Timestamp(as_of).date().isoformat()}' + INTERVAL 1 DAY"
@@ -427,7 +445,6 @@ class Database:
         prefix = ""
         legacy_rowsets = ""
         if boundary:
-            tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
             run_columns = {r[1] for r in self.conn.execute("PRAGMA table_info('pdf_parse_runs')").fetchall()}
             # Legacy parsed_at is DuckDB's transaction START, while Python
             # stamped created_at later in that same replacement transaction.
@@ -807,12 +824,43 @@ class Database:
         if sql.count(marker) != 1:
             raise DatabaseError("Canonical admission SQL shape changed")
         prefix_sql, admitted_sql = sql.split(marker, 1)
+        if has_ticker_overlay:
+            overlay_join = f"""
+            LEFT JOIN (
+                SELECT * FROM ticker_overlay
+                {f"WHERE applied_at < {boundary}" if boundary else ""}
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY transaction_id
+                    ORDER BY applied_at DESC, overlay_id DESC
+                ) = 1
+            ) fill
+              ON fill.transaction_id = t.id
+             AND fill.doc_id IS NOT DISTINCT FROM t.doc_id
+             AND fill.source IS NOT DISTINCT FROM t.source
+             AND fill.chamber IS NOT DISTINCT FROM t.chamber
+             AND fill.source_record_id IS NOT DISTINCT FROM t.source_record_id
+             AND fill.source_row_id IS NOT DISTINCT FROM t.source_row_id
+             AND fill.ingestion_generation IS NOT DISTINCT FROM t.ingestion_generation
+             AND fill.artifact_sha256 IS NOT DISTINCT FROM t.artifact_sha256
+             AND fill.transaction_date IS NOT DISTINCT FROM t.transaction_date
+             AND fill.asset_description IS NOT DISTINCT FROM t.asset_description
+             AND fill.raw_asset_description IS NOT DISTINCT FROM t.raw_asset_description
+            """
+            selected_columns = """t.* REPLACE (
+                COALESCE(t.ticker, fill.ticker) AS ticker,
+                CASE WHEN t.ticker IS NULL AND fill.ticker IS NOT NULL
+                     THEN 'resolved_asset_name' ELSE t.ticker_origin END AS ticker_origin
+            )"""
+        else:
+            overlay_join = ""
+            selected_columns = "t.*"
         sql = prefix_sql + """,
             priority_admitted AS MATERIALIZED (
                 SELECT t.* FROM """ + admitted_sql + """
             )
-            SELECT t.*
+            SELECT """ + selected_columns + """
             FROM priority_admitted t
+            """ + overlay_join + """
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM priority_admitted g

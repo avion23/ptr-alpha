@@ -14,8 +14,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
-
 
 # Tokens that are not part of a person's core first/last name and should be
 # stripped before computing the canonical key.
@@ -409,3 +410,117 @@ def chamber_scoped_member_key(name: str, chamber: str) -> str:
     if not member_key:
         return ""
     return f"{chamber_key}:{member_key}"
+
+
+@dataclass(frozen=True)
+class PersonResolution:
+    person_id: str | None
+    reason: str
+
+
+class MemberResolver:
+    """Resolve directly against Bioguide roster entries, not observed-name groups.
+
+    The supplied roster includes id, names and dated rep/sen terms. No corporate
+    source is eligible, even if an officer has the same name as a member.
+    A unique name outside its service dates is reported, not silently discarded:
+    pre-service and late-disclosed trades still belong to the same person.
+    """
+
+    def __init__(self, people):
+        self.people = {}
+        self.surnames = {}
+        self.by_surname: dict[str, set[str]] = {}
+        for person in people:
+            pid = person["id"]
+            if pid in self.people:
+                raise ValueError(f"Duplicate Bioguide id: {pid}")
+            name = person["name"]
+            aliases = {
+                " ".join(name.get(k) or "" for k in ("first", "middle", "last")),
+                name.get("official_full", ""),
+            }
+            if name.get("nickname"):
+                aliases.add(f"{name['nickname']} {name['last']}")
+            aliases.update(person.get("aliases", []))
+            for other in person.get("other_names", []):
+                aliases.add(" ".join(other.get(k, name.get(k)) or "" for k in ("first", "middle", "last")))
+            keys = {self.name_key(alias) for alias in aliases if alias}
+            self.people[pid] = (keys, person["terms"])
+            self.surnames[pid] = self.name_key(name["last"])
+            for key in keys:
+                self.by_surname.setdefault(key.split()[-1], set()).add(pid)
+
+    @staticmethod
+    def name_key(name):
+        # Unicode apostrophes in the roster must not disappear in ASCII-folding
+        # while ASCII apostrophes in filings become spaces.
+        return canonical_member_key(name.replace("’", "'").replace("‘", "'"))
+
+    def name_matches(self, filed, aliases, surname):
+        def given_names(key):
+            suffix = " " + surname
+            return key[:-len(suffix)].split() if key.endswith(suffix) else []
+
+        def compatible(a, b):
+            return _same_person(a.lower(), b.lower()) or (len(a) == 1 and b.startswith(a)) or (len(b) == 1 and a.startswith(b))
+
+        given = given_names(filed)
+        if not given:
+            return False
+        references = [parts for alias in aliases if (parts := given_names(alias)) and compatible(given[0], parts[0])]
+        if not references:
+            return False
+        if len(given) == 1:
+            return True
+        detailed = [parts[1:] for parts in references if len(parts) > 1]
+        if not detailed:
+            return True
+        # Missing middle names are allowed, conflicting middle names are not.
+        # Ordered subsequences cover Van [Campen] Taylor without treating the
+        # multiword surname Van Epps as a middle name.
+        for middle in detailed:
+            shorter, longer = sorted((given[1:], middle), key=len)
+            remaining = iter(longer)
+            if all(any(compatible(token, candidate) for candidate in remaining) for token in shorter):
+                return True
+        return False
+
+    def resolve(self, name: str, source: str, chamber: str | None = None, day: date | None = None) -> PersonResolution:
+        if source not in {"house_pdf", "gemini_ocr", "senate_efd"}:
+            return PersonResolution(None, "corporate_actor")
+        expected = "senate" if source == "senate_efd" else "house"
+        if chamber and chamber.lower() != expected:
+            return PersonResolution(None, "chamber_conflict")
+        key = self.name_key(name or "")
+        if key in _MISSING_MEMBER_KEYS:
+            key = ""
+        if not key:
+            return PersonResolution(None, "missing_name")
+        # Explicit quoted/parenthetical nicknames are source evidence, not a
+        # first-name guess. Keep both legal and nickname forms for matching.
+        forms = {key}
+        for nickname in re.findall(r'\(([^)]+)\)|"([^"]+)"', name):
+            nick = next(part for part in nickname if part)
+            surname = re.sub(r'\b(?:Jr|Sr)\.?\s*$', '', name, flags=re.IGNORECASE).strip(' ,').split()[-1]
+            forms.add(self.name_key(f"{nick} {surname}"))
+        candidates = set()
+        for pid in self.by_surname.get(key.split()[-1], set()):
+            keys, terms = self.people[pid]
+            if not any(t["type"] == ("sen" if expected == "senate" else "rep") for t in terms):
+                continue
+            if any(self.name_matches(form, keys, self.surnames[pid]) for form in forms):
+                candidates.add(pid)
+        active = {
+            pid for pid in candidates
+            if day is not None and any(
+                t["type"] == ("sen" if expected == "senate" else "rep")
+                and date.fromisoformat(t["start"]) <= day <= date.fromisoformat(t["end"])
+                for t in self.people[pid][1]
+            )
+        }
+        if len(active) == 1:
+            return PersonResolution(next(iter(active)), "bioguide_service_match")
+        if len(candidates) == 1:
+            return PersonResolution(next(iter(candidates)), "bioguide_unique_name_outside_term")
+        return PersonResolution(None, "ambiguous_person" if candidates else "unmatched_name")

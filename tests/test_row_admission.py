@@ -1,0 +1,287 @@
+"""Rows that pass the deterministic per-row validators are admitted without document review."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from analyzer.ocr import common, coordinator, workers
+from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle
+from analyzer.ocr.ingestion import final_ocr_projection
+from analyzer.ocr.normalization import normalize_candidate
+from analyzer.persistence.database import Database
+
+from .conftest import make_text_pdf
+
+
+def row(**overrides):
+    item = {"asset": "Apple Inc. (AAPL)", "type": "Purchase", "date": "01/15/25",
+            "notif_date": "01/20/25", "amount_raw": "$12,345.67", "owner": "SP",
+            "account": None, "instrument_type": "unknown", **overrides}
+    item.setdefault("raw_cells", {name: item[name] for name in (
+        "asset", "type", "date", "notif_date", "amount_raw", "owner")})
+    return item
+
+
+BAD = row(amount_raw="not an amount")
+
+
+def output(rows):
+    return "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\n" + "\n".join("ROW: " + json.dumps(r) for r in rows)
+
+
+def register(db, root, doc_id, lane=ExtractionLane.GEMINI, new_document=True):
+    pdf = make_text_pdf(root / f"2025/pdfs/{doc_id}.pdf", [
+        "HOUSE PERIODIC TRANSACTION REPORT", "Filer: Jane Doe", "Filed: 01/20/2025", f"Document {doc_id}"])
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    if new_document:
+        db.conn.execute("INSERT INTO house_generation_metadata (archive_year,generation_id,doc_id,first_name,last_name,filing_date,filing_type) VALUES (2025,'g',?,'Jane','Doe','2025-01-20','P')", [doc_id])
+        db.conn.execute("INSERT INTO house_pdf_artifacts (archive_year,generation_id,doc_id,artifact_sha256) VALUES (2025,'g',?,?)", [doc_id, digest])
+    work = coordinator._envelope({"archive_year": 2025, "generation_id": "g", "doc_id": doc_id, "artifact_sha256": digest,
+                                  "first_name": "Jane", "last_name": "Doe", "filing_date": "2025-01-20"},
+                                 root, lane, workers.extraction_recipe(lane))
+    db.work.register(work)
+    return db.work.claim(work.task_id)
+
+
+def bundle(work, rows, **evidence):
+    parsed = common.parse_gemini_output(output(rows), expected_page_count=1)
+    return ResultBundle(work, ExtractionOutcome.CANDIDATE, parsed.transactions, output(rows), {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
+        "page_outcomes": [{"page_number": 1, "outcome": "transactions"}], **evidence})
+
+
+@pytest.fixture
+def env(tmp_path):
+    with Database(tmp_path / "congress.duckdb") as db:
+        db.conn.execute("INSERT INTO house_archive_generations (archive_year,generation_id,metadata_count,ptr_count) VALUES (2025,'g',2,2)")
+        yield db, tmp_path
+
+
+def ingest(db, result, root):
+    path = workers._publish(result, str(root / "pipeline" / "results"))
+    return coordinator._ingest(db, result, Path(path), root, None)
+
+
+def test_a_bad_row_never_blocks_its_siblings(env):
+    db, root = env
+    work = register(db, root, "d1")
+    candidate = normalize_candidate(work, bundle(work, [row(), BAD, row(asset="Microsoft (MSFT)")]))
+    assert candidate["status"] == "candidate"
+    assert [r["source_occurrence"] for r in candidate["rows"]] == [1, 3]
+    assert candidate["findings"] == {"invalid_amount": 1}
+    assert candidate["raw_row_count"] == 3
+
+
+@pytest.mark.parametrize("evidence", [{"page_outcomes": []}, {"output_schema_version": 3}])
+def test_document_level_defects_reject_every_row(env, evidence):
+    db, root = env
+    work = register(db, root, "d1")
+    candidate = normalize_candidate(work, bundle(work, [row(), row()], **evidence))
+    assert candidate["status"] == "needs_review" and candidate["document_findings"]
+
+
+def test_zero_admitted_rows_stay_needs_review_with_a_specific_reason(env):
+    db, root = env
+    work = register(db, root, "d1")
+    assert ingest(db, bundle(work, [BAD, BAD]), root) == "needs_review"
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [work.task_id]).fetchone()
+    assert "no row passed validation (0 of 2)" in detail and "invalid_amount" in detail
+    assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
+
+
+def test_source_row_id_is_the_original_position(env):
+    db, root = env
+    work = register(db, root, "d1")
+    ids = []
+    for rows in ([row(), row(asset="Microsoft (MSFT)"), row(asset="Tesla (TSLA)")],
+                 [row(), BAD, row(asset="Tesla (TSLA)")]):
+        candidate = normalize_candidate(work, bundle(work, rows))
+        ids.append([r["source_row_id"] for r in final_ocr_projection(work, candidate["rows"])])
+    assert ids[0] == ["d1:page:1:row:1", "d1:page:1:row:2", "d1:page:1:row:3"]
+    assert ids[1] == [ids[0][0], ids[0][2]]
+
+
+def test_partial_admission_is_canonical_and_identifiable_without_review(env):
+    db, root = env
+    work = register(db, root, "d1")
+    assert ingest(db, bundle(work, [row(), BAD, row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    version, raw, admitted = db.conn.execute(
+        "SELECT parser_version, raw_row_count, transaction_count FROM pdf_parse_runs WHERE doc_id='d1'").fetchone()
+    assert version.startswith("row-validated-v1:") and (raw, admitted) == (3, 2)
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='d1'").fetchone() == (2,)
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [work.task_id]).fetchone()
+    assert json.loads(detail)["document_review"] == "none"
+    assert not (root / "pipeline" / "reviews").exists()
+
+
+def test_replay_admits_stored_results_once_and_never_touches_canonical_documents(env, monkeypatch):
+    db, root = env
+    stored = register(db, root, "stored")
+    canonical = register(db, root, "canon")
+    assert ingest(db, bundle(canonical, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    glm = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
+    # Refused historical results, as left by the retired review gate; the second is a smaller subset.
+    for work, rows in ((stored, [row(), BAD]), (glm, [row()])):
+        result = bundle(work, rows)
+        path = workers._publish(result, str(root / "pipeline" / "results"))
+        receipt, _ = coordinator._register_receipt(db, result, Path(path))
+        db.work.finish(receipt, "needs_review", "GLM pixel audit required")
+    before = db.conn.execute("SELECT * FROM canonical_transactions WHERE doc_id='canon' ORDER BY source_row_id").fetchall()
+    snapshots = root / "congress.duckdb.snapshots"
+    published = len(list(snapshots.glob("*.duckdb"))) if snapshots.exists() else 0
+    dispatched = []
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("replay started a worker pool")
+
+    monkeypatch.setattr(coordinator, "ProcessPoolExecutor", forbidden)
+    monkeypatch.setattr(coordinator, "ThreadPoolExecutor", forbidden)
+    summary = coordinator.run_pipeline(root, [2025], database=db, replay_only=True)
+    assert summary["admitted_documents"] == 1 and not dispatched
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='stored'").fetchone() == (1,)
+    assert db.conn.execute("SELECT * FROM canonical_transactions WHERE doc_id='canon' ORDER BY source_row_id").fetchall() == before
+    assert len(list(snapshots.glob("*.duckdb"))) == published + 1
+
+
+def publish(result, root):
+    return Path(workers._publish(result, str(root / "pipeline")))
+
+
+def withdraw(db, work, root):
+    """Append the needs_review decision a quarantine leaves on a task."""
+    from dataclasses import replace
+
+    result = bundle(work, [row()])
+    receipt, _ = coordinator._register_receipt(db, result, publish(result, root))
+    db.work.finish(receipt, "needs_review", "withdrawn")
+    decision = replace(result, outcome=ExtractionOutcome.NEEDS_REVIEW, rows=[], detail="withdrawn")
+    path = workers._publish(decision, str(root / "pipeline" / "admission-decisions"))
+    db.work.append_admission_decision(receipt, decision, path, "needs_review", {"reason": "quarantine"})
+
+
+def run_normal(db, root, monkeypatch):
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata), ptr_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata)")
+    dispatched = []
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
+    coordinator.run_pipeline(root, [2025], database=db, gemini_workers=1)
+    assert not dispatched
+
+
+CANON = "SELECT source_row_id, source FROM canonical_transactions WHERE doc_id=? ORDER BY 1"
+
+
+def test_a_stored_result_with_fewer_rows_never_changes_a_canonical_document(env, monkeypatch):
+    db, root = env
+    first = register(db, root, "canon")
+    assert ingest(db, bundle(first, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    sibling = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
+    publish(bundle(sibling, [row(), BAD]), root)
+    before = db.conn.execute(CANON, ["canon"]).fetchall()
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute(CANON, ["canon"]).fetchall() == before and len(before) == 2
+
+
+def test_a_stored_verified_empty_result_never_deletes_a_canonical_documents_rows(env, monkeypatch):
+    db, root = env
+    first = register(db, root, "canon")
+    assert ingest(db, bundle(first, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    sibling = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
+    empty = ResultBundle(sibling, ExtractionOutcome.VERIFIED_EMPTY, [], None, {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1, "absence_verified": True,
+        "page_outcomes": [{"page_number": 1, "outcome": "verified_nontransaction"}]})
+    publish(empty, root)
+    before = db.conn.execute(CANON, ["canon"]).fetchall()
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute(CANON, ["canon"]).fetchall() == before and len(before) == 2
+
+
+def test_a_stored_result_never_duplicates_a_canonical_house_pdf_document(env):
+    import pandas as pd
+
+    db, root = env
+    work = register(db, root, "local")
+    candidate = normalize_candidate(work, bundle(work, [row()]))
+    local = {**final_ocr_projection(work, candidate["rows"])[0], "source": "house_pdf", "source_row_id": "local:r1"}
+    db.upsert_transactions(pd.DataFrame([local]), source="house_pdf")
+    db.parse_runs.upsert(doc_id="local", year=2025, parser_version="pdftotext", status="success",
+                         engines_attempted="pdftotext", raw_row_count=1, transaction_count=1,
+                         artifact_sha256=work.artifact_sha256, ingestion_generation="g")
+    assert ingest(db, bundle(work, [row(), row(asset="Microsoft (MSFT)")]), root) == "needs_review"
+    assert db.conn.execute(CANON, ["local"]).fetchall() == [("local:r1", "house_pdf")]
+
+
+def test_a_quarantined_document_stays_out_whichever_task_offers_a_result(env):
+    db, root = env
+    first = register(db, root, "q")
+    withdraw(db, first, root)
+    sibling = register(db, root, "q", ExtractionLane.GLM, new_document=False)
+    assert ingest(db, bundle(sibling, [row()]), root) == "needs_review"
+    assert db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='q'").fetchone() == (0,)
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [sibling.task_id]).fetchone()
+    assert "withdrawn" in detail
+
+
+def test_a_normal_run_publishes_one_snapshot_not_one_per_admitted_document(env, monkeypatch):
+    db, root = env
+    for doc in ("a", "b", "c"):
+        publish(bundle(register(db, root, doc), [row()]), root)
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute("SELECT COUNT(DISTINCT doc_id) FROM canonical_transactions").fetchone() == (3,)
+    assert len(list((root / "congress.duckdb.snapshots").glob("*.duckdb"))) <= 2
+
+
+def test_replay_admits_the_stored_result_with_the_most_admitted_rows(env):
+    db, root = env
+    glm = register(db, root, "d", ExtractionLane.GLM)
+    gemini = register(db, root, "d", ExtractionLane.GEMINI, new_document=False)
+    for work, rows in ((glm, [row(), row(asset="Microsoft (MSFT)")]), (gemini, [row()])):
+        result = bundle(work, rows)
+        receipt, _ = coordinator._register_receipt(db, result, publish(result, root))
+        db.work.finish(receipt, "needs_review", "GLM pixel audit required")
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+    db.conn.execute("UPDATE extraction_work SET updated_at = TIMESTAMP '2026-01-01' WHERE lane = 'glm'")
+    db.conn.execute("UPDATE extraction_work SET updated_at = TIMESTAMP '2026-02-01' WHERE lane = 'gemini'")
+    assert coordinator.run_pipeline(root, [2025], database=db, replay_only=True)["admitted_documents"] == 1
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='d'").fetchone() == (2,)
+
+
+def test_a_model_name_that_disagrees_with_the_index_is_recorded_not_a_reason_to_drop_rows(env):
+    db, root = env
+    work = register(db, root, "m")
+    assert ingest(db, bundle(work, [row(), row(asset="Microsoft (MSFT)")], member="Jane Dooe"), root) == "accepted"
+    assert db.conn.execute("SELECT DISTINCT member FROM canonical_transactions WHERE doc_id='m'").fetchall() == [("Jane Doe",)]
+    detail, = db.conn.execute("SELECT detail FROM extraction_results WHERE task_id=? AND state='accepted'", [work.task_id]).fetchone()
+    assert json.loads(detail)["member_disagreement"] == {"member_read": "Jane Dooe", "filing_index_member": "Jane Doe"}
+
+
+def cell_findings(typed, cells):
+    from analyzer.ocr.normalization import raw_cell_consistency_findings
+
+    return [f["reason"] for f in raw_cell_consistency_findings({**row(**typed), "raw_cells": cells}, 1)]
+
+
+@pytest.mark.parametrize("typed,cells", [
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($15,001-$50,000)"}),
+    ({"amount_raw": "$50,001-$100,000"}, {"Amount": {"C $50,001-$100,000": "X", "D $100,001-$250,000": ""}}),
+    ({"amount_raw": "$100,001-$250,000"}, {"Amount": "X under $100,001-$250,000"}),
+    ({"amount_raw": "$1,001-$15,000"}, {"Amount": "A ($1,001-$15,000) X"}),
+    ({"type": "Purchase"}, {"Type": "PURCHASE: X"}),
+    ({"date": "02/26/25"}, {"Date": {"Date": "02/26/2025"}}),
+])
+def test_annotated_cells_that_agree_with_the_typed_value_produce_no_finding(typed, cells):
+    assert cell_findings(typed, cells) == []
+
+
+@pytest.mark.parametrize("typed,cells,reason", [
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($50,001-$100,000)"}, "source_unreadable_or_ambiguous"),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "C $50,001-$100,000: X"}, "typed_source_mismatch"),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "$15,001-$50,000 or $50,001-$100,000"}, "source_unreadable_or_ambiguous"),
+    ({"type": "Purchase"}, {"Type": "SALE: X"}, "typed_source_mismatch"),
+    ({"date": "02/26/25"}, {"Date": {"Date": "02/27/2025"}}, "typed_source_mismatch"),
+    ({"owner": "(GA)"}, {"Owner": "(GA)"}, "source_unreadable_or_ambiguous"),
+    ({"notif_date": "03/01/25"}, {"Notification Date": "\" (same as above)"}, "source_unreadable_or_ambiguous"),
+])
+def test_cells_that_disagree_or_cannot_be_read_still_produce_a_finding(typed, cells, reason):
+    assert cell_findings(typed, cells) == [reason]

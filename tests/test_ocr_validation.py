@@ -25,12 +25,15 @@ def test_quoted_nickname_metadata_matches_filed_name():
     assert rejections == {}
 
 
-def test_genuine_member_mismatch_still_rejected():
+def test_genuine_member_mismatch_keeps_rows_under_the_index_member():
+    from analyzer.ocr.common import member_reading_disagrees
+
     valid, rejections = validate_transactions(
         "9116212", "Nancy Pelosi", [_tx()], "07/08/2026", "Charles J. Fleischmann"
     )
-    assert valid == []
-    assert rejections.get("member_mismatch") == 1
+    assert rejections == {}
+    assert [tx["member"] for tx in valid] == ["Charles J. Fleischmann"]
+    assert member_reading_disagrees("Nancy Pelosi", "Charles J. Fleischmann")
 
 
 def test_impossible_date_rejects_only_that_row():
@@ -65,12 +68,15 @@ def test_surname_only_filing_matches_metadata():
     assert rejections == {}
 
 
-def test_surname_only_mismatch_still_rejected():
+def test_surname_only_mismatch_is_recorded_not_dropped():
+    from analyzer.ocr.common import member_reading_disagrees
+
     valid, rejections = validate_transactions(
         "9116217", "Smith", [_tx()], "07/08/2026", "Nicole Malliotakis"
     )
-    assert valid == []
-    assert rejections.get("member_mismatch") == 1
+    assert rejections == {} and len(valid) == 1
+    assert member_reading_disagrees("Smith", "Nicole Malliotakis")
+    assert not member_reading_disagrees("Malliotakis", "Nicole Malliotakis")
 
 
 def test_leading_title_stripped_from_member():

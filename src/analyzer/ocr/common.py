@@ -764,6 +764,23 @@ def apply_verified_house_corrections(doc_id, artifact_sha256, transactions):
     return corrected
 
 
+def member_reading_disagrees(member, expected_member) -> bool:
+    """True when the name the model read differs from the filing-index member.
+
+    Surname-only filings ("Malliotakis") agree when the single filed token equals
+    the metadata surname. Rows always carry the filing-index member, so a
+    disagreement is evidence to record, never a reason to drop rows.
+    """
+    if not str(member or "").strip() or not str(expected_member or "").strip():
+        return False
+    if same_member_identity(str(member), str(expected_member)):
+        return False
+    filed_tokens = canonical_member_key(str(member)).split()
+    expected_tokens = canonical_member_key(str(expected_member)).split()
+    return not (len(filed_tokens) == 1 and len(expected_tokens) > 1
+                and filed_tokens[0] == expected_tokens[-1])
+
+
 def validate_transactions(doc_id, member, transactions, filing_date, expected_member, *, as_of_date=None):
     """Validate OCR rows and return ``(valid_transactions, rejection_counts)``."""
     del doc_id
@@ -783,26 +800,12 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         effective_member,
         flags=re.IGNORECASE,
     ).strip()
-    if expected_member and not same_member_identity(
-        str(member or ""), str(expected_member)
-    ):
-        # Surname-only filings ("Malliotakis"): accept when the single filed
-        # token equals the metadata surname. Scoped to this filing-vs-metadata
-        # check only; never used for cross-filing identity.
-        filed_tokens = canonical_member_key(str(member or "")).split()
-        expected_tokens = canonical_member_key(str(expected_member)).split()
-        if not (
-            len(filed_tokens) == 1
-            and len(expected_tokens) > 1
-            and filed_tokens[0] == expected_tokens[-1]
-        ):
-            return [], {"member_mismatch": raw_count or 1}
     if expected_member and canonical_member_key(
         effective_member
     ) != canonical_member_key(str(expected_member)):
-        # Persist the metadata spelling so variant filings ("Mike McCaul",
-        # "Malliotakis") do not fork a second actor downstream. Identity was
-        # already proven above; this only unifies the stored string.
+        # Rows always carry the filing-index spelling, so variant or misread
+        # names ("Mike McCaul", "MCCUAL") never fork a second actor. The name
+        # the model read is recorded by the caller (member_reading_disagrees).
         effective_member = re.sub(
             r"^(?:hon|rep|sen|dr|mr|mrs|ms)\.\s*",
             "",

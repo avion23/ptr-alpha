@@ -33,7 +33,7 @@ from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_s
 MAX_PRICE_LAG_SESSIONS = 8
 FORM4_MAX_AGE_DAYS = 7
 RECEIPTS_MAX_AGE_DAYS = 8
-# Nightly OCR drain (cron/backlog_ocr.sh) stages fresh docs every night;
+# OCR staging stages fresh docs regularly;
 # a newest-staged-record older than this means staging went silent.
 OCR_BACKLOG_MAX_AGE_DAYS = 3
 # House filings land weekly-ish and the all-years refresh runs weekly:
@@ -231,7 +231,7 @@ def ocr_backlog_freshness(
     return FreshnessCheck(
         name,
         f"newest staged OCR record {age_days}d old under {root} "
-        f"(limit {max_age_days}d; nightly drain: cron/backlog_ocr.sh)",
+        f"(limit {max_age_days}d)",
         age_days <= max_age_days,
     )
 

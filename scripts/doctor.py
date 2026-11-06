@@ -3,25 +3,19 @@
 Exits nonzero when the pipeline has silently stopped feeding canonical:
 stale prices, empty dividends, dead form4/receipt feeds, stale House
 ingestion, silent OCR staging, cron artifacts (staging/temp databases)
-older than the grace window, a dead daily-doctor heartbeat, a dead nightly
-OCR-drain cron, or a live crontab that drifted from the tracked contract
-(cron/crontab.txt). Read-only on every database and directory it opens;
+older than the grace window, a dead daily-doctor heartbeat, or a live crontab
+that drifted from the tracked contract (cron/crontab.txt). Read-only on every database and directory it opens;
 safe to run any time, designed for a daily cron.
 
 End-product freshness lives in src/analyzer/freshness.py so the operator's
-``health`` command and this cron share one implementation. The OCR
-staging/backlog checks exist because ``glm_stage.py stage`` exits 0 even
-when individual documents error and ``backlog_ocr.sh`` returns only the
-doctor status (review finding 12, 2026-10-18): without these checks an
-entirely broken OCR drain looks successful. Missing evidence is reported
-UNKNOWN (counts as a failure), never green.
+``health`` command and this cron share one implementation. Missing evidence is
+reported UNKNOWN (counts as a failure), never green.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -51,12 +45,6 @@ PRICES_CRON = REPO / "data" / "logs" / "prices-cron"
 STAGING_ROOT = Path(
     os.environ.get("DOCTOR_STAGING_ROOT", str(REPO / "data" / "staging" / "glm-backlog"))
 )
-BACKUP_ROOT = REPO / "data" / "backups" / "glm-backlog"
-OCR_LOG_ROOT = Path(
-    os.environ.get(
-        "DOCTOR_OCR_LOG_ROOT", str(REPO / "data" / "logs" / "ocr-backlog-cron")
-    )
-)
 HEARTBEAT = Path(
     os.environ.get("DOCTOR_HEARTBEAT", str(REPO / "data" / "alerts" / "doctor-last-run"))
 )
@@ -73,40 +61,12 @@ OCR_ERROR_MAX_AGE_DAYS = 7
 # Staged successes await the pixel audit; two weeks at audit:null means the
 # sampler/auditor is not running (finding 12).
 OCR_AUDIT_MAX_AGE_DAYS = 14
-# The OCR drain cron runs nightly; two days without a run means it is dead.
-OCR_CRON_RUN_MAX_AGE_DAYS = 2
-OCR_CRON_IN_PROGRESS_MAX_AGE_HOURS = 7
-STAGING_BACKUP_MAX_AGE_DAYS = 8
-
-_DOCTOR_EXIT_RE = re.compile(r"^doctor exit=(\d+)$", re.MULTILINE)
-_OCR_FAILED_STEP_RE = re.compile(r"^(?:coordinator|backup) exit=[1-9]\d*", re.MULTILINE)
-_OCR_START_RE = re.compile(r"^ocr backlog start[^\n]*(?:\n|$)", re.MULTILINE)
-
-
-def _ocr_run_sessions(text: str) -> list[str]:
-    """The wrapper appends invocations; an old exit cannot finish a new one."""
-    starts = [match.start() for match in _OCR_START_RE.finditer(text)]
-    if not starts:
-        return [text]  # Legacy logs without a start header.
-    return [text[a:b] for a, b in zip(starts, [*starts[1:], len(text)])]
-
-
-def _ocr_run_start(text: str) -> float | None:
-    match = re.match(r"ocr backlog start: (\S+(?:Z|[+-]\d\d:\d\d)) UTC", text)
-    return _parse_stamp(match[1]) if match else None
-
-
-def _ocr_lock_skip(text: str) -> bool:
-    return "another drain is running" in text
-
 
 def check(
     canonical,
     staging_root: Path | None = None,
-    ocr_log_root: Path | None = None,
 ) -> list[FreshnessCheck]:
     staging_root = staging_root or STAGING_ROOT
-    ocr_log_root = ocr_log_root or OCR_LOG_ROOT
     quality_hold = _publication_quality_hold()
     results: list[FreshnessCheck] = [
         *([quality_hold] if quality_hold is not None else []),
@@ -115,10 +75,6 @@ def check(
         _stale_artifacts(),
         # 6. GLM staging observability: counts + retry/audit starvation.
         _ocr_staging_check(staging_root),
-        # 7. Nightly drain must leave a recent staging snapshot.
-        _staging_backup_check(),
-        # 8. Nightly OCR drain engagement (dead-cron + truncated-run tripwire).
-        _ocr_cron_check(ocr_log_root),
         # 9. Dead-man switch: the daily doctor cron must be beating. Catches a
         # broken/edited-away wrapper while doctor itself still runs.
         _heartbeat(),
@@ -355,57 +311,6 @@ def _ocr_staging_check(
     return FreshnessCheck(name, summary + asset_review_info, True)
 
 
-def _staging_backup_check(
-    backup_root: Path = BACKUP_ROOT, now: float | None = None
-) -> FreshnessCheck:
-    """Fail if the nightly staging-corpus snapshot is missing or stale."""
-    name = "staging.backup.freshness"
-    fix = (
-        "run bash cron/backlog_ocr.sh manually or wait for the 03:30 UTC cron; "
-        "the wrapper snapshots after staging"
-    )
-    if not backup_root.is_dir():
-        return FreshnessCheck(
-            name, f"no staging backup directory at {_rel(backup_root)}; {fix}", False
-        )
-    try:
-        backups = [
-            path for path in backup_root.glob("glm-backlog-*.tar.gz") if path.is_file()
-        ]
-        newest = (
-            max(backups, key=lambda path: path.stat().st_mtime) if backups else None
-        )
-        modified = newest.stat().st_mtime if newest is not None else None
-    except OSError as exc:
-        return FreshnessCheck(
-            name,
-            f"cannot inspect staging backups at {_rel(backup_root)} "
-            f"({type(exc).__name__}: {exc}); {fix}",
-            False,
-        )
-    if newest is None or modified is None:
-        return FreshnessCheck(
-            name,
-            f"no glm-backlog-*.tar.gz snapshot in {_rel(backup_root)}; {fix}",
-            False,
-        )
-    now = now if now is not None else time.time()
-    age_days = max(0.0, (now - modified) / 86_400)
-    if age_days > STAGING_BACKUP_MAX_AGE_DAYS:
-        return FreshnessCheck(
-            name,
-            f"newest staging backup {_rel(newest)} is {age_days:.1f}d old "
-            f"(limit {STAGING_BACKUP_MAX_AGE_DAYS}d); {fix}",
-            False,
-        )
-    return FreshnessCheck(
-        name,
-        f"newest staging backup {_rel(newest)} is {age_days:.1f}d old "
-        f"(limit {STAGING_BACKUP_MAX_AGE_DAYS}d)",
-        True,
-    )
-
-
 def _promoted_consumed_absent(
     staging_root: Path,
 ) -> tuple[int | None, str | None]:
@@ -459,247 +364,6 @@ def _promoted_consumed_absent(
                 f"({type(exc).__name__}: {exc})"
             )
     return consumed, None
-
-
-def _ocr_cron_check(
-    ocr_log_root: Path, today: date | None = None, now: float | None = None
-) -> FreshnessCheck:
-    """The nightly drain (cron/backlog_ocr.sh) must leave fresh evidence.
-
-    Inspect the latest appended invocation, not an earlier doctor's exit.
-    A lock skip needs a fresh overlapping winner, never just a new directory.
-    Ordinary recent incomplete runs retain the bounded in-progress grace:
-    backlog_ocr.sh writes its exit after this check. Inspection is read-only.
-    """
-    name = "cron.ocr.engagement"
-    if not ocr_log_root.exists():
-        return FreshnessCheck(name, _ocr_cron_never_fired_detail(ocr_log_root), False)
-    run_dirs = sorted(
-        (
-            d
-            for d in ocr_log_root.iterdir()
-            if d.is_dir() and re.fullmatch(r"\d{8}", d.name)
-        ),
-        key=lambda d: d.name,
-    )
-    if not run_dirs:
-        return FreshnessCheck(name, _ocr_cron_never_fired_detail(ocr_log_root), False)
-    newest = run_dirs[-1]
-    today = today or date.today()
-    try:
-        run_date = datetime.strptime(newest.name, "%Y%m%d").date()
-    except ValueError:  # unreachable given the fullmatch above
-        return FreshnessCheck(name, _ocr_cron_never_fired_detail(ocr_log_root), False)
-    age_days = (today - run_date).days
-    now = now if now is not None else time.time()
-    try:
-        run_age_hours = max(0.0, (now - newest.stat().st_mtime) / 3600)
-    except OSError as exc:
-        return FreshnessCheck(
-            name,
-            f"cannot inspect OCR-drain run {newest.name} ({type(exc).__name__}: {exc})",
-            False,
-        )
-    run_log = newest / "run.log"
-    try:
-        text = run_log.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        text = ""
-    except OSError as exc:
-        return FreshnessCheck(
-            name,
-            f"cannot read {run_log.name} for run {newest.name} "
-            f"({type(exc).__name__}: {exc}): truncated run — "
-            "re-run cron/backlog_ocr.sh",
-            False,
-        )
-    sessions = _ocr_run_sessions(text)
-    text = sessions[-1]
-    if _ocr_lock_skip(text):
-        return _ocr_lock_skip_check(ocr_log_root, run_dirs, text, today, now)
-    start = _ocr_run_start(text)
-    if start is not None:
-        run_age_hours = (now - start) / 3600
-    failed_step = _OCR_FAILED_STEP_RE.search(text)
-    if failed_step:
-        return FreshnessCheck(
-            name,
-            f"newest OCR-drain run {newest.name} reported {failed_step.group(0)}; "
-            f"doctor success cannot override a failed drain — see {_rel(run_log)}",
-            False,
-        )
-    exits = _DOCTOR_EXIT_RE.findall(text)
-    if not exits:
-        recent = 0 <= run_age_hours <= OCR_CRON_IN_PROGRESS_MAX_AGE_HOURS
-        lock_held = recent and _ocr_drain_lock_held(ocr_log_root)
-        # A later appended launch must not inherit an old success or a fresh
-        # directory mtime. Require the lock for its in-progress exception.
-        if recent and (len(sessions) == 1 or (start is not None and lock_held)):
-            progress = (
-                "in progress (lock held)"
-                if lock_held
-                else "in progress (recent run directory)"
-            )
-            return FreshnessCheck(
-                name,
-                f"OCR-drain run {newest.name} {progress}; no 'doctor exit=' "
-                f"line yet ({'invocation' if start is not None else 'run directory'} "
-                f"{run_age_hours:.1f}h old, "
-                f"in-progress limit {OCR_CRON_IN_PROGRESS_MAX_AGE_HOURS}h)",
-                True,
-            )
-        return FreshnessCheck(
-            name,
-            f"no 'doctor exit=' line in {_rel(run_log)} for run "
-            f"{newest.name} ({run_age_hours:.1f}h old): run truncated before "
-            "the verification step — re-run cron/backlog_ocr.sh; "
-            + _ocr_cron_recovery_hint(),
-            False,
-        )
-    if age_days > OCR_CRON_RUN_MAX_AGE_DAYS:
-        return FreshnessCheck(
-            name,
-            f"newest OCR-drain run {newest.name} is {age_days}d old (limit "
-            f"{OCR_CRON_RUN_MAX_AGE_DAYS}d): the nightly backlog_ocr.sh "
-            f"drain is dead — {_ocr_cron_recovery_hint()}",
-            False,
-        )
-    last_exit = int(exits[-1])
-    if last_exit != 0:
-        return FreshnessCheck(
-            name,
-            f"newest OCR-drain run {newest.name} ended with doctor "
-            f"exit={last_exit} ({age_days}d old): that nightly run reported "
-            f"failures — see {_rel(run_log)}",
-            False,
-        )
-    return FreshnessCheck(
-        name,
-        f"newest OCR-drain run {newest.name} ({age_days}d old, limit "
-        f"{OCR_CRON_RUN_MAX_AGE_DAYS}d); run.log reached "
-        f"'doctor exit={last_exit}'",
-        True,
-    )
-
-
-def _ocr_lock_skip_check(
-    log_root: Path, run_dirs: list[Path], skipped: str, today: date, now: float
-) -> FreshnessCheck:
-    """A skipped launch is engagement only with concrete overlapping work.
-
-    Completion uses the final winner log's mtime as its upper bound. Within
-    the same file that timestamp is contaminated by the skip append, so a
-    preceding completion cannot prove overlap. Interleaved output is likewise
-    ambiguous and fails closed; no attempt to reconstruct concurrent writers.
-    """
-    name = "cron.ocr.engagement"
-    prefix = f"OCR-drain run {run_dirs[-1].name} lock-skipped; "
-    failure = "no verified fresh overlapping winner (failed, stale, truncated or ambiguous evidence)"
-    skip_start = _ocr_run_start(skipped)
-    skip_line = f"another drain is running (lock: {log_root}/drain.lock); exiting"
-    if (skip_start is None or len(skipped.splitlines()) != 2
-            or skipped.splitlines()[1] != skip_line):
-        return FreshnessCheck(name, prefix + failure, False)
-    for run_dir in reversed(run_dirs):
-        run_log = run_dir / "run.log"
-        try:
-            sessions = _ocr_run_sessions(run_log.read_text(encoding="utf-8", errors="replace"))
-            modified = run_log.stat().st_mtime
-        except OSError as exc:
-            return FreshnessCheck(name, prefix + f"cannot inspect winner {run_log}: {exc}", False)
-        for session in reversed(sessions):
-            if _ocr_lock_skip(session):
-                if len(session.splitlines()) != 2 or session.splitlines()[1] != skip_line:
-                    return FreshnessCheck(name, prefix + failure, False)
-                continue
-            start = _ocr_run_start(session)
-            exits = _DOCTOR_EXIT_RE.findall(session)
-            try:
-                age_days = (today - datetime.strptime(run_dir.name, "%Y%m%d").date()).days
-            except ValueError:
-                return FreshnessCheck(name, prefix + failure, False)
-            if (start is None or not start <= skip_start <= now
-                    or not 0 <= age_days <= OCR_CRON_RUN_MAX_AGE_DAYS):
-                return FreshnessCheck(name, prefix + failure, False)
-            if exits:
-                # Only the last non-skipped invocation may vouch for the skip.
-                # A previous success must not hide this winner's failure.
-                if (int(exits[-1]) == 0 and not _OCR_FAILED_STEP_RE.search(session)
-                        and run_dir != run_dirs[-1]
-                        and not _ocr_lock_skip(sessions[-1])
-                        and skip_start <= modified <= now
-                        and 0 <= modified - start <= OCR_CRON_IN_PROGRESS_MAX_AGE_HOURS * 3600):
-                    return FreshnessCheck(
-                        name, prefix + f"overlapping winner {run_dir.name} completed "
-                        "with doctor exit=0 (fresh completion evidence)", True,
-                    )
-            elif (now - start <= OCR_CRON_IN_PROGRESS_MAX_AGE_HOURS * 3600
-                    and not _OCR_FAILED_STEP_RE.search(session)
-                    and re.search(r"^--- (?:staging year \d+|coordinator start)", session, re.MULTILINE)
-                    and _ocr_drain_lock_held(log_root)):
-                return FreshnessCheck(
-                    name, prefix + f"overlapping winner {run_dir.name} in progress "
-                    "(lock held, timestamped staging within in-progress limit)", True,
-                )
-            return FreshnessCheck(name, prefix + f"winner {run_dir.name}: " + failure, False)
-    return FreshnessCheck(name, prefix + failure, False)
-
-
-def _ocr_drain_lock_held(ocr_log_root: Path) -> bool:
-    """Best-effort non-blocking flock probe; acquires only when momentarily free."""
-    lock_path = ocr_log_root / "drain.lock"
-    if not lock_path.exists():
-        return False
-    try:
-        probe = subprocess.run(
-            ["flock", "-n", str(lock_path), "true"],
-            capture_output=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return probe.returncode == 1
-
-
-def _backlog_ocr_crontab_status() -> bool | None:
-    """Whether the live crontab has an active backlog_ocr.sh line."""
-    try:
-        probe = subprocess.run(
-            ["crontab", "-l"], capture_output=True, text=True, timeout=15, check=False
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if probe.returncode != 0:
-        return None
-    return any(
-        "cron/backlog_ocr.sh" in line and not line.lstrip().startswith("#")
-        for line in probe.stdout.splitlines()
-    )
-
-
-def _ocr_cron_recovery_hint() -> str:
-    installed = _backlog_ocr_crontab_status()
-    if installed is True:
-        return "cron line is installed; inspect the cron daemon and OCR run logs"
-    if installed is False:
-        return "install with: bash cron/install.sh -y"
-    return "live crontab unavailable; check crontab -l and OCR run logs"
-
-
-def _ocr_cron_never_fired_detail(ocr_log_root: Path) -> str:
-    installed = _backlog_ocr_crontab_status()
-    if installed is True:
-        hint = "installed in crontab; awaiting first scheduled firing at 03:30 UTC"
-    elif installed is False:
-        hint = "install with: bash cron/install.sh -y"
-    else:
-        hint = "live crontab unavailable; check crontab -l"
-    return (
-        f"no OCR-drain cron runs under {_rel(ocr_log_root)}: "
-        f"backlog_ocr.sh has never fired here although cron/crontab.txt "
-        f"declares it daily; {hint}"
-    )
 
 
 def _active_repo_crontab_lines(text: str, repo_prefix: str) -> list[str]:

@@ -353,7 +353,6 @@ def get_ocr_work_items(
         if cached is None or not schema_ready:
             unresolved.append((doc_id, doc_year, pdf_path))
             continue
-        parsed_count = len(cached.parsed.transactions)
         try:
             ingestion_generation = _resolve_ingestion_generation(
                 conn, doc_id, doc_year, cached.pdf_sha256
@@ -416,7 +415,7 @@ def get_ocr_work_items(
         if bound_metadata is None:
             unresolved.append((doc_id, doc_year, pdf_path))
             continue
-        normalized, findings = normalize_rows(
+        normalized, _ = normalize_rows(
             doc_id, cached.parsed.member, cached.parsed.transactions,
             bound_metadata[0], " ".join(part for part in bound_metadata[1:] if part), cached.pdf_sha256,
         )
@@ -428,11 +427,10 @@ def get_ocr_work_items(
         matching_rows = [canonical_row_projection(dict(zip(CACHE_ROW_COLUMNS, row))) for row in matching_rows]
         success_matches = (
             status == "success"
-            and not findings
             and not projection_errors
             and recorded_raw_count == cached.parsed.raw_row_count
-            and recorded_count == parsed_count
-            and current_ocr_row_count == parsed_count
+            and recorded_count == len(normalized)
+            and current_ocr_row_count == len(normalized)
             and stale_ocr_row_count == 0
             and matching_rows == sorted(expected_rows)
         )
@@ -1727,13 +1725,6 @@ def _finish_receipt(conn, receipt, state, detail=None):
     if receipt is not None:
         from analyzer.persistence.work_repository import WorkRepository
         repository = WorkRepository(conn)
-        if state in {"accepted", "verified_empty"}:
-            from analyzer.ocr.review import assert_review_supersession
-
-            # Final authoritative check inside the same SQL transaction as rows
-            # and receipt. The committed binding identifies the revoked decision
-            # this fresh operator review explicitly supersedes.
-            assert_review_supersession(repository, receipt["result_id"], detail["review_binding"])
         if "admission_decision" in receipt:
             from dataclasses import replace
             from analyzer.ocr.contracts import ExtractionOutcome
@@ -1741,27 +1732,11 @@ def _finish_receipt(conn, receipt, state, detail=None):
 
             decision = receipt["admission_decision"]
             detail = detail if isinstance(detail, dict) else {"reason": detail}
-            source_proposal = detail.get("source_proposal")
-            source_lineage = detail.get("source_review_lineage")
-            if source_proposal is not None:
-                from analyzer.ocr.review import digest, POLICY
-                if (detail.get("review_binding", {}).get("authority") != POLICY["ai_authority"]
-                        or source_lineage["original_raw_result_id"] != receipt["result_id"]
-                        or digest(decision["result"].to_dict()) != receipt["result_id"]
-                        or source_lineage["source_origin"] != "independent-ai-source-proposal-v1"
-                        or source_lineage["extracted_raw_count"] != len(decision["result"].rows)
-                        or source_lineage["source_proposal_sha256"] != digest(source_proposal)
-                        or source_lineage["verified_source_count"] != len(source_proposal["rows"])
-                        or source_lineage["derived_outcome"] != ("verified_empty" if state == "verified_empty" else "candidate")):
-                    raise ValueError("source-reviewed decision lineage does not bind original receipt and derived rows")
             bundle = replace(
                 decision["result"],
-                rows=source_proposal["rows"] if source_proposal is not None else decision["result"].rows,
                 outcome=ExtractionOutcome({"accepted": "candidate", "verified_empty": "verified_empty",
                                            "needs_review": "needs_review", "blocked": "blocked"}[state]),
                 evidence={**decision["result"].evidence,
-                          **({"source_review_lineage": source_lineage,
-                              "source_proposal": source_proposal} if source_proposal is not None else {}),
                           "admission_decision": {
                     "predecessor_result_id": decision["predecessor"]["result_id"],
                     "raw_result_id": receipt["result_id"], "state": state,
@@ -1880,25 +1855,21 @@ def _insert_transactions(
     ingestion_generation: str | None = None,
     engine_model: str = MODEL,
     checkpoint: bool = True,
-    force_partial_canonical: bool = False,
     receipt=None,
     evidence=None,
     admission=None,
 ) -> InsertOutcome:
-    """Validate and dispatch a generation-bound rowset; partials stay blocked."""
+    """Validate and dispatch a generation-bound rowset of validated rows."""
 
     replay = _receipt_replay(conn, receipt, doc_id, year, artifact_sha256, ingestion_generation, parser_version)
     if replay is not None:
         return replay
-    from analyzer.ocr.review import has_review_authority
-    if not has_review_authority(admission):
-        return InsertOutcome(status="needs_review", detail="grounded API source review required")
+    if admission is None or receipt is None:
+        return InsertOutcome(status="needs_review", detail="validated admission candidate and result receipt required")
     from analyzer.ocr.normalization import NORMALIZATION_RECIPE
-    from analyzer.ocr.review import digest
-    if (receipt is None or admission["binding"]["raw_result_id"] != receipt["result_id"]
-            or admission["binding"]["normalization_recipe"] != NORMALIZATION_RECIPE
-            or admission["candidate"]["rows"] != transactions
-            or digest(admission["projection"]) != admission["binding"]["final_projection_sha256"]):
+    if (admission["raw_result_id"] != receipt["result_id"]
+            or admission["normalization_recipe"] != NORMALIZATION_RECIPE
+            or len(admission["projection"]) != len(transactions)):
         raise ValueError("admission does not bind this receipt, normalization and final rowset")
     require_ocr_schema(conn)
     if not artifact_sha256 or not ingestion_generation:
@@ -1906,9 +1877,8 @@ def _insert_transactions(
             "OCR insertion requires artifact_sha256 and ingestion_generation"
         )
     input_expected = raw_count if raw_count is not None else len(transactions)
-    if (force_partial_canonical or input_expected != len(transactions)
-            or input_expected != len(admission["projection"])):
-        raise ValueError("review authorizes only the complete unchanged rowset; partial forcing is forbidden")
+    if input_expected < len(transactions):
+        raise ValueError("raw row count is smaller than the admitted rowset")
     bound_generation = _resolve_ingestion_generation(conn, doc_id, year, artifact_sha256)
     if bound_generation != ingestion_generation:
         raise RuntimeError("OCR insertion generation does not match the current artifact")
@@ -1921,10 +1891,10 @@ def _insert_transactions(
         raise RuntimeError("OCR insertion requires generation-bound filing metadata")
     filing_date = metadata[0]
     expected_member = " ".join(part for part in metadata[1:] if part).strip()
-    bound_work = admission["binding"]["work"]
+    bound_work = admission["work"]
     from analyzer.ocr.common import _strict_date
     if (_strict_date(filing_date).isoformat(), expected_member) != (bound_work["filing_date"], bound_work["member"]):
-        raise ValueError("review metadata no longer matches the official generation")
+        raise ValueError("admission metadata no longer matches the official generation")
     _, identity_rejections = validate_transactions(doc_id, member, [], filing_date, expected_member)
     if identity_rejections:
         record_failed_ocr_attempt(
@@ -1940,11 +1910,6 @@ def _insert_transactions(
             rejections=dict(identity_rejections),
         )
     if not transactions:
-        if receipt is not None and not raw_count:
-            from analyzer.persistence.work_repository import WorkRepository
-            work = WorkRepository(conn).validate_receipt(receipt)
-            if not admission["review_binding"] or work.page_count != bound_work["page_count"]:
-                raise ValueError("verified empty admission requires explicit evidence for every artifact page")
         status = "error" if raw_count else "no_txs"
         message = "semantic_zero_after_raw_rows" if raw_count else ""
         if raw_count:
@@ -1994,7 +1959,7 @@ def _insert_transactions(
             status="no_txs", inserted=0, expected=0, committed=True
         )
 
-    # Persist the exact projection already normalized under the review lock.
+    # Persist the exact projection already normalized from the validated candidate.
     return _replace_accepted_ocr_rows(
         conn, doc_id, year, admission["projection"], input_expected,
         parser_version=parser_version,
@@ -2011,7 +1976,9 @@ def _normalize_ocr_rows(
     """Build persistence rows without making acceptance or database decisions."""
     errors = []
     rows: list[dict] = []
-    for source_row_number, tx in enumerate(transactions, start=1):
+    for tx in transactions:
+        # Identity is the row's position in the model output, stable when rows are dropped.
+        source_row_number = tx["source_occurrence"]
         try:
             from analyzer.ocr.common import _strict_date
             parsed_date = _strict_date(tx["date"])
@@ -2113,7 +2080,7 @@ def canonical_ocr_projection(rows):
 
 
 def final_ocr_projection(work, normalized_rows):
-    """Pure projection used by frozen review and the canonical insert alike."""
+    """Pure projection of validated candidate rows to persistence columns."""
     rows, errors = _normalize_ocr_rows(
         work.doc_id, work.member, normalized_rows, work.filing_date,
         artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
@@ -2125,11 +2092,9 @@ def final_ocr_projection(work, normalized_rows):
 
 def _verified_final_admission(conn, doc_id, admission):
     """Inside the row transaction, compare actual scoped SQL rows before receipt."""
-    from analyzer.ocr.review import digest
-
     columns = {row[1] for row in conn.execute("PRAGMA table_info('transactions')").fetchall()}
     if columns != set(OCR_INSERT_COLUMNS) | {"id", "created_at"}:
-        raise ValueError("transaction columns changed; update the final review projection")
+        raise ValueError("transaction columns changed; update the final projection")
     stored = conn.execute(
         f"SELECT {', '.join(OCR_INSERT_COLUMNS)} FROM transactions "
         "WHERE source = 'gemini_ocr' AND doc_id = ? AND (chamber = 'House' OR chamber IS NULL)",
@@ -2139,24 +2104,17 @@ def _verified_final_admission(conn, doc_id, admission):
     expected = admission["projection"]
     by_identity = lambda row: row["source_row_id"]
     if sorted(actual, key=by_identity) != sorted(expected, key=by_identity):
-        raise ValueError("final SQL rows differ from the source-reviewed projection")
-    # Store the reviewed occurrence order, after comparison with actual SQL values.
-    indexed = {row["source_row_id"]: row for row in actual}
-    actual = [indexed[row["source_row_id"]] for row in expected]
-    if len(indexed) != len(expected) or digest(actual) != admission["binding"]["final_projection_sha256"]:
-        raise ValueError("final SQL row count or digest differs from review")
-    detail = {"schema": "house-api-final-admission-v1",
-            "normalization_recipe": admission["binding"]["normalization_recipe"],
-            "policy_identity": admission["binding"]["policy_identity"],
-            "policy_sha256": admission["binding"]["policy_sha256"],
-            "raw_result_id": admission["binding"]["raw_result_id"],
-            "final_projection": actual, "final_projection_sha256": digest(actual),
-            "final_projection_count": len(actual), "review_binding": admission["review_binding"],
-             "audit_binding": admission.get("audit_binding")}
-    if admission.get("source_proposal") is not None:
-        detail["source_proposal"] = admission["source_proposal"]
-        detail["source_review_lineage"] = admission["source_review_lineage"]
-    return detail
+        raise ValueError("final SQL rows differ from the validated projection")
+    digest = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+    return {"schema": "house-row-validated-admission-v1", "document_review": "none",
+            "normalization_recipe": admission["normalization_recipe"],
+            "raw_result_id": admission["raw_result_id"],
+            "raw_row_count": admission["raw_row_count"],
+            "admitted_row_count": len(expected), "dropped_rows": admission["dropped_rows"],
+            "cleared_notification_claims": admission["cleared_notification_claims"],
+            "member_disagreement": admission["member_disagreement"],
+            "final_projection_sha256": digest}
 
 
 def _replace_accepted_ocr_rows(
@@ -2326,7 +2284,7 @@ def _replace_accepted_ocr_rows(
         if checkpoint:
             conn.execute("CHECKPOINT")
         return InsertOutcome(
-            status="success",
+            status="success" if count == input_count else "partial",
             inserted=count,
             expected=input_count,
             committed=True,
@@ -2345,17 +2303,14 @@ def insert_transactions_outcome(
     parser_version: str = GEMINI_PARSER_VERSION, raw_count: int | None = None,
     artifact_sha256: str | None = None, ingestion_generation: str | None = None,
     engine_model: str = MODEL, checkpoint: bool = True,
-    force_partial_canonical: bool = False,
     conn=None, receipt=None, evidence=None, admission=None,
 ) -> InsertOutcome:
-    """Return the committed outcome; partials are evidence-only unless forced.
+    """Return the committed outcome; a partial rowset is committed as ``partial``.
 
-    The explicit force override retains an incomplete outcome and warning.
     Every branch shares this connection lifetime, including schema failures.
     """
-    from analyzer.ocr.review import has_review_authority
-    if not has_review_authority(admission):
-        return InsertOutcome(status="needs_review", detail="grounded API source review required")
+    if admission is None:
+        return InsertOutcome(status="needs_review", detail="validated admission candidate required")
     with ExitStack() as resources:
         if conn is None:
             from analyzer.persistence.ownership import database_owner
@@ -2367,7 +2322,6 @@ def insert_transactions_outcome(
             parser_version=parser_version, raw_count=raw_count,
             artifact_sha256=artifact_sha256, ingestion_generation=ingestion_generation,
             engine_model=engine_model, checkpoint=checkpoint,
-            force_partial_canonical=force_partial_canonical,
             receipt=receipt, evidence=evidence, admission=admission,
         )
 

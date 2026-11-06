@@ -718,7 +718,7 @@ def _house_inventory_rows(db: Database, year: int, gen: str) -> list[dict]:
                     f"house inventory {year}/{doc_id}: persisted rows have invalid House identity"
                 )
             if status == "success":
-                if raw <= 0 or accepted != raw or actual != accepted:
+                if accepted <= 0 or raw < accepted or actual != accepted:
                     raise RuntimeError(
                         f"house inventory {year}/{doc_id}: parsed row count mismatch "
                         f"raw={raw} run={accepted} persisted={actual} source={source}"
@@ -771,7 +771,7 @@ def _house_inventory_rows(db: Database, year: int, gen: str) -> list[dict]:
                 "error_message": error_message,
                 "raw_row_count": raw_count,
                 "accepted_row_count": accepted_count,
-                "rejected_row_count": 0,
+                "rejected_row_count": raw_count - accepted_count,
             }
         )
     return rows

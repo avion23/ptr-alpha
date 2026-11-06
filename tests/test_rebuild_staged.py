@@ -711,7 +711,7 @@ def test_house_parse_streams_text_results_before_ocr_tail_and_persists_tail_imme
     assert result["attempted"] == 4
 
 
-def test_cached_gemini_ingest_requires_grounded_review_even_with_exact_artifact_and_model(
+def test_cached_gemini_ingest_without_validated_admission_is_refused_even_with_exact_artifact_and_model(
     monkeypatch, tmp_path
 ):
     from analyzer.persistence.database import Database
@@ -791,7 +791,7 @@ def test_cached_gemini_ingest_requires_grounded_review_even_with_exact_artifact_
         )
         assert result["accepted"] == []
         assert result["rejected"] == [{"doc_id": "cache-doc", "status": "needs_review",
-                                       "error": "grounded API source review required"}]
+                                       "error": "validated admission candidate required"}]
         assert db.conn.execute(
             """
             SELECT source, ticker, transaction_type, ingestion_generation

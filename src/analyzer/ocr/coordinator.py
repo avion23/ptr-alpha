@@ -212,6 +212,46 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
     return receipt, predecessor
 
 
+def _stored_result_blocker(db: Database, doc_id: str) -> str | None:
+    """Why no stored API result may change this document's rows, whichever task produced it."""
+    withdrawn = db.conn.execute("""SELECT 1 FROM extraction_results r JOIN extraction_work w ON w.task_id = r.task_id
+        WHERE json_extract_string(w.envelope, '$.doc_id') = ? AND r.state IN ('needs_review', 'blocked')
+          AND r.detail LIKE '{%' AND json_valid(r.detail)
+          AND json_extract_string(r.detail, '$.kind') = 'admission_decision' LIMIT 1""", [doc_id]).fetchone()
+    if withdrawn:
+        return "document admission was withdrawn; stored results cannot readmit it"
+    canonical = db.conn.execute("""SELECT 1 FROM canonical_transactions
+        WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone()
+    if canonical:
+        return "document already has canonical rows; stored results never replace them"
+    return None
+
+
+def _replay_order(paths: list[str], replay_docs: set[str]) -> list[str]:
+    """Per document, the stored result with the most admitted rows (ties: newest first).
+
+    A document no result of which admits a row keeps all its results, so each
+    refusal is re-recorded with its specific reason.
+    """
+    from analyzer.ocr.normalization import normalize_candidate
+    from analyzer.ocr.workers import admission_decision, load_result
+
+    by_doc: dict[str, list] = {}
+    for path in paths:  # newest first
+        result = load_result(path)
+        if result.work.doc_id not in replay_docs:
+            continue
+        candidate = normalize_candidate(result.work, result)
+        admitted = (len(candidate["rows"]) if admission_decision(result)["allowed"]
+                    and candidate["status"] == "candidate" else 0)
+        by_doc.setdefault(result.work.doc_id, []).append((admitted, path))
+    chosen = []
+    for results in by_doc.values():
+        best = max(results, key=lambda item: item[0])  # max keeps the first (newest) on ties
+        chosen.extend([best[1]] if best[0] else [path for _, path in results])
+    return chosen
+
+
 def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
     receipt, predecessor = _register_receipt(db, result, path)
     return _ingest_registered(db, result, receipt, predecessor, data_dir, source)
@@ -235,10 +275,7 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
                           and predecessor["detail"] == "extraction recipe changed"
                           and result.outcome == ExtractionOutcome.CANDIDATE
                           and result.evidence.get("artifact_verified") is True)
-        # An appended admission decision (e.g. quarantine) retracts an admission;
-        # row validation does not silently undo it.
-        retracted = isinstance(predecessor["detail"], dict) and predecessor["detail"].get("kind") == "admission_decision"
-        if ((predecessor["state"] != "needs_review" and not recipe_refusal) or retracted or work.lane == ExtractionLane.LOCAL
+        if ((predecessor["state"] != "needs_review" and not recipe_refusal) or work.lane == ExtractionLane.LOCAL
                 or result.outcome not in {ExtractionOutcome.CANDIDATE, ExtractionOutcome.VERIFIED_EMPTY}
                 or current != (work.attempt_id, predecessor["result_id"], predecessor["state"])):
             return predecessor["state"]
@@ -259,6 +296,12 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
             glm_stage.publish_staging_record(data_dir, record)
     gate = admission_decision(result)
+    if gate["allowed"] and work.lane != ExtractionLane.LOCAL:
+        blocked = _stored_result_blocker(db, work.doc_id)
+        if blocked:
+            if not finished:
+                db.work.finish(receipt, "needs_review", blocked)
+            return "needs_review"
     local_uncertain = (work.lane == ExtractionLane.LOCAL
                        and result.evidence.get("artifact_verified") is True
                        and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
@@ -312,6 +355,7 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
                            normalization_recipe=candidate["normalization_recipe"],
                            raw_row_count=candidate["raw_row_count"],
+                           member_disagreement=candidate["member_disagreement"],
                            cleared_notification_claims=sum(
                                1 for row in candidate["rows"] if row["cleared_notification_claim"]),
                            dropped_rows={key: len(value) if isinstance(value, list) else value
@@ -433,7 +477,6 @@ def run_pipeline(
                     db.work.register(work, priority=priority)
 
             def receive(path):
-                nonlocal publication
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
@@ -477,11 +520,6 @@ def run_pipeline(
                     satisfied.add(binding(result.work))
                     eligible.discard(binding(result.work))
                     db.work.supersede_pending(result.work, "binding satisfied by an admitted extraction")
-                if (state in {"accepted", "verified_empty"}
-                        and prior not in {"accepted", "verified_empty"}
-                        and result.work.lane != ExtractionLane.LOCAL
-                        and not replay_only):
-                    publication = db.publish_snapshot()
                 if replay_only and state in {"accepted", "verified_empty"}:
                     replay_docs.discard(key[2])
                 if replaying and state == "needs_review":
@@ -495,12 +533,11 @@ def run_pipeline(
                     "WHERE source IN ('house_pdf', 'gemini_ocr')").fetchall()}
                 replay_docs = {s["doc_id"] for s in scope} - canonical
                 candidate_documents = len(replay_docs)
-                # Latest stored API result per work row first; retracted admissions are skipped by ingestion.
                 stored = db.conn.execute("""SELECT r.path FROM extraction_work w
                     JOIN extraction_results r ON r.result_id = w.result_id
                     WHERE w.status = 'needs_review' AND w.lane IN ('gemini', 'glm')
                     ORDER BY w.updated_at DESC, w.task_id""").fetchall()
-                for (path,) in stored:
+                for path in _replay_order([path for (path,) in stored], replay_docs):
                     receive(path)
                 publication = db.publish_snapshot()
                 return {"candidate_documents": candidate_documents,

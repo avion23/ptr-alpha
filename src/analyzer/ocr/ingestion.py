@@ -1910,11 +1910,6 @@ def _insert_transactions(
             rejections=dict(identity_rejections),
         )
     if not transactions:
-        if receipt is not None and not raw_count:
-            from analyzer.persistence.work_repository import WorkRepository
-            work = WorkRepository(conn).validate_receipt(receipt)
-            if work.page_count != bound_work["page_count"]:
-                raise ValueError("verified empty admission requires explicit evidence for every artifact page")
         status = "error" if raw_count else "no_txs"
         message = "semantic_zero_after_raw_rows" if raw_count else ""
         if raw_count:
@@ -2118,6 +2113,7 @@ def _verified_final_admission(conn, doc_id, admission):
             "raw_row_count": admission["raw_row_count"],
             "admitted_row_count": len(expected), "dropped_rows": admission["dropped_rows"],
             "cleared_notification_claims": admission["cleared_notification_claims"],
+            "member_disagreement": admission["member_disagreement"],
             "final_projection_sha256": digest}
 
 

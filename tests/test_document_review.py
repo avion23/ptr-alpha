@@ -82,6 +82,24 @@ def ingest(db, result, root):
     return coordinator._ingest(db, result, Path(path), root, None)
 
 
+def admit_below_guard(db, result, root):
+    """Replace a document's canonical rows the way a pre-guard admission did (quarantine fixture only)."""
+    from analyzer.ocr.ingestion import final_ocr_projection, insert_transactions_outcome
+    from analyzer.ocr.normalization import normalize_candidate
+
+    path = workers._publish(result, str(root / "pipeline"))
+    receipt, _ = coordinator._register_receipt(db, result, Path(path))
+    candidate = normalize_candidate(result.work, result)
+    insert_transactions_outcome(
+        result.work.doc_id, 2025, result.work.member, candidate["rows"], conn=db.conn, receipt=receipt,
+        admission=dict(raw_result_id=receipt["result_id"], work=result.work.to_dict(),
+                       projection=final_ocr_projection(result.work, candidate["rows"]),
+                       normalization_recipe=candidate["normalization_recipe"], raw_row_count=len(result.rows),
+                       dropped_rows={}, cleared_notification_claims=0, member_disagreement=None),
+        raw_count=len(result.rows), parser_version=workers.row_validated_version(result.work.extraction_recipe),
+        artifact_sha256=result.work.artifact_sha256, ingestion_generation="g", checkpoint=False)
+
+
 def raw_receipt(db, result):
     row = db.conn.execute("SELECT result_id,task_id,attempt_id,path FROM extraction_results WHERE task_id=? ORDER BY finished_at LIMIT 1",
                           [result.work.task_id]).fetchone()
@@ -185,7 +203,7 @@ def quarantinable(candidate):
     baseline = Path(db.publish_snapshot()["path"])
     review.prepare_review(result, root)
     review.record_review(result, root, source_report(result), verdict="pass", human_reviewed=True)
-    assert ingest(db, result, root) == "accepted"
+    admit_below_guard(db, result, root)
     receipt = raw_receipt(db, result)
     scope = [{**receipt, "lane": "gemini"}]
     yield db, result, root, baseline, scope, baseline_rows
@@ -395,12 +413,13 @@ def test_reviewed_repeated_lots_keep_distinct_occurrences_and_replay_does_not_du
     assert db.conn.execute('SELECT source_row_id FROM canonical_transactions ORDER BY source_row_id').fetchall() == rows
 
 
-@pytest.mark.parametrize('trade,notification,expected_sources,local_status', [
-    ('2025-01-21', '2025-01-21', ['gemini_ocr'], 'invalidated'),
-    ('2025-01-15', '2025-01-14', ['gemini_ocr'], 'invalidated'),
-    ('2025-01-15', '2025-01-15', ['gemini_ocr', 'house_pdf'], 'success'),
+@pytest.mark.parametrize('trade,notification,expected_sources,local_status,state', [
+    ('2025-01-21', '2025-01-21', ['gemini_ocr'], 'invalidated', 'accepted'),
+    ('2025-01-15', '2025-01-14', ['gemini_ocr'], 'invalidated', 'accepted'),
+    # Canonical house_pdf rows are never duplicated or replaced by a stored OCR result.
+    ('2025-01-15', '2025-01-15', ['house_pdf'], 'success', 'needs_review'),
 ])
-def test_reviewed_replacement_invalidates_only_semantically_invalid_local_rows(candidate, trade, notification, expected_sources, local_status):
+def test_ocr_admission_replaces_only_semantically_invalid_local_rows(candidate, trade, notification, expected_sources, local_status, state):
     import pandas as pd
 
     db, result, root = candidate
@@ -412,6 +431,6 @@ def test_reviewed_replacement_invalidates_only_semantically_invalid_local_rows(c
                          artifact_sha256=result.work.artifact_sha256, ingestion_generation='g')
     review.prepare_review(result, root)
     review.record_review(result, root, source_report(result), verdict='pass', human_reviewed=True)
-    assert ingest(db, result, root) == 'accepted'
+    assert ingest(db, result, root) == state
     assert [row[0] for row in db.conn.execute('SELECT source FROM transactions ORDER BY source').fetchall()] == expected_sources
     assert db.conn.execute("SELECT status FROM pdf_parse_runs WHERE parser_version='pdftotext'").fetchone() == (local_status,)

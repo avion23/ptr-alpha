@@ -1983,7 +1983,7 @@ def _promote_docs_locked(
             return
 
         if outcome.status == "needs_review":
-            print(f"  [{doc_id}] refused: {outcome.detail}; use the immutable pipeline result review commands", flush=True)
+            print(f"  [{doc_id}] refused: {outcome.detail}", flush=True)
             refused += 1
             return
         if outcome.complete:

@@ -28,7 +28,7 @@ def _episode(
         "person_id": person,
         "issuer_id": issuer,
         "sic2": sic2,
-        "transaction_date": day,
+        "transaction_date": pd.Timestamp(day),
         "direction": direction,
         "q1": q1,
         "q1_status": "ok",
@@ -73,7 +73,8 @@ def test_signed_q1_and_unknown_j_purchase_in_reference_pool():
     assert result["status"] == "NOT_ESTIMABLE"  # one month: no month-cluster variance
     assert result["group_counts"]["1"]["episodes"] == 1
     assert result["group_counts"]["0"]["by_direction"]["sale"] == 1
-    assert result["estimate_pp"] is None
+    assert result["estimate_pp"] == pytest.approx(7.2)
+    assert result["se_pp"] is None
 
 
 def test_benchmark_requires_five_other_issuers_and_leaves_test_issuer_out():
@@ -156,14 +157,17 @@ def test_unknown_inputs_are_excluded_not_recoded_and_bad_covariance_is_not_clipp
         _episode("p4", "D", "36", "exchange", 0.0, 0),
         _episode("p5", "E", "36", "purchase", 0.0, 0, day="2014-12-31"),
         _episode("p6", "F", "36", "purchase", 0.0, 0),
+        _episode("p-unknown", None, "36", "purchase", 0.0, 0),
+        _episode("p-unknown", None, "36", "purchase", 0.0, 0),
     ]
-    rows[-1]["q1_status"] = "missing_price"
+    rows[5]["q1_status"] = "missing_price"
     result = evaluate_jurisdiction(pd.DataFrame(rows))
     assert result["input_counts"]["exclusions"]["unknown_jurisdiction"] == 1
     assert result["input_counts"]["exclusions"]["unknown_member"] == 1
     assert result["input_counts"]["exclusions"]["unsupported_direction"] == 1
     assert result["input_counts"]["exclusions"]["outside_cohort_dates"] == 1
     assert result["input_counts"]["exclusions"]["q1_not_mature_and_priced"] == 1
+    assert result["input_counts"]["exclusions"]["unknown_issuer"] == 2
     assert result["group_counts"]["0"]["episodes"] == 0
     assert result["status"] == "NOT_ESTIMABLE"
     assert result["estimate_pp"] is None
@@ -176,7 +180,25 @@ def test_unknown_inputs_are_excluded_not_recoded_and_bad_covariance_is_not_clipp
         [pd.Period("2020-01", "M"), pd.Period("2020-02", "M")] * 2,
     )
     assert variance is None
-    assert reason == "nonpositive_or_nonfinite_cluster_variance"
+    assert reason == "negative_or_nonfinite_cluster_variance"
+
+    negative_sample = pd.DataFrame(
+        {
+            "J": [0, 0, 1, 1],
+            "y": [-2.0, 2.0, -1.0, 3.0],
+            "person_id": ["a", "a", "b", "b"],
+            "month": [
+                pd.Period("2020-01", "M"),
+                pd.Period("2020-02", "M"),
+                pd.Period("2020-01", "M"),
+                pd.Period("2020-02", "M"),
+            ],
+        }
+    )
+    negative_result = _estimate_contrast(negative_sample)
+    assert negative_result["status"] == "NOT_ESTIMABLE"
+    assert negative_result["estimate_pp"] == pytest.approx(1.0)
+    assert negative_result["se_pp"] is None
 
     variance, reason, _ = _two_way_cluster_variance(
         [1.0, -1.0, 1.0, -1.0],
@@ -185,6 +207,29 @@ def test_unknown_inputs_are_excluded_not_recoded_and_bad_covariance_is_not_clipp
     )
     assert variance is None
     assert reason == "too_few_clusters"
+
+
+def test_zero_cgm_variance_is_estimable_and_keeps_the_point_contrast():
+    sample = pd.DataFrame(
+        {
+            "J": [0, 0, 1, 1],
+            "y": [0.0, 0.0, 1.0, 1.0],
+            "person_id": ["a", "b", "c", "d"],
+            "month": [
+                pd.Period("2020-01", "M"),
+                pd.Period("2020-02", "M"),
+                pd.Period("2020-01", "M"),
+                pd.Period("2020-02", "M"),
+            ],
+        }
+    )
+    result = _estimate_contrast(sample)
+
+    assert result["status"] == "ESTIMATED"
+    assert result["estimate_pp"] == pytest.approx(1.0)
+    assert result["se_pp"] == 0.0
+    assert result["ci95_low_pp"] == result["ci95_high_pp"] == pytest.approx(1.0)
+    assert result["mde_80_pp"] == 0.0
 
 
 def test_duplicate_episode_key_is_rejected():

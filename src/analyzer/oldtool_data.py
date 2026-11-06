@@ -150,8 +150,13 @@ def load_oldtool_inputs(
         raise ValueError(f"variant must be one of {sorted(_VARIANTS)}")
     as_of_ts = _as_of_day(as_of)
     as_of_date = as_of_ts.date()
+    training_start = (
+        date(as_of_date.year, 1, 1)
+        if selected_variant == "july"
+        else (as_of_ts - pd.Timedelta(days=1095)).date()
+    )
     trades = db.get_transactions_by_date_range(
-        date.min, as_of_date, sources=MEMBER_SOURCES
+        training_start, as_of_date, sources=MEMBER_SOURCES
     )
     if trades.empty:
         purchases = pd.DataFrame(columns=_PURCHASE_COLUMNS)
@@ -160,6 +165,7 @@ def load_oldtool_inputs(
             selected_variant,
             canonical_date,
             as_of_ts,
+            training_start,
             input_rows=0,
             dated_purchases=0,
             eligible_purchases=0,
@@ -172,9 +178,14 @@ def load_oldtool_inputs(
     raw_disclosure = pd.to_datetime(raw_purchases["disclosure_date"], errors="coerce")
     disclosure_days = raw_disclosure.dt.normalize()
     invalid_disclosure = int(disclosure_days.isna().sum())
+    before_training_start = int(
+        (disclosure_days.notna() & (disclosure_days < pd.Timestamp(training_start))).sum()
+    )
     after_as_of = int((disclosure_days.notna() & (disclosure_days > as_of_ts)).sum())
     dated = raw_purchases.loc[
-        disclosure_days.notna() & (disclosure_days <= as_of_ts)
+        disclosure_days.notna()
+        & (disclosure_days >= pd.Timestamp(training_start))
+        & (disclosure_days <= as_of_ts)
     ].reset_index(drop=True)
     transaction_dates = pd.to_datetime(dated["transaction_date"], errors="coerce")
     disclosure_dates = pd.to_datetime(dated["disclosure_date"], errors="coerce")
@@ -191,11 +202,13 @@ def load_oldtool_inputs(
             selected_variant,
             canonical_date,
             as_of_ts,
+            training_start,
             input_rows=len(trades),
             dated_purchases=len(dated),
             eligible_purchases=0,
             invalid_disclosure=invalid_disclosure,
-            after_as_of=after_as_of,
+            before_training_start=before_training_start,
+            disclosure_after_as_of=after_as_of,
             invalid_trade_dates=invalid_trade_dates,
         )
         return purchases, track, metadata
@@ -251,11 +264,13 @@ def load_oldtool_inputs(
             selected_variant,
             canonical_date,
             as_of_ts,
+            training_start,
             input_rows=len(trades),
             dated_purchases=len(dated),
             eligible_purchases=0,
             invalid_disclosure=invalid_disclosure,
-            after_as_of=after_as_of,
+            before_training_start=before_training_start,
+            disclosure_after_as_of=after_as_of,
             invalid_trade_dates=invalid_trade_dates,
             excluded_common_reasons=dict(excluded_by_reason),
             excluded_below_floor=excluded_by_floor,
@@ -447,10 +462,12 @@ def load_oldtool_inputs(
         selected_variant,
         canonical_date,
         as_of_ts,
+        training_start,
         input_rows=len(trades),
         dated_purchases=len(dated),
         eligible_purchases=len(purchases),
         invalid_disclosure=invalid_disclosure,
+        before_training_start=before_training_start,
         disclosure_after_as_of=after_as_of,
         invalid_trade_dates=invalid_trade_dates,
         excluded_common_reasons=dict(excluded_by_reason),
@@ -472,11 +489,12 @@ def load_oldtool_inputs(
     return purchases, track, meta
 
 
-def _metadata(variant, canonical_date, as_of, **counts) -> dict:
+def _metadata(variant, canonical_date, as_of, training_start, **counts) -> dict:
     return {
         "variant": variant,
         "canonical_date": str(canonical_date),
         "as_of": as_of.date().isoformat(),
+        "training_start": training_start.isoformat(),
         "identity_policy": {
             "person_id": "Bioguide MemberResolver",
             "source_member_keys_preserved": True,
@@ -487,6 +505,7 @@ def _metadata(variant, canonical_date, as_of, **counts) -> dict:
                 else None
             ),
         },
+        "eligibility_policy": "modern prepare_consensus_purchases port; not exact legacy source parity",
         "return_window": "first NYSE session on or after disclosure; shared excess_return",
         "entry_price": "last prices-table close on or before disclosure, at most 30 days old",
         "counts": counts,

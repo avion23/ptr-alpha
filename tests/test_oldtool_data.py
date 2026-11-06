@@ -72,8 +72,10 @@ class _DB:
         self.conn = conn
         self.trades = trades.copy()
         self.entry_query_bounds = []
+        self.transaction_query_bounds = []
 
     def get_transactions_by_date_range(self, start, end, *, sources):
+        self.transaction_query_bounds.append((start, end, tuple(sources)))
         return self.trades.copy()
 
     def get_prices(self, tickers, start, end):
@@ -217,6 +219,7 @@ def test_july_partial_uses_on_or_after_label_and_prior_close_entry(monkeypatch):
         assert metadata["counts"]["excluded_below_floor"] == 1
         assert metadata["identity_policy"]["member_key_parity_assumed"] is False
         assert metadata["identity_policy"]["july_port_adaptation"]
+        assert "not exact legacy source parity" in metadata["eligibility_policy"]
     finally:
         conn.close()
 
@@ -322,5 +325,71 @@ def test_unknown_variant_is_rejected_without_silent_default():
         db = _DB(conn, pd.DataFrame([_trade()]))
         with pytest.raises(ValueError, match="variant must be one of"):
             oldtool_data.load_oldtool_inputs(db, _people(), date(2024, 1, 20), date(2024, 1, 20), "q1")
+    finally:
+        conn.close()
+
+
+def test_january_july_window_does_not_reuse_prior_calendar_year_rows():
+    conn = _connection()
+    try:
+        as_of = date(2024, 1, 2)
+        db = _DB(
+            conn,
+            pd.DataFrame(
+                [
+                    _trade(transaction="2023-12-29", disclosure="2023-12-31"),
+                    _trade(transaction="2023-12-20", disclosure="2023-12-22", member_key="older"),
+                ]
+            ),
+        )
+
+        purchases, track, metadata = oldtool_data.load_oldtool_inputs(
+            db, _people(), as_of, as_of, "july"
+        )
+
+        assert purchases.empty and track.empty
+        assert db.transaction_query_bounds == [(date(2024, 1, 1), as_of, ("house_pdf", "gemini_ocr", "senate_efd"))]
+        assert metadata["training_start"] == "2024-01-01"
+        assert metadata["counts"]["before_training_start"] == 2
+        assert metadata["counts"]["dated_purchases"] == 0
+        assert not db.entry_query_bounds
+    finally:
+        conn.close()
+
+
+def test_august_training_start_includes_exact_1095_day_boundary_only():
+    conn = _connection()
+    try:
+        as_of = date(2024, 12, 31)
+        training_start = (pd.Timestamp(as_of) - pd.Timedelta(days=1095)).date()
+        before = training_start - pd.Timedelta(days=1)
+        db = _DB(
+            conn,
+            pd.DataFrame(
+                [
+                    _trade(transaction=training_start.isoformat(), disclosure=training_start.isoformat()),
+                    _trade(
+                        transaction=before.isoformat(),
+                        disclosure=before.isoformat(),
+                        member_key="before-boundary",
+                    ),
+                ]
+            ),
+        )
+
+        purchases, track, metadata = oldtool_data.load_oldtool_inputs(
+            db, _people(), as_of, as_of, "august"
+        )
+
+        assert len(purchases) == len(track) == 1
+        assert purchases.loc[0, "disclosure_date"] == pd.Timestamp(training_start)
+        assert db.transaction_query_bounds == [
+            (training_start, as_of, ("house_pdf", "gemini_ocr", "senate_efd"))
+        ]
+        assert metadata["training_start"] == training_start.isoformat()
+        assert metadata["counts"]["before_training_start"] == 1
+        assert metadata["eligibility_policy"] == (
+            "modern prepare_consensus_purchases port; not exact legacy source parity"
+        )
     finally:
         conn.close()

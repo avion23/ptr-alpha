@@ -11,7 +11,7 @@ from analyzer.ocr.contracts import ExtractionLane, WorkEnvelope, ResultBundle
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v5"
+NORMALIZATION_RECIPE = "house-ocr-normalization-v6"
 
 
 def typed_instrument_fields(row):
@@ -337,8 +337,8 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
     rows, findings = [], {}
     if not raw:
         return validate_transactions(doc_id, member, raw, filing_date, expected_member, as_of_date=filing)
-    # Validate individually to retain the original occurrence/claims across row
-    # rejection and notification-date clearing; never attach tracking fields to raw.
+    # Validate individually: a rejected row is dropped and attributed to its
+    # position in the model output (source_occurrence); the others are kept.
     for source_occurrence, claim in enumerate(raw, 1):
         valid, rejected = validate_transactions(doc_id, member, [claim], filing_date, expected_member, as_of_date=filing)
         for key, count in rejected.items():
@@ -346,22 +346,25 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         if not valid:
             continue
         row = valid[0]
-        rows.append(row)
-        occurrence = len(rows)
-        conflicts = raw_cell_consistency_findings(claim, occurrence)
+        conflicts = raw_cell_consistency_findings(claim, source_occurrence)
+        if conflicts:
+            findings.setdefault("raw_cell_consistency", []).extend(conflicts)
+            continue
         notification_claim = _strict_date(_tx_notification_date(claim))
         if notification_claim is not None and notification_claim > filing:
             findings.setdefault("notification_after_filing", []).append({
-                "occurrence": occurrence, "source_occurrence": source_occurrence,
+                "source_occurrence": source_occurrence,
                 "field": "notification_date", "notification_date": notification_claim.isoformat(),
                 "filing_date": filing.isoformat(),
             })
+            continue
         row["raw_instrument_type"] = row.get("raw_instrument_type", row.get("instrument_type"))
         row["raw_strike_price"] = row.get("raw_strike_price", row.get("strike_price"))
         try:
             row.update(typed_instrument_fields(row))
         except (TypeError, ValueError, OverflowError):
-            findings["invalid_strike_price"] = findings.get("invalid_strike_price", 0) + 1
+            findings.setdefault("invalid_strike_price", []).append({"source_occurrence": source_occurrence})
+            continue
         row["transaction_date"] = _strict_date(row.get("date") or row.get("transaction_date")).isoformat()
         row["date"] = row["transaction_date"]
         notification = _strict_date(row.get("notif_date") or row.get("notification_date"))
@@ -370,9 +373,8 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         owner = row.get("raw_owner", row.get("owner", row.get("owner_code")))
         row["raw_owner"] = owner
         row["owner_code"] = extract_owner_code(owner)
-        row["occurrence"] = occurrence
-        if conflicts:
-            findings.setdefault("raw_cell_consistency", []).extend(conflicts)
+        row["source_occurrence"] = source_occurrence
+        rows.append(row)
     return rows, findings
 
 
@@ -406,35 +408,45 @@ def verified_empty_evidence(evidence):
 
 
 def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
+    """Validated subset of a result: per-row failures drop the row, not the document.
+
+    ``findings`` lists dropped rows by reason; ``document_findings`` (page
+    evidence, obsolete schema) reject the whole document.
+    """
     if work != result.work:
         raise ValueError("result work identity does not match admission work")
     member = result.evidence.get("member", work.member)
     rows, findings = normalize_rows(work.doc_id, member, result.rows, work.filing_date,
                                     work.member, work.artifact_sha256)
+    document_findings = {}
     if not complete_page_evidence(result.evidence, work.page_count):
-        findings["invalid_page_evidence"] = 1
+        document_findings["invalid_page_evidence"] = 1
     else:
         outcomes = result.evidence["page_outcomes"]
-        for row in result.rows:
+        admitted = []
+        for row in rows:
             page = row.get("page_number")
             if page is not None and (type(page) is not int or not 1 <= page <= work.page_count
                                      or outcomes[page - 1]["outcome"] == "verified_nontransaction"):
-                findings["row_page_conflict"] = findings.get("row_page_conflict", 0) + 1
+                findings.setdefault("row_page_conflict", []).append({"source_occurrence": row["source_occurrence"]})
+                continue
+            admitted.append(row)
+        rows = admitted
     schema = result.evidence.get("output_schema_version")
     legacy = type(schema) is not int or schema != 4 or any("raw_cells" not in row for row in result.rows)
     status = result.outcome.value
     if work.lane != ExtractionLane.LOCAL and legacy and status in {"candidate", "verified_empty"}:
-        findings["obsolete_output_schema"] = len(result.rows) or 1
+        document_findings["obsolete_output_schema"] = len(result.rows) or 1
     if status not in {"candidate", "verified_empty", "needs_review", "blocked"}:
         status = "blocked"
-    if findings or (result.rows and len(rows) != len(result.rows)):
+    if document_findings or (result.rows and not rows):
         status = "needs_review"
     if not result.rows and status in {"candidate", "verified_empty"}:
         status = "verified_empty" if verified_empty_evidence(result.evidence) and result.evidence.get("page_count") == work.page_count else "needs_review"
     if result.rows and status == "verified_empty":
         status = "needs_review"
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows,
-                raw_rows=deepcopy(result.rows), findings=findings,
+    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(result.rows),
+                raw_rows=deepcopy(result.rows), findings=findings, document_findings=document_findings,
                 page_outcomes=deepcopy(result.evidence.get("page_outcomes", [])),
                 status=status, rowset_sha256=digest, legacy_limited=legacy)

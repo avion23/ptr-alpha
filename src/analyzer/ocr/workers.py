@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 import tempfile
-from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -261,7 +260,7 @@ def extract_document(work: WorkEnvelope, spool_dir: str) -> str:
                     evidence["output_schema_version"] = parsed.output_schema_version
                     evidence["legacy_limited"] = parsed.legacy_limited
                     outcome = ExtractionOutcome.CANDIDATE  # Reviewable parsed empty claim; not VERIFIED_EMPTY.
-                    detail = "GLM pixel audit required" if rows else "model no_txs has no source-policy proof"
+                    detail = "candidate; row validation pending" if rows else "model no_txs has no source-policy proof"
     except Exception as exc:  # noqa: BLE001 -- failure evidence is the worker's durable output
         # Exceptions can contain complete model bodies; store them only here.
         evidence["failure"] = {"type": type(exc).__name__, "message": str(exc)}
@@ -288,55 +287,9 @@ def extract_document(work: WorkEnvelope, spool_dir: str) -> str:
     return _publish(result, spool_dir)
 
 
-def admission_decision(result: ResultBundle, data_dir) -> dict:
-    """Inspection only. Canonical publication requires ``admission_guard``."""
-    with admission_guard(result, data_dir) as decision:
-        return decision
-
-
-@contextmanager
-def admission_guard(result: ResultBundle, data_dir):
-    """Yield a decision while retaining GLM audit and document authorization.
-
-    The coordinator must keep this scope around normalization AND canonical
-    commit, including readmission. Do not call admission_decision or acquire
-    the audit-root lock again inside the scope: that lock is not reentrant.
-    """
-    if result.work.lane == ExtractionLane.LOCAL:
-        yield _admission_decision_locked(result, data_dir)
-        return
-    from scripts import glm_stage
-    from contextlib import nullcontext
-    from analyzer.ocr.review import POLICY, ReviewAuthorization, review_decision_locked
-    from analyzer.ocr.ingestion import approved_data_root
-
-    with (
-        approved_data_root(data_dir) as root,
-        glm_stage.audit_operation_lock(root),
-        (glm_stage.document_publication_lock(root, result.work.archive_year, result.work.doc_id)
-         if result.work.lane == ExtractionLane.GLM else nullcontext()),
-    ):
-        try:
-            source_review = review_decision_locked(result, root)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            source_review = {"allowed": False, "reason": str(exc)}
-        ai_authorized = (source_review["allowed"] and
-                         source_review["review_binding"]["authority"] == POLICY["ai_authority"])
-        decision = _admission_decision_locked(result, root, ai_source_review=ai_authorized)
-        if decision["allowed"]:
-            try:
-                decision = {**decision, **source_review}
-            except ValueError as exc:
-                decision = {**decision, "allowed": False, "reason": str(exc)}
-        authorization = ReviewAuthorization(decision)
-        try:
-            yield authorization
-        finally:
-            authorization.active = False
-
-
-def _admission_decision_locked(result: ResultBundle, data_dir, *, ai_source_review=False) -> dict:
-    refused = {"allowed": False, "reason": result.detail or result.outcome.value, "audit_binding": None}
+def admission_decision(result: ResultBundle) -> dict:
+    """Result-level preconditions only; per-row validation is ``normalize_candidate``."""
+    refused = {"allowed": False, "reason": result.detail or result.outcome.value}
     if result.outcome not in (ExtractionOutcome.CANDIDATE, ExtractionOutcome.VERIFIED_EMPTY):
         return refused
     if result.evidence.get("artifact_verified") is not True:
@@ -344,49 +297,12 @@ def _admission_decision_locked(result: ResultBundle, data_dir, *, ai_source_revi
     if (result.work.lane == ExtractionLane.LOCAL
             and result.work.extraction_recipe != extraction_recipe(result.work.lane)):
         return {**refused, "reason": "extraction recipe changed"}
-    if result.work.lane != ExtractionLane.GLM:
-        return {"allowed": True, "reason": "candidate; writer validation required", "audit_binding": None}
-    from scripts import glm_stage
+    return {"allowed": True, "reason": "candidate; writer validation required"}
 
-    expected = result.evidence.get("staging_record")
-    if ai_source_review:
-        if expected is None:
-            return {**refused, "reason": "staging evidence missing or changed"}
-        try:
-            # AI source review is bound to this immutable result; a later GLM
-            # attempt may legitimately have replaced the mutable staging pointer.
-            record = glm_stage.decode_staging_record(_encode(expected))
-        except (TypeError, ValueError, KeyError):
-            return {**refused, "reason": "staging evidence missing or changed"}
-    else:
-        record = glm_stage.load_staging_record(data_dir, result.work.archive_year, result.work.doc_id)
-        if (record is None or expected is None
-                or glm_stage.audit_staged_record_sha256(record) != glm_stage.audit_staged_record_sha256(expected)):
-            return {**refused, "reason": "staging evidence missing or changed"}
-    if ai_source_review:
-        expected_identity = {"doc_id": result.work.doc_id, "year": result.work.archive_year,
-                             "archive_year": result.work.archive_year,
-                             "ingestion_generation": result.work.generation_id,
-                             "pdf_sha256": result.work.artifact_sha256, "pages": result.work.page_count,
-                             "attempt_id": result.work.attempt_id,
-                             "extraction_recipe": result.work.extraction_recipe,
-                             "raw_output": result.raw_response, "rows": result.rows,
-                             "output_schema_version": 4, "legacy_limited": False}
-        if any(record.get(key) != value for key, value in expected_identity.items()):
-            return {**refused, "reason": "AI review requires exact current staging result/artifact binding"}
-        return {"allowed": True, "reason": "independent AI source review; not human/gold audit",
-                "audit_binding": {"authority": "independent-ai-source-review-v1",
-                                  "staged_record_sha256": glm_stage.audit_staged_record_sha256(record)}}
-    state = glm_stage.audit_report_state(data_dir)
-    history = glm_stage.audit_history_sha256(glm_stage.load_audit_results(data_dir))
-    sample = glm_stage.sample_lot_file_sha256(data_dir, state.get("sample_file") if state else None)
-    if not glm_stage.audit_report_gate_open(state, history, sample):
-        return {**refused, "reason": glm_stage._audit_report_gate_issue(state, history, sample)}
-    bound, reason = glm_stage.verdict_binding(data_dir, result.work.doc_id, record)
-    if record.get("audit") != "pass" or not bound:
-        return {**refused, "reason": reason or "staging record lacks audit pass"}
-    return {
-        "allowed": True, "reason": "bound pixel audit passed; writer validation required",
-        "audit_binding": {"audit_history_sha256": history, "sample_file_sha256": sample,
-                          "staged_record_sha256": glm_stage.audit_staged_record_sha256(record)},
-    }
+
+def row_validated_version(extraction_recipe: str) -> str:
+    """Parse-run version of rows admitted by per-row validation, without document review."""
+    prefix = "bound-extraction-v1:"
+    if not extraction_recipe.startswith(prefix):
+        raise ValueError("unexpected extraction recipe format")
+    return "row-validated-v1:" + extraction_recipe[len(prefix):]

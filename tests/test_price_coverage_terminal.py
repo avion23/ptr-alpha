@@ -51,16 +51,18 @@ def _generation(conn, ticker="OLD", *, status="comparable", basis=BASIS, rows=()
 
 def _evidence(
     *,
-    kind=TerminalEventKind.ACQUISITION,
-    event_date=date(2024, 2, 15),
-    last_trade_date=date(2024, 2, 14),
-    source="test-source",
-    reference="event-123",
+    kind,
+    event_date,
+    last_trade_date,
+    evidence_available_date,
+    source,
+    reference,
 ):
     return TerminalEventEvidence(
         kind=kind,
         event_date=event_date,
         last_trade_date=last_trade_date,
+        evidence_available_date=evidence_available_date,
         source=source,
         reference=reference,
     )
@@ -77,7 +79,18 @@ def _lookup(
         "OLD",
         entry_date=entry_date,
         horizon_end=horizon_end,
-        event_evidence=_evidence() if evidence is None else evidence,
+        event_evidence=(
+            _evidence(
+                kind=TerminalEventKind.ACQUISITION,
+                event_date=date(2024, 2, 15),
+                last_trade_date=date(2024, 2, 14),
+                evidence_available_date=date(2024, 2, 15),
+                source="test-source",
+                reference="event-123",
+            )
+            if evidence is None
+            else evidence
+        ),
     )
 
 
@@ -94,7 +107,17 @@ def test_terminal_close_requires_and_returns_exact_observed_adjusted_bar(
     # An acquirer quote cannot substitute for the disclosed security.
     _generation(connection, "BUYER", rows=[(date(2024, 2, 14), 250.0)])
 
-    result = _lookup(connection, _evidence(kind=kind))
+    result = _lookup(
+        connection,
+        _evidence(
+            kind=kind,
+            event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 14),
+            evidence_available_date=date(2024, 2, 15),
+            source="test-source",
+            reference="event-123",
+        ),
+    )
 
     assert result == TerminalClose(
         ticker="OLD",
@@ -106,6 +129,7 @@ def test_terminal_close_requires_and_returns_exact_observed_adjusted_bar(
         reason="terminal",
         event_kind=kind,
         event_date=date(2024, 2, 15),
+        evidence_available_date=date(2024, 2, 15),
         evidence_source="test-source",
         evidence_reference="event-123",
     )
@@ -122,7 +146,12 @@ def test_terminal_event_on_entry_session_allows_zero_duration_close(connection):
         connection, rows=[(date(2024, 1, 2), 100.0)]
     )
     evidence = _evidence(
-        event_date=date(2024, 1, 2), last_trade_date=date(2024, 1, 2)
+        kind=TerminalEventKind.ACQUISITION,
+        event_date=date(2024, 1, 2),
+        last_trade_date=date(2024, 1, 2),
+        evidence_available_date=date(2024, 1, 2),
+        source="test-source",
+        reference="event-123",
     )
 
     result = _lookup(
@@ -151,7 +180,12 @@ def test_weekend_or_holiday_last_trade_date_is_rejected(
 ):
     _generation(connection, rows=[(last_trade_date, 100.0)])
     evidence = _evidence(
-        event_date=event_date, last_trade_date=last_trade_date
+        kind=TerminalEventKind.ACQUISITION,
+        event_date=event_date,
+        last_trade_date=last_trade_date,
+        evidence_available_date=event_date,
+        source="test-source",
+        reference="event-123",
     )
 
     assert _lookup(connection, evidence, entry_date=entry_date) is (
@@ -177,7 +211,14 @@ def test_non_adjusted_generation_is_unavailable(connection):
 
 def test_event_after_horizon_is_not_a_terminal_exit(connection):
     _generation(connection, rows=[(date(2024, 2, 14), 111.0)])
-    evidence = _evidence(event_date=date(2024, 4, 1), last_trade_date=date(2024, 3, 29))
+    evidence = _evidence(
+        kind=TerminalEventKind.ACQUISITION,
+        event_date=date(2024, 4, 1),
+        last_trade_date=date(2024, 3, 29),
+        evidence_available_date=date(2024, 4, 1),
+        source="test-source",
+        reference="event-123",
+    )
 
     assert _lookup(connection, evidence, horizon_end=date(2024, 3, 31)) is (
         TerminalCloseUnavailable.EVENT_OUTSIDE_WINDOW
@@ -202,13 +243,31 @@ def test_invalid_or_empty_window_dates_are_rejected(
 def test_event_evidence_must_be_explicit_and_complete(connection):
     _generation(connection, rows=[(date(2024, 2, 14), 111.0)])
 
+    with pytest.raises(TypeError):
+        TerminalEventEvidence(
+            kind=TerminalEventKind.ACQUISITION,
+            event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 14),
+            source="test-source",
+            reference="event-123",
+        )
     assert PriceRepository(connection).get_terminal_close(
         "OLD",
         entry_date=date(2024, 1, 2),
         horizon_end=date(2024, 3, 31),
         event_evidence=None,
     ) is TerminalCloseUnavailable.INVALID_EVENT_EVIDENCE
-    assert _lookup(connection, _evidence(reference=" ")) is (
+    assert _lookup(
+        connection,
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION,
+            event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 14),
+            evidence_available_date=date(2024, 2, 15),
+            source="test-source",
+            reference=" ",
+        ),
+    ) is (
         TerminalCloseUnavailable.INVALID_EVENT_EVIDENCE
     )
 
@@ -216,9 +275,31 @@ def test_event_evidence_must_be_explicit_and_complete(connection):
 @pytest.mark.parametrize(
     "evidence",
     [
-        _evidence(event_date="not-a-date"),
-        _evidence(last_trade_date="not-a-date"),
-        _evidence(last_trade_date=date(2024, 2, 16)),
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION, event_date="not-a-date",
+            last_trade_date=date(2024, 2, 14), evidence_available_date=date(2024, 2, 15),
+            source="test-source", reference="event-123",
+        ),
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION, event_date=date(2024, 2, 15),
+            last_trade_date="not-a-date", evidence_available_date=date(2024, 2, 15),
+            source="test-source", reference="event-123",
+        ),
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION, event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 14), evidence_available_date="not-a-date",
+            source="test-source", reference="event-123",
+        ),
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION, event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 14), evidence_available_date=None,
+            source="test-source", reference="event-123",
+        ),
+        _evidence(
+            kind=TerminalEventKind.ACQUISITION, event_date=date(2024, 2, 15),
+            last_trade_date=date(2024, 2, 16), evidence_available_date=date(2024, 2, 15),
+            source="test-source", reference="event-123",
+        ),
     ],
 )
 def test_invalid_event_dates_are_rejected(connection, evidence):

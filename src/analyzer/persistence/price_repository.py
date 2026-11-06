@@ -167,11 +167,14 @@ class TerminalEventKind(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class TerminalEventEvidence:
-    """Caller-supplied evidence of an event and the security's final trade."""
+    """Caller-supplied event and last-trade evidence with public availability."""
 
     kind: TerminalEventKind
     event_date: date
     last_trade_date: date
+    # Earliest date this evidence was publicly available; distinct from an
+    # effective/event date, which may occur after the final trading session.
+    evidence_available_date: date
     source: str
     reference: str
 
@@ -187,6 +190,7 @@ class TerminalClose:
     reason: str
     event_kind: TerminalEventKind
     event_date: date
+    evidence_available_date: date
     evidence_source: str
     evidence_reference: str
 
@@ -325,9 +329,11 @@ class PriceRepository:
             return TerminalCloseUnavailable.INVALID_EVENT_EVIDENCE
         event_day = _terminal_date(event_evidence.event_date)
         last_trade_day = _terminal_date(event_evidence.last_trade_date)
+        evidence_available_day = _terminal_date(event_evidence.evidence_available_date)
         if (
             event_day is None
             or last_trade_day is None
+            or evidence_available_day is None
             or not isinstance(event_evidence.source, str)
             or not event_evidence.source.strip()
             or not isinstance(event_evidence.reference, str)
@@ -417,6 +423,7 @@ class PriceRepository:
             reason="terminal",
             event_kind=event_kind,
             event_date=event_day,
+            evidence_available_date=evidence_available_day,
             evidence_source=event_evidence.source.strip(),
             evidence_reference=event_evidence.reference.strip(),
         )

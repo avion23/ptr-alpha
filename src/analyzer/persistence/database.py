@@ -845,6 +845,7 @@ class Database:
              AND fill.transaction_date IS NOT DISTINCT FROM t.transaction_date
              AND fill.asset_description IS NOT DISTINCT FROM t.asset_description
              AND fill.raw_asset_description IS NOT DISTINCT FROM t.raw_asset_description
+             AND fill.instrument_type IS NOT DISTINCT FROM t.instrument_type
             """
             selected_columns = """t.* REPLACE (
                 COALESCE(t.ticker, fill.ticker) AS ticker,

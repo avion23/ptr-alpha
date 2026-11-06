@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import csv
+import json
 from datetime import date
 from pathlib import Path
 
 
 _SOURCES = {"house_pdf", "gemini_ocr", "senate_efd"}
-_MANIFEST_COLUMNS = {
-    "id",
+_RESOLVER_FIELDS = ("accepted_revision", "train", "sec", "split", "snapshot")
+_IDENTITY_FIELDS = (
     "doc_id",
     "source",
     "chamber",
@@ -15,64 +15,84 @@ _MANIFEST_COLUMNS = {
     "source_row_id",
     "ingestion_generation",
     "artifact_sha256",
-    "trade_date",
-    "description",
-    "raw_description",
-    "ticker",
-}
-_IDENTITY_COLUMNS = (
-    ("doc_id", "doc_id", "doc_id"),
-    ("source", "source", "source"),
-    ("chamber", "chamber", "chamber"),
-    ("source_record_id", "source_record_id", "source_record_id"),
-    ("source_row_id", "source_row_id", "source_row_id"),
-    ("ingestion_generation", "ingestion_generation", "ingestion_generation"),
-    ("artifact_sha256", "artifact_sha256", "artifact_sha256"),
-    ("transaction_date", "transaction_date", "trade_date"),
-    ("asset_description", "asset_description", "description"),
-    ("raw_asset_description", "raw_asset_description", "raw_description"),
+    "transaction_date",
+    "asset_description",
+    "raw_asset_description",
+    "instrument_type",
 )
+_FILL_FIELDS = set(_IDENTITY_FIELDS) | {
+    "id",
+    "ticker",
+    "resolution_reason",
+    "resolution_support",
+}
 
 
-def _cell(value: str | None) -> str | None:
-    return value if value not in (None, "") else None
+def _missing_provenance(value) -> bool:
+    return value is None or value == "" or value == {} or value == []
 
 
 def _read_manifest(path: str | Path) -> list[tuple]:
-    with Path(path).open(newline="", encoding="utf-8") as source:
-        reader = csv.DictReader(source)
-        columns = set(reader.fieldnames or ())
-        missing = _MANIFEST_COLUMNS - columns
+    with Path(path).open(encoding="utf-8") as source:
+        payload = json.load(source)
+    if not isinstance(payload, dict) or not isinstance(payload.get("resolver"), dict):
+        raise ValueError("Ticker fill manifest requires resolver provenance")
+    if not isinstance(payload.get("fills"), list):
+        raise ValueError("Ticker fill manifest requires a fills list")
+
+    resolver = payload["resolver"]
+    missing = [
+        name for name in _RESOLVER_FIELDS
+        if name not in resolver or _missing_provenance(resolver[name])
+    ]
+    if missing:
+        raise ValueError("Resolver provenance is missing required fields: " + ", ".join(missing))
+    if not isinstance(resolver["accepted_revision"], str):
+        raise ValueError("Resolver accepted_revision must be a string")
+    provenance = json.dumps(resolver, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    rows = []
+    seen = set()
+    for index, fill in enumerate(payload["fills"]):
+        if not isinstance(fill, dict):
+            raise ValueError(f"Ticker fill {index} must be an object")
+        missing = _FILL_FIELDS - fill.keys()
         if missing:
-            raise ValueError(
-                "Ticker fill manifest is missing identity columns: "
-                + ", ".join(sorted(missing))
-            )
+            raise ValueError(f"Ticker fill {index} is missing identity/result fields: " + ", ".join(sorted(missing)))
 
-        rows = []
-        seen = set()
-        for line, row in enumerate(reader, start=2):
-            try:
-                transaction_id = int(row["id"])
-                trade_date = date.fromisoformat(row["trade_date"]) if row["trade_date"] else None
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"Invalid ticker fill identity on manifest line {line}") from error
-            if transaction_id in seen:
-                raise ValueError(f"Duplicate transaction id {transaction_id} in ticker fill manifest")
-            seen.add(transaction_id)
+        transaction_id = fill["id"]
+        if isinstance(transaction_id, bool) or not isinstance(transaction_id, int):
+            raise ValueError(f"Ticker fill {index} id must be an integer")
+        if transaction_id in seen:
+            raise ValueError(f"Duplicate transaction id {transaction_id} in ticker fill manifest")
+        seen.add(transaction_id)
 
-            ticker = row["ticker"].strip()
-            if not ticker:
-                raise ValueError(f"Missing ticker on manifest line {line}")
-            identity = list(
-                _cell(row[manifest_name])
-                for _, _, manifest_name in _IDENTITY_COLUMNS
-            )
-            identity[7] = trade_date
-            if identity[1] not in _SOURCES:
-                raise ValueError(f"Unsupported ticker fill source on manifest line {line}")
-            rows.append((transaction_id, *identity, ticker))
-        return rows
+        identity = [fill[name] for name in _IDENTITY_FIELDS]
+        for position, (name, value) in enumerate(zip(_IDENTITY_FIELDS, identity, strict=True)):
+            if name == "transaction_date":
+                if value is not None:
+                    if not isinstance(value, str):
+                        raise ValueError(f"Ticker fill {index} transaction_date must be ISO text or null")
+                    try:
+                        identity[position] = date.fromisoformat(value)
+                    except ValueError as error:
+                        raise ValueError(f"Ticker fill {index} has an invalid transaction_date") from error
+            elif value is not None and not isinstance(value, str):
+                raise ValueError(f"Ticker fill {index} {name} must be text or null")
+
+        if fill["source"] not in _SOURCES:
+            raise ValueError(f"Ticker fill {index} has an unsupported source")
+        ticker = fill["ticker"]
+        if not isinstance(ticker, str) or not ticker or ticker.strip() != ticker:
+            raise ValueError(f"Ticker fill {index} has an invalid ticker")
+        reason = fill["resolution_reason"]
+        support = fill["resolution_support"]
+        if not isinstance(reason, str) or not reason:
+            raise ValueError(f"Ticker fill {index} requires resolution_reason")
+        if isinstance(support, bool) or not isinstance(support, int) or support < 0:
+            raise ValueError(f"Ticker fill {index} requires a nonnegative integer resolution_support")
+        rows.append((transaction_id, *identity, ticker, reason, support, provenance))
+    return rows
 
 
 class TickerOverlayRepository:
@@ -97,7 +117,11 @@ class TickerOverlayRepository:
                 transaction_date DATE,
                 asset_description VARCHAR,
                 raw_asset_description VARCHAR,
+                instrument_type VARCHAR,
                 ticker VARCHAR NOT NULL,
+                resolver_provenance JSON NOT NULL,
+                resolution_reason VARCHAR NOT NULL,
+                resolution_support INTEGER NOT NULL,
                 applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -129,19 +153,23 @@ class TickerOverlayRepository:
                     transaction_date DATE,
                     asset_description VARCHAR,
                     raw_asset_description VARCHAR,
-                    ticker VARCHAR
+                    instrument_type VARCHAR,
+                    ticker VARCHAR,
+                    resolution_reason VARCHAR,
+                    resolution_support INTEGER,
+                    resolver_provenance VARCHAR
                 )
             """)
             try:
                 self.conn.executemany(
-                    "INSERT INTO ticker_fill_manifest VALUES (" + ", ".join("?" for _ in range(12)) + ")",
+                    "INSERT INTO ticker_fill_manifest VALUES (" + ", ".join("?" for _ in range(16)) + ")",
                     rows,
                 )
                 self.conn.execute("BEGIN TRANSACTION")
                 try:
                     comparisons = " AND ".join(
-                        f"m.{stage_name} IS NOT DISTINCT FROM c.{canonical_name}"
-                        for stage_name, canonical_name, _ in _IDENTITY_COLUMNS
+                        f"m.{field} IS NOT DISTINCT FROM c.{field}"
+                        for field in _IDENTITY_FIELDS
                     )
                     states = self.conn.execute(f"""
                         SELECT m.transaction_id,
@@ -161,8 +189,7 @@ class TickerOverlayRepository:
                         if state != "apply":
                             counts[state] += 1
 
-                    # A stale row or contradictory existing overlay invalidates
-                    # the batch; don't partially apply a stale snapshot.
+                    # Reject the complete snapshot rather than partially applying stale rows.
                     if counts["stale"] or counts["conflict"]:
                         self.conn.execute("COMMIT")
                         return counts
@@ -172,12 +199,15 @@ class TickerOverlayRepository:
                             transaction_id, doc_id, source, chamber, source_record_id,
                             source_row_id, ingestion_generation, artifact_sha256,
                             transaction_date, asset_description, raw_asset_description,
-                            ticker, applied_at
+                            instrument_type, ticker, resolver_provenance,
+                            resolution_reason, resolution_support, applied_at
                         )
                         SELECT m.transaction_id, m.doc_id, m.source, m.chamber,
                                m.source_record_id, m.source_row_id, m.ingestion_generation,
                                m.artifact_sha256, m.transaction_date, m.asset_description,
-                               m.raw_asset_description, m.ticker, CURRENT_TIMESTAMP
+                               m.raw_asset_description, m.instrument_type, m.ticker,
+                               CAST(m.resolver_provenance AS JSON), m.resolution_reason,
+                               m.resolution_support, CURRENT_TIMESTAMP
                         FROM ticker_fill_manifest m
                         JOIN canonical_transactions c ON c.id = m.transaction_id
                         JOIN transactions raw ON raw.id = m.transaction_id
@@ -191,10 +221,6 @@ class TickerOverlayRepository:
                 except Exception:
                     self.conn.execute("ROLLBACK")
                     raise
-            except Exception:
-                # The connection owns no persistent writes before the batch
-                # transaction; this handles failures during temporary staging.
-                raise
             finally:
                 self.conn.execute("DROP TABLE IF EXISTS ticker_fill_manifest")
         return counts

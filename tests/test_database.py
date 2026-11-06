@@ -3318,7 +3318,7 @@ class TestSourceReports(DatabaseTestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.db._validate_ticker_origin_matrix(frame)
 
-    def test_strict_report_outcomes_reject_partial_and_bad_paper(self):
+    def test_parsed_reports_accept_valid_row_subsets_and_reject_bad_accounting_or_paper(self):
         parsed = self.reports(
             (
                 "gen-1",
@@ -3338,13 +3338,19 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        with self.assertRaisesRegex(ValueError, "parsed reports require"):
-            self.db.replace_source_reports(
-                "gen-1",
-                "senate_efd",
-                "senate",
-                parsed.assign(raw_row_count=2, rejected_row_count=1),
-            )
+        partial = parsed.assign(raw_row_count=2, rejected_row_count=1)
+        self.db.replace_source_reports("gen-1", "senate_efd", "senate", partial)
+        stored = self.db.get_source_reports("gen-1", "senate_efd", "senate")
+        self.assertEqual(
+            stored[["raw_row_count", "accepted_row_count", "rejected_row_count"]].iloc[0].tolist(),
+            [2, 1, 1],
+        )
+        for invalid in (
+            partial.assign(raw_row_count=3),
+            partial.assign(accepted_row_count=0, raw_row_count=1),
+        ):
+            with self.subTest(counts=invalid.iloc[0].to_dict()), self.assertRaisesRegex(ValueError, "parsed reports require"):
+                self.db.replace_source_reports("gen-1", "senate_efd", "senate", invalid)
         paper = parsed.assign(
             outcome="paper_only",
             raw_row_count=0,

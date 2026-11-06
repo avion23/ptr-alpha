@@ -19,7 +19,7 @@ from analyzer.persistence.price_repository import (
     next_nyse_session,
     previous_nyse_session,
 )
-from analyzer.price_source import _PRICE_BASIS
+from analyzer.price_source import _PRICE_BASIS, price_generation_schema_exists
 
 HORIZON_DAYS = 90
 
@@ -52,6 +52,28 @@ def return_window(
         entry = next_nyse_session(previous_nyse_session(day - pd.Timedelta(days=1)))
     exit_date = previous_nyse_session(day + pd.Timedelta(days=horizon_days))
     return entry.normalize(), exit_date.normalize()
+
+
+def comparable_price_rows(db, tickers: list[str], start, end_exclusive) -> pd.DataFrame:
+    """Served price-generation closes with provenance, for tickers in [start, end)."""
+    if not price_generation_schema_exists(db):
+        return pd.DataFrame(
+            columns=[
+                "ticker", "date", "close", "price_generation_id",
+                "comparability_status", "price_generation_basis",
+            ]
+        )
+    return db.conn.execute(
+        "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
+        "s.comparability AS comparability_status, g.basis AS price_generation_basis "
+        "FROM price_generation_values v "
+        "JOIN price_generation_state s ON s.ticker=v.ticker "
+        "AND s.served_generation=v.generation "
+        "JOIN price_generations g ON g.ticker=v.ticker "
+        "AND g.generation=v.generation AND g.basis=v.basis "
+        "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ?",
+        [tickers, start, end_exclusive],
+    ).fetchdf()
 
 
 def endpoint_closes(

@@ -19,12 +19,12 @@ from analyzer.member_names import actor_id, same_actor_identity
 from analyzer.excess_return import (
     ReturnStatus,
     StartRule,
+    comparable_price_rows,
     endpoint_closes,
     excess_return,
     return_window,
 )
 from analyzer.persistence.price_repository import next_nyse_session
-from analyzer.price_source import price_generation_schema_exists
 from analyzer.ticker_resolver import TickerResolver
 
 logger = logging.getLogger(__name__)
@@ -347,25 +347,7 @@ def load_skill_table(
         next_nyse_session(day).normalize()
         for day in disclosures["disclosure_date"]
     ).date()
-    if price_generation_schema_exists(db):
-        prices = db.conn.execute(
-            "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
-            "s.comparability AS comparability_status, g.basis AS price_generation_basis "
-            "FROM price_generation_values v "
-            "JOIN price_generation_state s ON s.ticker=v.ticker "
-            "AND s.served_generation=v.generation "
-            "JOIN price_generations g ON g.ticker=v.ticker "
-            "AND g.generation=v.generation AND g.basis=v.basis "
-            "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ?",
-            [price_tickers, min_date, cutoff.date()],
-        ).fetchdf()
-    else:
-        prices = pd.DataFrame(
-            columns=[
-                "ticker", "date", "close", "price_generation_id",
-                "comparability_status", "price_generation_basis",
-            ]
-        )
+    prices = comparable_price_rows(db, price_tickers, min_date, cutoff.date())
     skill_table = compute_skill_table(disclosures, prices, cutoff)
     if actor_ids is not None:
         history_ids = set(selected["actor_id"])

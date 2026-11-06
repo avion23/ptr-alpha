@@ -1936,6 +1936,79 @@ def fetch_senate_efd(
     _cli_exit(0)
 
 
+def _load_member_score_inputs(data_dir: str, roster: str):
+    from analyzer.member_score_data import load_priced_episodes
+
+    db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
+    try:
+        episodes, names, funnel = load_priced_episodes(db, Path(roster))
+        snapshot_path = str(db.db_path)
+    finally:
+        db.close()
+    return episodes, names, funnel, snapshot_path
+
+
+@app.command("member-score")
+def member_score(
+    as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
+    roster: str = typer.Option(..., help="Bioguide roster JSON (id, name, terms)"),
+    data_dir: str = typer.Option("data", help="Data directory for the canonical database"),
+):
+    """Rank Congress members by the posterior of their OWN past purchases' excess return.
+
+    Read-only. Q1 only: each member purchase from its transaction date, 90 days,
+    vs SPY. Units must be disclosed and matured strictly before --as-of.
+    """
+    from analyzer.member_score import score_as_of
+
+    decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
+    episodes, names, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster)
+    table, hyper, counts = score_as_of(episodes, pd.Timestamp(decision))
+    table = table.rename_axis("person_id").reset_index()
+    table.insert(1, "name", table["person_id"].map(names))
+    print(f"snapshot: {snapshot_path}")
+    print(f"as of: {decision}")
+    print(
+        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
+        f"sigma {hyper['sigma2'] ** 0.5:.3f} pp  "
+        f"between_member_variance_detected {hyper['between_member_variance_detected']}"
+    )
+    print(
+        f"hyperparameters from {hyper['n_persons']} persons with >=2 units "
+        f"({hyper['n_units']} units); winsor [{hyper['winsor_low']:.2f}, {hyper['winsor_high']:.2f}]; "
+        f"persons scored {len(table)}"
+    )
+    print("exclusions, rows: " + ", ".join(f"{k} {v}" for k, v in funnel.items() if k != "no_person_id_by_reason"))
+    print(f"no person id by reason: {funnel['no_person_id_by_reason']}")
+    print("exclusions, episodes at --as-of: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+
+
+@app.command("member-score-eval")
+def member_score_eval(
+    roster: str = typer.Option(..., help="Bioguide roster JSON (id, name, terms)"),
+    data_dir: str = typer.Option("data", help="Data directory for the canonical database"),
+):
+    """Fixed Fama-MacBeth evaluation of the member score (read-only, no variants)."""
+    from analyzer.member_score import score_trades
+    from analyzer.member_score_eval import fama_macbeth, verdict
+
+    episodes, _, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster)
+    scored = score_trades(episodes, episodes["disclosure_date"])
+    print(f"snapshot: {snapshot_path}")
+    print(f"episodes {funnel['episodes']}; score_status: {scored['score_status'].value_counts().to_dict()}")
+    rows = [
+        fama_macbeth(scored, "q2") | {"label": "Q2 follower return (tradable)"},
+        fama_macbeth(scored, "q1") | {"label": "Q1 persistence (non-tradable)"},
+    ]
+    table = pd.DataFrame(rows).set_index("label")[
+        ["slope", "se", "t", "months", "n_trades", "ci_low", "ci_high", "mde",
+         "months_too_small", "months_without_spread"]
+    ]
+    print(table.to_string(float_format=lambda x: f"{x:.3f}"))
+    print(f"VERDICT: {verdict(rows[0])} (rule: PASS slope>=0.5 and lower95>0; KILL upper95<0.5)")
+
+
 def main():
     try:
         app()

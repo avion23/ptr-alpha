@@ -1,0 +1,448 @@
+{
+  "assignment_semantics": "A member absent from a quarter assignment list is UNKNOWN, not known-empty; only membership columns are retained; leadership fields are ignored.",
+  "counts": {
+    "assignment_rows_deduplicated_ignoring_leadership": 176479,
+    "committee_mapping_signatures": 474,
+    "crosswalk_rows": 31284,
+    "quarters": 48,
+    "ticker_rows": 3910
+  },
+  "crosswalk_semantics": "Every observed committee identity signature \u00d7 frozen SIC-2 universe is explicit. Partial SIC-4 overlap is unresolved; parents outside the legacy whitelist are unresolved, not no-coverage.",
+  "crosswalk_source": {
+    "local_cached_git_head": "97261713f5dcd1b846050130cea77eded642268b",
+    "local_cached_git_head_resolves_reported_prefix": false,
+    "local_cached_git_shallow": false,
+    "local_membership_history_commit_count": 211,
+    "path": "data/reviews/jurisdiction-20261106/jurisdiction.py",
+    "quarter_sha_status": "UNKNOWN: quarterly CSV omits version_sha and reported HEAD is unavailable; local full-SHA entries are date-matched candidates, not proof of CSV regeneration.",
+    "reported_upstream_head_prefix": "97261713f5da",
+    "sha256": "8dfb59fc5adab5714486df2c312d18cf1ff285a163e822b9f307929c08a617ae"
+  },
+  "current_sic_source": {
+    "cik_responses_persisted_by_fetch_sic": false,
+    "point_in_time": false,
+    "retrieved": "2026-11-06",
+    "source": "SEC company_tickers.json + data.sec.gov/submissions/CIK*.json"
+  },
+  "derived_resource_sha256": {
+    "assignments.csv.gz": "203ede7698862cd4877d2179d077543e61dc60afa1197caf6376cec40afe748f",
+    "committee_sic_crosswalk.csv.gz": "ca55718664bea97f140fe256f6ea1630171fe270a3f9965d26e637ae20c18f6e",
+    "ticker_sic.csv.gz": "4a9089081966c18a08aab89dc8d85b06ca3729776ebafceed989110a09a193a6"
+  },
+  "format_version": 1,
+  "quarter_sources": {
+    "2015-01-01": {
+      "candidate_full_shas": [
+        "b095f5fdd35963965926714fdb5c8c77b9a20312"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2014-11-13"
+    },
+    "2015-04-01": {
+      "candidate_full_shas": [
+        "45b839588217572dc9b5236ad2f992a06ad43333"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2015-03-16"
+    },
+    "2015-07-01": {
+      "candidate_full_shas": [
+        "45b839588217572dc9b5236ad2f992a06ad43333"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2015-03-16"
+    },
+    "2015-10-01": {
+      "candidate_full_shas": [
+        "3d776d971f4d9fed751ddbff9eca8f0206bd7a8b"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2015-07-26"
+    },
+    "2016-01-01": {
+      "candidate_full_shas": [
+        "3d776d971f4d9fed751ddbff9eca8f0206bd7a8b"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2015-07-26"
+    },
+    "2016-04-01": {
+      "candidate_full_shas": [
+        "7508010057b907d8f831675ea6f324c2d59b81e8"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2016-01-20"
+    },
+    "2016-07-01": {
+      "candidate_full_shas": [
+        "06111da8f0376fd3ba65a0553ac1a494ba88fa27"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2016-06-27"
+    },
+    "2016-10-01": {
+      "candidate_full_shas": [
+        "73ea4885119660125b2791396d6f00ac23529b54"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2016-09-29"
+    },
+    "2017-01-01": {
+      "candidate_full_shas": [
+        "13f965402b317a33b63d84d1b47dfeeac7a16915"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2016-12-17"
+    },
+    "2017-04-01": {
+      "candidate_full_shas": [
+        "aa933544dc63d5a7284eff68e3e128c61e9a0d4f"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2017-03-01"
+    },
+    "2017-07-01": {
+      "candidate_full_shas": [
+        "d1a52b5050862afa237a5279dca23cc4b8bb3c42"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2017-05-26"
+    },
+    "2017-10-01": {
+      "candidate_full_shas": [
+        "af65cd2f54e396e9eab342eaa69dfc306945bc75"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2017-09-28"
+    },
+    "2018-01-01": {
+      "candidate_full_shas": [
+        "9b7d378b73ed9f4551ae4beee0ffa9fb1f6f280f"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2017-12-08"
+    },
+    "2018-04-01": {
+      "candidate_full_shas": [
+        "59928c3e2eddee122c15fcc545fdea1f8a58eff2"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2018-04-01"
+    },
+    "2018-07-01": {
+      "candidate_full_shas": [
+        "fcf7859d6613b147e3ad2944c7bf417ebfa15a75"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2018-05-12"
+    },
+    "2018-10-01": {
+      "candidate_full_shas": [
+        "a92517933a5ee1ce13cefe287f1769ae12eb9927"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2018-09-19"
+    },
+    "2019-01-01": {
+      "candidate_full_shas": [
+        "6e251a28e987d17fcb78d0f22dfadeda830ce397"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2019-01-01"
+    },
+    "2019-04-01": {
+      "candidate_full_shas": [
+        "61fe47d377c66cf71f6f77a623de9eca1faf3264"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2019-03-27"
+    },
+    "2019-07-01": {
+      "candidate_full_shas": [
+        "2579cea09991d24a121ae6a5c5ad613077f3945f",
+        "2927bc5616e9676519c175fe4e991cb57d4a3dd5"
+      ],
+      "status": "ambiguous_same_day_commits",
+      "version_date": "2019-05-03"
+    },
+    "2019-10-01": {
+      "candidate_full_shas": [
+        "010a98b36e172728d7b4ad1dbd88fe6c8a1ada44",
+        "02022164b8b7d0e45aeb5778cdf0052364e80cd3"
+      ],
+      "status": "ambiguous_same_day_commits",
+      "version_date": "2019-09-26"
+    },
+    "2020-01-01": {
+      "candidate_full_shas": [
+        "0a83460adcf718d5e7ad694ba45616600902a631"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2019-12-31"
+    },
+    "2020-04-01": {
+      "candidate_full_shas": [
+        "01b8833e2f7770429206cecc2bfc07992a15ed70"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2020-03-30"
+    },
+    "2020-07-01": {
+      "candidate_full_shas": [
+        "d254b1a7f847a4e6387d2f25a6323c1cd31129be"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2020-05-22"
+    },
+    "2020-10-01": {
+      "candidate_full_shas": [
+        "44c81c78b1b64ee92139ca9927e9090a999b8c8e"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2020-08-30"
+    },
+    "2021-01-01": {
+      "candidate_full_shas": [
+        "47223a5a7b96976f2eadfdbbb9646ca0da2b5927"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2020-12-07"
+    },
+    "2021-04-01": {
+      "candidate_full_shas": [
+        "489e28480a0f58f0f057b0bcb642667b91c96896",
+        "54e837a300c2df6a407fde9a6c202189cbe1d3a8"
+      ],
+      "status": "ambiguous_same_day_commits",
+      "version_date": "2021-03-07"
+    },
+    "2021-07-01": {
+      "candidate_full_shas": [
+        "0d87f6bb8f3afffb23fa34d8dd6d0487ad535571"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2021-05-15"
+    },
+    "2021-10-01": {
+      "candidate_full_shas": [
+        "feb302476e301dcab66d29bf5e9843549c178b99"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2021-08-15"
+    },
+    "2022-01-01": {
+      "candidate_full_shas": [
+        "a2e3840ad5107fe273774759df38093502c1e446"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2021-11-17"
+    },
+    "2022-04-01": {
+      "candidate_full_shas": [
+        "ef2d1621f112804979f3116b95b0024c2b28777a"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2022-04-01"
+    },
+    "2022-07-01": {
+      "candidate_full_shas": [
+        "bde6163b1328b372bf7fde15e6ba8c3eb2c0e95b"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2022-06-23"
+    },
+    "2022-10-01": {
+      "candidate_full_shas": [
+        "878dc077ee10624617a7839a449ca6bad21bd1ed"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2022-09-01"
+    },
+    "2023-01-01": {
+      "candidate_full_shas": [
+        "5e4d9a0656458646e96c2b378fba640c0e22f8b1"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2022-11-29"
+    },
+    "2023-04-01": {
+      "candidate_full_shas": [
+        "9533789731bd5f6746a08544ce193df83d187ed6"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2023-03-12"
+    },
+    "2023-07-01": {
+      "candidate_full_shas": [
+        "98e8dceb1a11f11efec77b616e6bc344d38e2233"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2023-06-06"
+    },
+    "2023-10-01": {
+      "candidate_full_shas": [
+        "c3c139d10625ca39e6f86b7be20646b0394e7489"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2023-09-29"
+    },
+    "2024-01-01": {
+      "candidate_full_shas": [
+        "95cd8a7567360353479af71902241e6ed2ddbf2f"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2023-11-14"
+    },
+    "2024-04-01": {
+      "candidate_full_shas": [
+        "4ce03d29fa876c573f9515a41c2e8c0e41591a38"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2024-03-06"
+    },
+    "2024-07-01": {
+      "candidate_full_shas": [
+        "c22da268b57fe3a392a142674b78c5e7a21acb49"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2024-06-28"
+    },
+    "2024-10-01": {
+      "candidate_full_shas": [
+        "de5e1820e675951a65ec1f9b3f1e97398ab44b69"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2024-09-12"
+    },
+    "2025-01-01": {
+      "candidate_full_shas": [
+        "c3843a3e83e5b00e33f4140a977af546514396e2"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2024-12-17"
+    },
+    "2025-04-01": {
+      "candidate_full_shas": [
+        "7a88eb0e712704f6cefae88973711098d5926ae9"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2025-03-13"
+    },
+    "2025-07-01": {
+      "candidate_full_shas": [
+        "65259e46abc0b11f9e643f06a021b1d5dd5dbdc2"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2025-06-17"
+    },
+    "2025-10-01": {
+      "candidate_full_shas": [
+        "5de69ba81bafaabf91c91adeddee44777ea09817"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2025-09-11"
+    },
+    "2026-01-01": {
+      "candidate_full_shas": [
+        "c003379a48f8c7ac0b3370c87c0c1c4abaa4d572"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2025-11-14"
+    },
+    "2026-04-01": {
+      "candidate_full_shas": [
+        "239e0c0266107ce3f85c18654b3f8357abd5170e",
+        "f1166e1120ec37987b27cf77923e7e113838571c"
+      ],
+      "status": "ambiguous_same_day_commits",
+      "version_date": "2026-03-25"
+    },
+    "2026-07-01": {
+      "candidate_full_shas": [
+        "a9ee69e4d2e6a59547e019c78290d3ec07d9ddac"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2026-04-22"
+    },
+    "2026-10-01": {
+      "candidate_full_shas": [
+        "46b3d1480d8987b31761df9968d67400191e99d7"
+      ],
+      "status": "cached_sha_candidate_only",
+      "version_date": "2026-09-02"
+    }
+  },
+  "sic2_universe": [
+    "01",
+    "02",
+    "07",
+    "10",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "42",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "57",
+    "58",
+    "59",
+    "60",
+    "61",
+    "62",
+    "63",
+    "64",
+    "65",
+    "67",
+    "70",
+    "72",
+    "73",
+    "75",
+    "78",
+    "79",
+    "80",
+    "82",
+    "83",
+    "87",
+    "88"
+  ],
+  "sic_basis": "current SEC SIC; not point-in-time",
+  "source_csv_sha256": {
+    "committee_assignments_by_quarter.csv": "f7e1244c1653ede86ebcffd5c0dfc67f70ff255a30648479425c7b0351f801e7",
+    "ticker_sic.csv": "649d318ebd87c0843dc3407c2c51894dd6347ef915a4c68cb027690b16fdc64f"
+  }
+}

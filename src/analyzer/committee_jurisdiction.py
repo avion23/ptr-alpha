@@ -18,7 +18,7 @@ import pandas as pd
 from analyzer.issuer_resolution import CORESITE_ISSUER, IssuerCatalog, symbol_key
 
 _FILES = ("assignments.csv.gz", "ticker_sic.csv.gz", "committee_sic_crosswalk.csv.gz")
-_PROVENANCE_SHA256 = "ad5e632344b13178d03c05d09385ad6b3d72979cf52220611c15efb7d7ecc935"
+_PROVENANCE_SHA256 = "cf9267b27234cf0e6ef3eaa742370150ae38af881c41c0367717e1b800a08436"
 
 
 class JurisdictionState(StrEnum):
@@ -37,13 +37,13 @@ class JurisdictionClassification:
 
 
 class JurisdictionClassifier:
-    def __init__(self, member_ids, quarter_versions, quarter_sources, assignments, crosswalk, sectors, catalog, sic_by_cik):
+    def __init__(self, member_ids, quarter_versions, quarter_sources, assignments, crosswalk, sic4_universe, catalog, sic_by_cik):
         self.member_ids = frozenset(member_ids)
         self.quarter_versions = quarter_versions
         self.quarter_sources = quarter_sources
         self.assignments = assignments
         self.crosswalk = crosswalk
-        self.sectors = frozenset(sectors)
+        self.sic4_universe = frozenset(sic4_universe)
         self.catalog = catalog
         self.sic_by_cik = sic_by_cik
 
@@ -84,9 +84,10 @@ class JurisdictionClassifier:
             return self._unknown("current_sic_unavailable", issuer_id, source_version=source_version)
         if len(sic_values) != 1:
             return self._unknown("conflicting_current_sic", issuer_id, source_version=source_version)
-        sic2 = f"{next(iter(sic_values)) // 100:02d}"
-        if sic2 not in self.sectors:
-            return self._unknown("sic2_outside_frozen_universe", issuer_id, sic2, source_version)
+        sic4 = next(iter(sic_values))
+        sic2 = f"{sic4 // 100:02d}"
+        if sic4 not in self.sic4_universe:
+            return self._unknown("sic4_outside_frozen_universe", issuer_id, sic2, source_version)
 
         if not isinstance(person_id, str) or not person_id.strip():
             return self._unknown("missing_person_id", issuer_id, sic2, source_version)
@@ -107,16 +108,20 @@ class JurisdictionClassifier:
         if not member_assignments:
             return self._unknown("assignment_absent_not_known_empty", issuer_id, sic2, source_version)
         statuses = []
+        unresolved_reason = None
         for assignment in member_assignments:
-            key = (*assignment, sic2)
+            key = (*assignment, sic4)
             status = self.crosswalk.get(key)
             if status is None:
-                return self._unknown("crosswalk_entry_missing", issuer_id, sic2, source_version)
-            statuses.append(status)
+                unresolved_reason = unresolved_reason or "crosswalk_entry_missing"
+            elif status == "unresolved":
+                unresolved_reason = unresolved_reason or "assignment_or_crosswalk_unresolved"
+            else:
+                statuses.append(status)
         if "covers" in statuses:
             return JurisdictionClassification(JurisdictionState.WITHIN, "known_assignment_covers_sic2", issuer_id, sic2, source_version)
-        if "unresolved" in statuses:
-            return self._unknown("assignment_or_crosswalk_unresolved", issuer_id, sic2, source_version)
+        if unresolved_reason is not None:
+            return self._unknown(unresolved_reason, issuer_id, sic2, source_version)
         if all(status == "no_coverage" for status in statuses):
             return JurisdictionClassification(JurisdictionState.OUTSIDE, "complete_assignments_no_coverage", issuer_id, sic2, source_version)
         return self._unknown("assignment_incomplete", issuer_id, sic2, source_version)
@@ -239,7 +244,7 @@ def _load_bundle(root, member_ids, roster_provenance):
             raise ValueError(f"missing source-version provenance for quarter {quarter}")
 
     ticker_rows, sic_by_cik, sec_rows = {}, defaultdict(set), []
-    sectors = set()
+    sic4_universe = set()
     for row in sic_rows:
         ticker = symbol_key(row["ticker"])
         if not ticker:
@@ -254,33 +259,36 @@ def _load_bundle(root, member_ids, roster_provenance):
         if sic is not None:
             if not 0 <= sic <= 9999:
                 raise ValueError(f"invalid SIC for {ticker}")
-            sectors.add(f"{sic // 100:02d}")
             if cik is not None:
+                sic4_universe.add(sic)
                 sic_by_cik[str(cik)].add(sic)
         if ticker in ticker_rows and ticker_rows[ticker] != (cik, sic):
             raise ValueError(f"conflicting ticker classification for {ticker}")
         ticker_rows[ticker] = (cik, sic)
-    if sorted(sectors) != manifest["sic2_universe"]:
-        raise ValueError("SIC-2 universe differs from pinned provenance")
+    if sorted(sic4_universe) != manifest["sic4_universe"]:
+        raise ValueError("SIC-4 universe differs from pinned provenance")
 
     crosswalk = {}
     for row in crosswalk_rows:
         sub = row["is_sub"]
         if sub not in {"true", "false"} or row["status"] not in {"covers", "no_coverage", "unresolved"}:
             raise ValueError("invalid jurisdiction crosswalk enum")
-        key = (row["code"], row["parent"], sub == "true", row["sub_name"], row["sic2"])
+        sic4 = int(row["sic4"])
+        if sic4 not in sic4_universe:
+            raise ValueError(f"crosswalk SIC-4 outside frozen universe: {sic4}")
+        key = (row["code"], row["parent"], sub == "true", row["sub_name"], sic4)
         if key in crosswalk:
             raise ValueError(f"duplicate jurisdiction crosswalk row: {key}")
         crosswalk[key] = row["status"]
-    expected = {(code, parent, is_sub, sub_name, sic2)
-                for code, parent, is_sub, sub_name in signatures for sic2 in sectors}
+    expected = {(code, parent, is_sub, sub_name, sic4)
+                for code, parent, is_sub, sub_name in signatures for sic4 in sic4_universe}
     if set(crosswalk) != expected:
-        raise ValueError("jurisdiction crosswalk is not exhaustive over assignments × SIC-2")
+        raise ValueError("jurisdiction crosswalk is not exhaustive over assignments × SIC-4")
 
     catalog = IssuerCatalog(sec_rows, {})
     classifier = JurisdictionClassifier(
         member_ids, quarter_versions, {date.fromisoformat(k): v for k, v in quarter_sources.items()},
-        assignments, crosswalk, sectors, catalog, sic_by_cik,
+        assignments, crosswalk, sic4_universe, catalog, sic_by_cik,
     )
     provenance = dict(manifest)
     provenance.update(

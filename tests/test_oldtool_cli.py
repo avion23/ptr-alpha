@@ -1,4 +1,5 @@
 from datetime import date
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -26,6 +27,12 @@ def test_recommend_legacy_rules_use_disclosure_labels_and_positive_filter(tmp_pa
         for person in ("A", "B", "C")
     ])
     seen = []
+    summarized = []
+
+    def summarize(selected):
+        summarized.append(selected.copy())
+        return pd.DataFrame({"jurisdiction": ["within"], "jurisdiction_within_buyers": [1],
+                             "jurisdiction_unknown_buyers": [1]}, index=pd.Index(["EX"], name="ticker"))
 
     def inputs(db, roster, canonical_date, as_of, selected_variant):
         seen.append((roster, canonical_date, as_of, selected_variant))
@@ -35,6 +42,8 @@ def test_recommend_legacy_rules_use_disclosure_labels_and_positive_filter(tmp_pa
         raise AssertionError("legacy recommendation must not substitute Q1 member scores")
 
     monkeypatch.setattr("analyzer.member_score_data.load_roster", lambda *_: (people, "synthetic roster"))
+    monkeypatch.setattr("analyzer.committee_jurisdiction.load_jurisdiction",
+                        lambda: (SimpleNamespace(summarize_purchases=summarize), {"sic_basis": "synthetic current SIC"}))
     monkeypatch.setattr("analyzer.oldtool_data.load_oldtool_inputs", inputs)
     monkeypatch.setattr(cli, "_load_member_score_inputs", no_q1)
     result = CliRunner().invoke(cli.app, [
@@ -47,12 +56,17 @@ def test_recommend_legacy_rules_use_disclosure_labels_and_positive_filter(tmp_pa
     assert "first close on or after disclosure, not Q1" in result.output
     assert "Bioguide identity" in result.output
     assert "positive raw scores only" in result.output
+    assert "unknown is not outside" in result.output
     if outcome > 0:
         assert "signal_score_raw" in result.output
         assert "EX" in result.output
+        assert "jurisdiction_within_buyers" in result.output
+        assert len(summarized) == 1
+        assert len(summarized[0]) == 3
     else:
         assert "No positive-scoring ticker" in result.output
         assert "signal_score_raw" not in result.output
+        assert not summarized
     assert not (tmp_path / "congress.duckdb.snapshots").exists()
 
 

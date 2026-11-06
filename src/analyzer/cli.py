@@ -2094,6 +2094,7 @@ class RecommendationRule(str, Enum):
 def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
     import json
 
+    from analyzer.committee_jurisdiction import load_jurisdiction
     from analyzer.member_score_data import load_roster
     from analyzer.oldtool_data import load_oldtool_inputs
     from analyzer.oldtool_ranking import (
@@ -2105,6 +2106,7 @@ def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
 
     variant = LegacyVariant.JULY_12657CA7 if rule is RecommendationRule.OLDTOOL_JULY else LegacyVariant.AUGUST_ACCB30F9
     people, roster_label = load_roster(Path(roster) if roster else None)
+    classifier, jurisdiction_provenance = load_jurisdiction()
     frame_date = _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD", date.today())
     with Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True) as db:
         purchases, track, metadata = load_oldtool_inputs(
@@ -2117,9 +2119,20 @@ def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
             score_origin="ticker_history", score_filter=ScoreFilter.POSITIVE_ONLY,
             top_n=min(top, 20),
         )
+        if not ranked.empty:
+            start = ranked["candidate_window_start"].iloc[0]
+            recent = purchases.loc[
+                pd.to_datetime(purchases["disclosure_date"]).between(
+                    start, decision,
+                    inclusive="right" if variant is LegacyVariant.JULY_12657CA7 else "both",
+                )
+                & purchases["ticker"].isin(ranked["ticker"])
+            ]
+            ranked = ranked.join(classifier.summarize_purchases(recent), on="ticker")
         snapshot_path = str(db.db_path)
     print(f"snapshot: {snapshot_path}")
     print(roster_label)
+    print(f"jurisdiction: {jurisdiction_provenance['sic_basis']}; transaction-quarter assignments; unknown is not outside")
     print(f"as of: {decision.date()}; rule: {variant.value}; positive raw scores only; legacy top-20 cap")
     print("Training return: first close on or after disclosure, not Q1 or strictly-after-disclosure Q2.")
     print("Port adaptations: Bioguide identity and current purchase eligibility; July original had no positive filter.")
@@ -2130,7 +2143,8 @@ def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
     names = {person["id"]: person["name"].get("official_full") or person["name"]["last"] for person in people}
     ranked["buyers"] = ranked["buyers"].map(lambda buyers: "; ".join(names.get(person, person) for person in buyers))
     print(ranked[["ticker", "signal_score", "signal_score_raw", "num_buyers", "scored_buyers",
-                  "score_origin", "partial_windows_used", "buyers"]].to_string(
+                  "score_origin", "partial_windows_used", "jurisdiction",
+                  "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers"]].to_string(
         index=False, float_format=lambda value: f"{value:.3f}",
     ))
     print("Scores are legacy buyer-history averages in percentage points, not summed posterior edges or profit forecasts.")
@@ -2155,11 +2169,13 @@ def recommend(
     """
     from analyzer.member_score import active_purchases, score_as_of, stock_signal
     from analyzer.member_score_data import latest_closes
+    from analyzer.committee_jurisdiction import load_jurisdiction
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
     if rule is not RecommendationRule.SUMMED_EDGE:
         _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date)
         return
+    classifier, jurisdiction_provenance = load_jurisdiction()
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
         data_dir, roster, canonical_date
     )
@@ -2174,6 +2190,7 @@ def recommend(
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
+    print(f"jurisdiction: {jurisdiction_provenance['sic_basis']}; transaction-quarter assignments; unknown is not outside")
     print(f"as of: {as_of}; filings not yet in the canonical data are invisible")
     print(
         f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  sigma {hyper['sigma2'] ** 0.5:.3f} pp"
@@ -2189,6 +2206,7 @@ def recommend(
         print("tau^2 == 0: members cannot be told apart, every edge is 0; no ranking printed")
         return
     signal = signal.assign(current=latest.reindex(signal.index))
+    signal = signal.join(classifier.summarize_purchases(active))
     signal["ratio"] = signal["current"] / signal["entry_ref"]
     signal["buyers"] = [
         " ".join(f"{names.get(person, person).split(',')[0][:24]}({delta:+.2f})" for person, delta in buyers)
@@ -2198,7 +2216,8 @@ def recommend(
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
         shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored",
-               "entry_ref", "current", "ratio", "buyers"]].to_string(
+               "entry_ref", "current", "ratio", "jurisdiction",
+               "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers"]].to_string(
             index=False, float_format=lambda x: f"{x:.3f}"
         )
     )
@@ -2244,6 +2263,42 @@ def member_score_eval(
             f"MDE {r['mde']:.3f}  (months skipped: small {r['months_too_small']}, "
             f"no score spread {r['months_without_spread']})"
         )
+
+
+@app.command("jurisdiction-eval")
+def jurisdiction_eval(
+    output: Path = typer.Option(..., help="New JSON result path; existing results are never overwritten"),  # noqa: B008
+    roster: str | None = _ROSTER_OPTION,
+    data_dir: str = _DATA_DIR_OPTION,
+    canonical_date: str | None = _CANONICAL_DATE_OPTION,
+):
+    """Run the single preregistered signed purchase/sale contrast (read-only database)."""
+    import json
+
+    from analyzer.committee_jurisdiction import load_jurisdiction
+    from analyzer.jurisdiction_data import load_read_only_jurisdiction_episodes
+    from analyzer.jurisdiction_eval import evaluate_jurisdiction
+    from analyzer.member_score_data import load_roster
+
+    if output.exists():
+        _cli_exit(1, f"Error: result already exists: {output}")
+    frame_date = _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD", date.today())
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as result_file:
+        classifier, provenance = load_jurisdiction()
+        people, roster_label = load_roster(Path(roster) if roster else None)
+        with Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True) as db:
+            snapshot_path = str(db.db_path)
+            episodes, funnel = load_read_only_jurisdiction_episodes(db, people, frame_date, classifier)
+        summary = evaluate_jurisdiction(episodes)
+        result = {"specification": "docs/jurisdiction-test.md", "specifications_run": 1,
+                  "snapshot": snapshot_path, "canonical_date": frame_date.isoformat(),
+                  "roster": roster_label, "classification_provenance": provenance,
+                  "funnel": funnel, "contrast": summary}
+        json.dump(result, result_file, indent=2, allow_nan=False)
+        result_file.write("\n")
+    print(json.dumps({"output": str(output), "snapshot": snapshot_path,
+                      "specifications_run": 1, "contrast": summary}, allow_nan=False))
 
 
 def main():

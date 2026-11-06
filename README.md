@@ -77,6 +77,8 @@ where `A` marks active member-stock purchases and `m` is the member posterior me
 
 Legacy ranking labels start at the first close **on or after disclosure**. That is neither Q1 (the member's own purchase, starting on or after transaction date) nor Q2 (a hypothetical follower, starting strictly after disclosure). The legacy buyer-history average is not a summed posterior edge or a profit forecast.
 
+All three recommendation rules display committee jurisdiction for their already-selected buyers. `within` means at least one buyer has a supported match; `outside` requires every buyer to be known outside the frozen crosswalk; otherwise the flag is `unknown`. Repeated purchases do not multiply buyer counts. The flag does not change rankings. Classification uses exact SIC-4 study ranges and transaction-quarter committee assignments; SIC is current, not point-in-time, and missing or ambiguous inputs remain unknown.
+
 ### Retained legacy analysis
 
 `analyze --mode ranks` and `analyze --mode tickers` remain available as separate legacy analyses; neither is an alias for `member-score` or `recommend`. The July and August old-list rules are now separately selectable through `recommend --rule`; their historical variants remain distinct.
@@ -169,6 +171,7 @@ Common commands:
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule; legacy top 20 cap |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule; legacy top 20 cap |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
+| `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Run the single fixed signed purchase/sale contrast on frozen inputs and write a new result; read the preregistration first |
 | `ptr-alpha follow-member --member "Nancy Pelosi" --as-of 2026-11-01` | Reconstruct open positions and compare cost basis with current prices |
 | `ptr-alpha analyze --year 2026 --mode tickers` | Retained distinct-buyer ticker analysis; not the Bayesian `recommend` signal |
 | `ptr-alpha setups --as-of 2026-10-23` | Separate weighted setups; records a decision receipt by default |
@@ -179,11 +182,11 @@ Common commands:
 | `ptr-alpha portfolio --start 2024-01-01 --end 2025-12-31` | Shared-cash equal-slot portfolio simulation; optional slippage is declared in basis points |
 | `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`member-score`, `recommend`, `member-score-eval`, `follow-member`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval`, `jurisdiction-eval`, `follow-member`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication
-remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot.
+remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot. `jurisdiction-eval` writes its explicitly requested result file, not the database.
 
 The database is single-owner, not a collection of independent writer services.
 Writable `Database` instances acquire ownership before connecting. Raw repair
@@ -218,7 +221,9 @@ score using only evidence inside that window.
 
 Price coverage is partial. The 2026-11-06 price-coverage assessment reported endpoint prices for 22,870 of 26,067 score episodes (**87.74%**) on a database copy; the 90% target was not met, and independent total-return validation remained incomplete. On a separate ticker-fill copy, person ID, resolved ticker, and price were all available for 57.10% of purchase rows. These are scoped measurements, not a claim that every canonical transaction is scoreable.
 
-The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The study has not been implemented as a `recommend` feature or flag.
+The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The offline recommendation flag preserves those study ranges, not a complete legal assessment of committee authority. Four ambiguous source quarters and missing assignments/SIC remain unknown.
+
+The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Run it once only after the expanded input snapshot and classification inputs are frozen. Its two-way member/month interval is conditional, not fully robust to issuer reuse or overlapping windows. A post-repair historical re-estimation is not a fresh holdout.
 
 The old-list reconstruction reported August and July 90-day SPY-relative point estimates above, but does not establish actual follower profitability. `member-score-eval` separately reports Q1 member persistence/calibration and stock adding-up with uncertainty. None of these reports is an automatic hypothesis verdict.
 

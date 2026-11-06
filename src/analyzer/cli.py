@@ -1998,6 +1998,195 @@ def fetch_senate_efd(
     _cli_exit(0)
 
 
+def _load_member_score_inputs(data_dir: str, roster: str | None, canonical_date: str | None):
+    from analyzer.member_score_data import load_priced_episodes, load_roster
+
+    people, roster_label = load_roster(Path(roster) if roster else None)
+    replay_date = (
+        _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD")
+        if canonical_date
+        else date.today()
+    )
+    db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
+    try:
+        episodes, names, funnel = load_priced_episodes(db, people, replay_date)
+    except BaseException:
+        db.close()
+        raise
+    return episodes, names, funnel, str(db.db_path), roster_label, db
+
+
+_ROSTER_OPTION = typer.Option(None, help="Override the packaged Bioguide roster (JSON file)")
+_DATA_DIR_OPTION = typer.Option("data", help="Data directory for the canonical database")
+_CANONICAL_DATE_OPTION = typer.Option(
+    None, help="Replay frame: rows promoted by this date (YYYY-MM-DD; default today)"
+)
+
+
+def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
+    print(f"snapshot: {snapshot_path}")
+    print(roster_label)
+    print(
+        "purchase rows "
+        f"{funnel['purchase_rows']}: invalid dates {funnel['invalid_dates']}, "
+        f"below PTR floor {funnel['below_ptr_floor']}, no person id {funnel['no_person_id']} "
+        f"{funnel['no_person_id_by_reason']}, eligible {funnel['eligible_rows']} -> "
+        f"{funnel['episodes']} episodes"
+    )
+    print(f"rows excluded as not a usable equity purchase, by reason: {funnel['excluded_by_reason']}")
+
+
+@app.command("member-score")
+def member_score(
+    as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
+    roster: str | None = _ROSTER_OPTION,
+    data_dir: str = _DATA_DIR_OPTION,
+    canonical_date: str | None = _CANONICAL_DATE_OPTION,
+):
+    """Rank Congress members by the posterior of their OWN past purchases' excess return.
+
+    Read-only. Q1 only: each member purchase from its transaction date, 90 days,
+    vs SPY. Units must be disclosed and matured strictly before --as-of.
+    """
+    from analyzer.member_score import score_as_of
+
+    decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
+    episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
+        data_dir, roster, canonical_date
+    )
+    db.close()
+    try:
+        table, hyper, counts = score_as_of(episodes, pd.Timestamp(decision))
+    except ValueError as error:
+        _cli_exit(1, f"Error: cannot score as of {decision}: {error}")
+    table = table.rename_axis("person_id").reset_index()
+    table.insert(1, "name", table["person_id"].map(names))
+    table["last_disclosure"] = table["last_disclosure"].dt.date
+    _print_header(snapshot_path, roster_label, funnel)
+    print(f"as of: {decision}")
+    print(
+        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
+        f"sigma {hyper['sigma2'] ** 0.5:.3f} pp  "
+        f"between_member_variance_detected {hyper['between_member_variance_detected']}"
+    )
+    print(
+        f"hyperparameters from {hyper['n_persons']} persons with >=2 units "
+        f"({hyper['n_units']} units); winsor [{hyper['winsor_low']:.2f}, {hyper['winsor_high']:.2f}]; "
+        f"persons scored {len(table)} ({int(table['inactive'].sum())} inactive: no purchase "
+        "disclosed in the last 24 months)"
+    )
+    print(
+        f"price attrition at --as-of: episodes {counts['episodes']}, not matured {counts['not_matured']}, "
+        f"no Q1 price {counts['no_price']} (missing {counts['no_price_missing']}, "
+        f"non-comparable {counts['no_price_noncomparable']}), usable {counts['usable']} -> "
+        f"{counts['units']} units; top-10 members hold {counts['units_top10_share']:.1%} of units"
+    )
+    print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+
+
+@app.command("recommend")
+def recommend(
+    as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
+    top: int = typer.Option(25, "--top", help="Number of stocks to print"),
+    roster: str | None = _ROSTER_OPTION,
+    data_dir: str = _DATA_DIR_OPTION,
+    canonical_date: str | None = _CANONICAL_DATE_OPTION,
+):
+    """Rank stocks by the summed scores of the members who bought them (read-only).
+
+    A purchase is active when disclosed by --as-of and not older than 90 days.
+    Entry reference, latest close and their ratio are information only.
+    """
+    from analyzer.member_score import active_purchases, score_as_of, stock_signal
+    from analyzer.member_score_data import latest_closes
+
+    decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
+    episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
+        data_dir, roster, canonical_date
+    )
+    try:
+        try:
+            table, hyper, _ = score_as_of(episodes, decision)
+        except ValueError as error:
+            _cli_exit(1, f"Error: cannot score as of {as_of}: {error}")
+        active = active_purchases(episodes, decision)
+        signal = stock_signal(active, table, hyper)
+        latest = latest_closes(db, list(signal.index), decision)
+    finally:
+        db.close()
+    _print_header(snapshot_path, roster_label, funnel)
+    print(f"as of: {as_of}; filings not yet in the canonical data are invisible")
+    print(
+        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  sigma {hyper['sigma2'] ** 0.5:.3f} pp"
+    )
+    print(
+        f"active purchases {len(active)} of {len(episodes)} episodes: "
+        f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}, "
+        f"older than 90 days {int((episodes['transaction_date'] + pd.Timedelta(days=90) < decision).sum())}; "
+        f"stocks {len(signal)}; buyers without a posterior (edge 0): "
+        f"{len(set(active['person_id']) - set(table.index))}"
+    )
+    if not hyper["between_member_variance_detected"]:
+        print("tau^2 == 0: members cannot be told apart, every edge is 0; no ranking printed")
+        return
+    signal = signal.assign(current=latest.reindex(signal.index))
+    signal["ratio"] = signal["current"] / signal["entry_ref"]
+    signal["buyers"] = [
+        " ".join(f"{names.get(person, person).split(',')[0][:24]}({delta:+.2f})" for person, delta in buyers)
+        for buyers in signal["buyers"]
+    ]
+    signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
+    shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
+    print(
+        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored",
+               "entry_ref", "current", "ratio", "buyers"]].to_string(
+            index=False, float_format=lambda x: f"{x:.3f}"
+        )
+    )
+    print("edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers show (m - mu)")
+
+
+@app.command("member-score-eval")
+def member_score_eval(
+    roster: str | None = _ROSTER_OPTION,
+    data_dir: str = _DATA_DIR_OPTION,
+    canonical_date: str | None = _CANONICAL_DATE_OPTION,
+):
+    """Measure whether member scores carry forward (read-only; no verdict)."""
+    from analyzer.member_score_eval import fama_macbeth, persistence_units, stock_months
+
+    episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
+        data_dir, roster, canonical_date
+    )
+    db.close()
+    _print_header(snapshot_path, roster_label, funnel)
+    units = persistence_units(episodes)
+    stocks = stock_months(episodes)
+    checks = [
+        ("1(i) member persistence: unit Q1 on z-score of posterior mean, pp per SD",
+         fama_macbeth, units, "x_score", True),
+        ("1(ii) member calibration: unit Q1 on (m - mu), pp per pp (1 = scores mean what they say)",
+         fama_macbeth, units, "x_excess", False),
+        ("2 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
+         fama_macbeth, stocks, "x", False),
+        ("2 stock adding-up, stocks with >= 2 distinct buyers",
+         fama_macbeth, stocks.loc[stocks["n_buyers"] >= 2], "x", False),
+    ]
+    print("Do the scores carry forward? Measurements, no verdict.")
+    for label, function, sample, column, standardise in checks:
+        try:
+            r = function(sample, column, standardise=standardise)
+        except ValueError as error:
+            print(f"{label}: not estimable ({error})")
+            continue
+        print(
+            f"{label}\n    slope {r['slope']:.3f}  NW SE {r['se']:.3f}  t {r['t']:.2f}  "
+            f"months {r['months']}  n {r['n']}  95% [{r['ci_low']:.3f}, {r['ci_high']:.3f}]  "
+            f"MDE {r['mde']:.3f}  (months skipped: small {r['months_too_small']}, "
+            f"no score spread {r['months_without_spread']})"
+        )
+
+
 def main():
     try:
         app()

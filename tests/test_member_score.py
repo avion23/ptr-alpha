@@ -27,7 +27,7 @@ from analyzer.member_score import (
     winsor_limits,
     winsorise,
 )
-from analyzer.member_score_eval import fama_macbeth, verdict
+from analyzer.member_score_eval import fama_macbeth, outcome_unknown_at_scoring, verdict
 
 QUARTER_STARTS = pd.date_range("2016-01-01", periods=12, freq="QS")
 
@@ -280,3 +280,11 @@ def test_fama_macbeth_skips_months_without_between_member_variance():
     scored.loc[flat, "posterior_mean"] = 0.3
     result = fama_macbeth(scored, "q2")
     assert result["months_without_spread"] == 12 and result["months"] == 48
+
+
+def test_q1_persistence_excludes_trades_whose_own_q1_was_already_known():
+    day = pd.Timestamp("2020-05-01")
+    scored = pd.DataFrame(
+        {"disclosure_date": [day, day], "q1_exit": [day - pd.Timedelta(days=1), day]}
+    )
+    assert outcome_unknown_at_scoring(scored).index.tolist() == [1]

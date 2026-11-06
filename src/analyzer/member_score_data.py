@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from analyzer.canonical_scope import canonical_decision
 from analyzer.excess_return import comparable_price_rows, endpoint_closes
 from analyzer.member_names import MemberResolver
 from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
@@ -17,13 +18,15 @@ from analyzer.models import TransactionType
 _END_OF_DATA = date(2100, 1, 1)
 
 
-def load_priced_episodes(db, roster_path: Path):
+@canonical_decision("canonical_date")
+def load_priced_episodes(db, roster_path: Path, canonical_date: date):
     """Return (priced episodes, person names, row funnel) from a read-only db.
 
-    Reads every disclosed Congress purchase in the db's current canonical view
-    (no canonical_as_of replay: that view only holds what was promoted by a
-    date, which for the bulk-loaded corpus is nothing before 2026). Point in time is enforced
-    by the disclosure and Q1-exit dates of each episode, not by the row set.
+    Reads every disclosed Congress purchase promoted by ``canonical_date`` (a
+    replay frame: the row set is today's corpus, not the one known at each past
+    decision; the bulk-loaded corpus has nothing promoted before 2026, so a
+    per-decision frame would be empty). Point in time is enforced per episode by
+    its disclosure and Q1-exit dates, not by the row set.
     """
     trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
     purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]

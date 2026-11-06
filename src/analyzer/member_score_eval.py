@@ -83,6 +83,16 @@ def fama_macbeth(
     }
 
 
+def outcome_unknown_at_scoring(scored: pd.DataFrame) -> pd.DataFrame:
+    """Trades whose own Q1 window closes on or after their disclosure date.
+
+    A late-filed trade's own Q1 is already matured at disclosure and is then part
+    of its own member's score, which would make the Q1 persistence regression
+    mechanical. Q1 persistence is therefore measured on the other trades.
+    """
+    return scored.loc[scored["q1_exit"] >= scored["disclosure_date"]]
+
+
 def verdict(result: dict) -> str:
     """PASS / KILL / UNDECIDED from the Q2 Fama-MacBeth result."""
     if result["slope"] >= TARGET_SLOPE_PP and result["ci_low"] > 0:

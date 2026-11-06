@@ -1936,12 +1936,14 @@ def fetch_senate_efd(
     _cli_exit(0)
 
 
-def _load_member_score_inputs(data_dir: str, roster: str):
+def _load_member_score_inputs(data_dir: str, roster: str, canonical_date: str):
     from analyzer.member_score_data import load_priced_episodes
 
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
-        episodes, names, funnel = load_priced_episodes(db, Path(roster))
+        episodes, names, funnel = load_priced_episodes(
+            db, Path(roster), _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD")
+        )
         snapshot_path = str(db.db_path)
     finally:
         db.close()
@@ -1953,6 +1955,9 @@ def member_score(
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
     roster: str = typer.Option(..., help="Bioguide roster JSON (id, name, terms)"),
     data_dir: str = typer.Option("data", help="Data directory for the canonical database"),
+    canonical_date: str = typer.Option(
+        str(date.today()), help="Replay frame: use rows promoted by this date (YYYY-MM-DD)"
+    ),
 ):
     """Rank Congress members by the posterior of their OWN past purchases' excess return.
 
@@ -1962,7 +1967,7 @@ def member_score(
     from analyzer.member_score import score_as_of
 
     decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
-    episodes, names, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster)
+    episodes, names, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster, canonical_date)
     table, hyper, counts = score_as_of(episodes, pd.Timestamp(decision))
     table = table.rename_axis("person_id").reset_index()
     table.insert(1, "name", table["person_id"].map(names))
@@ -1988,18 +1993,22 @@ def member_score(
 def member_score_eval(
     roster: str = typer.Option(..., help="Bioguide roster JSON (id, name, terms)"),
     data_dir: str = typer.Option("data", help="Data directory for the canonical database"),
+    canonical_date: str = typer.Option(
+        str(date.today()), help="Replay frame: use rows promoted by this date (YYYY-MM-DD)"
+    ),
 ):
     """Fixed Fama-MacBeth evaluation of the member score (read-only, no variants)."""
     from analyzer.member_score import score_trades
-    from analyzer.member_score_eval import fama_macbeth, verdict
+    from analyzer.member_score_eval import fama_macbeth, outcome_unknown_at_scoring, verdict
 
-    episodes, _, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster)
+    episodes, _, funnel, snapshot_path = _load_member_score_inputs(data_dir, roster, canonical_date)
     scored = score_trades(episodes, episodes["disclosure_date"])
     print(f"snapshot: {snapshot_path}")
     print(f"episodes {funnel['episodes']}; score_status: {scored['score_status'].value_counts().to_dict()}")
     rows = [
         fama_macbeth(scored, "q2") | {"label": "Q2 follower return (tradable)"},
-        fama_macbeth(scored, "q1") | {"label": "Q1 persistence (non-tradable)"},
+        fama_macbeth(outcome_unknown_at_scoring(scored), "q1")
+        | {"label": "Q1 persistence (non-tradable; own Q1 not yet known)"},
     ]
     table = pd.DataFrame(rows).set_index("label")[
         ["slope", "se", "t", "months", "n_trades", "ci_low", "ci_high", "mde",

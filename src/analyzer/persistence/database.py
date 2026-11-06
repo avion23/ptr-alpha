@@ -375,13 +375,6 @@ class Database:
         self.conn.execute("DROP INDEX IF EXISTS idx_tx_unique_v2")
         self.conn.execute("DROP INDEX IF EXISTS idx_tx_unique_v3")
         self._ensure_transaction_columns()
-        from analyzer.row_history import archive_rows, accept_corrections
-
-        archive_rows(self.conn, "transactions", "owner_code IS NULL OR amount_raw IS NULL")
-        self.conn.execute(
-            "UPDATE transactions SET owner_code=COALESCE(owner_code,''), amount_raw=COALESCE(amount_raw,''), created_at=CURRENT_TIMESTAMP WHERE owner_code IS NULL OR amount_raw IS NULL"
-        )
-        accept_corrections(self.conn)
         self.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_source_row_unique "
             "ON transactions(source, chamber, source_record_id, source_row_id, ingestion_generation)"

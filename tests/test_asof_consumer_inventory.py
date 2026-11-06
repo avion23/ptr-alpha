@@ -70,6 +70,7 @@ EXEMPT = {
     "scripts/evaluate_ticker_identity.py:download_roster": 1,  # Snapshot name inventory for roster alias downloads only.
     "scripts/evaluate_ticker_identity.py:write_enrichment": 1,  # Derived view on a new scratch reflink; source rows untouched.
     "scripts/evaluate_ticker_identity.py:enrich": 5,  # Full-snapshot coverage/preservation audit, never a point-in-time score.
+    "scripts/evaluate_ticker_issuer.py:apply_copy": 4,  # Pinned-snapshot copy coverage and row preservation; never a score or trading decision.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "scripts/reparse_all.py:_persisted_house_generation_counts": 1,  # Ingestion reconciliation.

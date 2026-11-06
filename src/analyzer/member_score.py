@@ -140,7 +140,14 @@ def add_returns(
     windows = _windows(out["transaction_date"])
     results, entries, exits, selected_closes = [], [], [], []
     terminal_flags, terminal_statuses, window_statuses, exclusion_reasons = [], [], [], []
-    terminal_kinds, terminal_dates, terminal_sources, terminal_references = [], [], [], []
+    (
+        terminal_kinds,
+        terminal_dates,
+        terminal_availability,
+        terminal_sources,
+        terminal_references,
+    ) = [], [], [], [], []
+    available_dates = []
     for index, row in out.iterrows():
         selection = selections.get(index, {})
         scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
@@ -159,7 +166,19 @@ def add_returns(
         entries.append(entry)
         exits.append(exit_date)
         selected_closes.append(row_closes)
-        terminal_flags.append(bool(selection.get("terminal", False)))
+        terminal = bool(selection.get("terminal", False))
+        terminal_flags.append(terminal)
+        evidence_available = pd.to_datetime(
+            selection.get("terminal_evidence_available_date"), errors="coerce"
+        )
+        if terminal:
+            available_dates.append(
+                max(exit_date, evidence_available)
+                if pd.notna(evidence_available)
+                else pd.NaT
+            )
+        else:
+            available_dates.append(exit_date)
         terminal_statuses.append(
             selection.get("terminal_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
         )
@@ -168,6 +187,9 @@ def add_returns(
         )
         terminal_kinds.append(selection.get("terminal_kind"))
         terminal_dates.append(selection.get("terminal_event_date"))
+        terminal_availability.append(
+            evidence_available if pd.notna(evidence_available) else pd.NaT
+        )
         terminal_sources.append(selection.get("terminal_source"))
         terminal_references.append(selection.get("terminal_reference"))
         exclusion_reasons.append(exclusion)
@@ -176,6 +198,7 @@ def add_returns(
     out["q1_status"] = [status.value for _, status in results]
     out["q1_entry_date"] = entries
     out["q1_exit"] = exits
+    out["q1_outcome_available_date"] = available_dates
     out["q1_entry_close"] = [
         math.nan
         if exclusion
@@ -205,10 +228,36 @@ def add_returns(
     out["q1_window_status"] = window_statuses
     out["q1_terminal_kind"] = terminal_kinds
     out["q1_terminal_event_date"] = terminal_dates
+    out["q1_terminal_evidence_available_date"] = terminal_availability
     out["q1_terminal_source"] = terminal_sources
     out["q1_terminal_reference"] = terminal_references
     out["q1_exclusion_reason"] = exclusion_reasons
     return out
+
+
+def _q1_outcome_available_dates(episodes: pd.DataFrame) -> pd.Series:
+    """Return Q1 availability; a terminal outcome without evidence timing is unknown."""
+    if "q1_outcome_available_date" in episodes:
+        return pd.to_datetime(episodes["q1_outcome_available_date"], errors="coerce")
+
+    # Older synthetic/nonterminal episode tables predate explicit availability;
+    # their fixed Q1 endpoint is the availability date. Never apply that rule to
+    # a row identified as terminal, or whose terminal flag is unknown.
+    exits = pd.to_datetime(episodes["q1_exit"], errors="coerce")
+    terminal = pd.Series(False, index=episodes.index)
+    if "q1_terminal" in episodes:
+        terminal_flag = episodes["q1_terminal"].astype("boolean")
+        terminal |= terminal_flag.fillna(True).astype(bool)
+    for column in (
+        "q1_terminal_kind",
+        "q1_terminal_event_date",
+        "q1_terminal_evidence_available_date",
+        "q1_terminal_source",
+        "q1_terminal_reference",
+    ):
+        if column in episodes:
+            terminal |= pd.to_datetime(episodes[column], errors="coerce").notna()
+    return exits.where(~terminal)
 
 
 def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
@@ -219,9 +268,10 @@ def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
     calendar quarter of transaction); the mean is the observation y.
     """
     t = pd.Timestamp(t)
+    available = _q1_outcome_available_dates(episodes)
     known = episodes.loc[
         (episodes["disclosure_date"] < t)
-        & (episodes["q1_exit"] < t)
+        & (available < t)
         & (episodes["q1_status"] == ReturnStatus.OK.value)
     ]
     quarters = known.assign(quarter=known["transaction_date"].dt.to_period("Q"))
@@ -379,7 +429,7 @@ def episode_counts(episodes: pd.DataFrame, t) -> dict[str, int]:
     """Why episodes do not count at decision time ``t`` (mutually exclusive)."""
     t = pd.Timestamp(t)
     disclosed = episodes["disclosure_date"] < t
-    matured = episodes["q1_exit"] < t
+    matured = _q1_outcome_available_dates(episodes) < t
     status = episodes["q1_status"]
     ok = status == ReturnStatus.OK.value
     window = disclosed & matured

@@ -192,6 +192,9 @@ def _price_selections(
                 terminal_status="accepted",
                 terminal_kind=terminal.event_kind.value,
                 terminal_event_date=pd.Timestamp(terminal.event_date),
+                terminal_evidence_available_date=pd.Timestamp(
+                    terminal.evidence_available_date
+                ),
                 terminal_source=terminal.evidence_source,
                 terminal_reference=terminal.evidence_reference,
             )

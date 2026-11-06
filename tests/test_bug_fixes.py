@@ -409,9 +409,9 @@ class TestPriceAcquisitionCorrectness(DatabaseTestCase):
     def test_requested_end_is_inclusive_and_one_symbol_frame_is_supported(self):
         source = YFinancePriceSource(Settings(), db=self.db)
         captured = {}
-        columns = pd.MultiIndex.from_product([["Close"], ["SPY"]])
+        columns = pd.MultiIndex.from_product([["Close", "Adj Close"], ["SPY"]])
         response = pd.DataFrame(
-            [[400.0], [401.0]],
+            [[400.0, 400.0], [401.0, 401.0]],
             index=pd.DatetimeIndex(["2025-01-02", "2025-01-03"]),
             columns=columns,
         )
@@ -438,9 +438,9 @@ class TestPriceAcquisitionCorrectness(DatabaseTestCase):
         # afterward without pretending the provider still serves FB.
         source = YFinancePriceSource(Settings(), db=self.db)
         captured = {}
-        columns = pd.MultiIndex.from_product([["Close"], ["META", "SPY"]])
+        columns = pd.MultiIndex.from_product([["Close", "Adj Close"], ["META", "SPY"]])
         response = pd.DataFrame(
-            [[200.0, 400.0], [201.0, 401.0]],
+            [[200.0, 400.0, 200.0, 400.0], [201.0, 401.0, 201.0, 401.0]],
             index=pd.DatetimeIndex(["2022-05-02", "2022-05-03"]),
             columns=columns,
         )

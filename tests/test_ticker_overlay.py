@@ -44,11 +44,11 @@ def _seed_row(
 
 def _resolver_provenance():
     return {
-        "accepted_revision": "accepted-issuer-resolver-v2",
-        "train": {"sha256": "train-sha"},
-        "sec": {"sha256": "sec-sha"},
-        "split": {"sha256": "split-sha"},
-        "snapshot": {"version": "snapshot-version"},
+        "accepted_model_revision": "8ab89a5e",
+        "train_sha256": "train-sha",
+        "sec_sha256": "sec-sha",
+        "split_sha256": "split-sha",
+        "snapshot_path": "snapshot-path",
     }
 
 
@@ -256,7 +256,7 @@ def test_manifest_requires_identity_and_frozen_resolver_provenance(tmp_path):
 
         _write_manifest(manifest, row)
         payload = json.loads(manifest.read_text(encoding="utf-8"))
-        del payload["resolver"]["sec"]
+        del payload["resolver"]["sec_sha256"]
         manifest.write_text(json.dumps(payload), encoding="utf-8")
         with pytest.raises(ValueError, match="Resolver provenance is missing"):
             db.apply_ticker_fills(manifest)

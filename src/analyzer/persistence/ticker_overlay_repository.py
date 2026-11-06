@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 _SOURCES = {"house_pdf", "gemini_ocr", "senate_efd"}
-_RESOLVER_FIELDS = ("accepted_revision", "train", "sec", "split", "snapshot")
+_RESOLVER_FIELDS = ("accepted_model_revision", "train_sha256", "sec_sha256", "split_sha256", "snapshot_path")
 _IDENTITY_FIELDS = (
     "doc_id",
     "source",
@@ -28,10 +28,6 @@ _FILL_FIELDS = set(_IDENTITY_FIELDS) | {
 }
 
 
-def _missing_provenance(value) -> bool:
-    return value is None or value == "" or value == {} or value == []
-
-
 def _read_manifest(path: str | Path) -> list[tuple]:
     with Path(path).open(encoding="utf-8") as source:
         payload = json.load(source)
@@ -43,12 +39,10 @@ def _read_manifest(path: str | Path) -> list[tuple]:
     resolver = payload["resolver"]
     missing = [
         name for name in _RESOLVER_FIELDS
-        if name not in resolver or _missing_provenance(resolver[name])
+        if not isinstance(resolver.get(name), str) or not resolver[name]
     ]
     if missing:
         raise ValueError("Resolver provenance is missing required fields: " + ", ".join(missing))
-    if not isinstance(resolver["accepted_revision"], str):
-        raise ValueError("Resolver accepted_revision must be a string")
     provenance = json.dumps(resolver, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     rows = []

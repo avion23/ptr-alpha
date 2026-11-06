@@ -810,6 +810,62 @@ def pipeline(
         _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))
 
 
+@app.command("fill-tickers")
+def fill_tickers(
+    model_dir: Path = typer.Option(..., help="Accepted frozen v2 model directory"),
+    reference_snapshot: Path = typer.Option(..., help="Original price-date catalogue snapshot pinned by the model"),
+    manifest: Path = typer.Option(..., help="Write a new source-bound JSON fill manifest; never overwrite"),
+    data_dir: str = typer.Option("data", help="Database directory to fill and publish once"),
+):
+    """Fill missing canonical tickers using the accepted frozen resolver only."""
+    import json
+    from collections import Counter
+
+    from analyzer.ticker_fill_model import load_frozen_resolver
+
+    if manifest.exists():
+        _cli_exit(1, f"Error: manifest already exists: {manifest}")
+    resolver, provenance = load_frozen_resolver(model_dir, reference_snapshot)
+    with _open_database(data_dir, False) as db:
+        with db.canonical_as_of(date.today()):
+            cursor = db.conn.execute("""
+                SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
+                       ingestion_generation, artifact_sha256, transaction_date,
+                       asset_description, raw_asset_description,
+                       instrument_type
+                FROM canonical_transactions
+                WHERE ticker IS NULL AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
+                ORDER BY id
+            """)
+            columns = [column[0] for column in cursor.description]
+            rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
+        fills = []
+        reasons = Counter()
+        for row in rows:
+            resolved = resolver.resolve(row["asset_description"] or "", row["transaction_date"], row["instrument_type"] or "")
+            reasons[resolved.reason] += 1
+            if resolved.ticker is None:
+                continue
+            fills.append({
+                **row,
+                "transaction_date": row["transaction_date"].isoformat() if row["transaction_date"] else None,
+                "ticker": resolved.ticker,
+                "resolution_reason": resolved.reason,
+                "resolution_support": resolved.support,
+            })
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        with manifest.open("x", encoding="utf-8") as output:
+            json.dump({"resolver": provenance, "fills": fills}, output, indent=2)
+            output.write("\n")
+        counts = db.apply_ticker_fills(manifest)
+        if counts["stale"] or counts["conflict"]:
+            print(json.dumps({"overlay": counts, "manifest": str(manifest)}))
+            _cli_exit(1, "Error: ticker fill batch rejected; source identity or existing fill differs")
+        snapshot = db.publish_snapshot()
+    print(json.dumps({"rows_considered": len(rows), "resolution_reasons": reasons,
+                      "overlay": counts, "manifest": str(manifest), "snapshot": snapshot}))
+
+
 @app.command()
 def backtest(
     ctx: typer.Context,

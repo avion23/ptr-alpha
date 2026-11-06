@@ -783,6 +783,7 @@ def pipeline(
     glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
     refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
     publish_every: int = typer.Option(100, min=1),
+    replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored GLM/Gemini results of documents without canonical rows; no workers, no dispatch, one snapshot"),
 ):
     """Run the durable document coordinator, or inspect its published status."""
     import json
@@ -793,6 +794,12 @@ def pipeline(
         if extract_doc_id is not None:
             _cli_exit(1, "--extract-doc-id applies only when running the pipeline")
         result = pipeline_status(data_dir, years=year, **routed_scope)
+    elif replay_stored:
+        if extract_doc_id is not None or gemini_workers or glm_workers or refresh_recipe:
+            _cli_exit(1, "--replay-stored takes no extraction options")
+        result = run_pipeline(data_dir, year, replay_only=True, **routed_scope)
+        print(json.dumps(result, default=str))
+        return
     else:
         if extract_doc_id is not None:
             routed_scope["extract_doc_ids"] = extract_doc_id

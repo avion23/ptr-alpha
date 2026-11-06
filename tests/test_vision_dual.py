@@ -1447,7 +1447,7 @@ def coordinated_scope(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_visionb_pipeline_stages_and_replays_without_unreviewed_admission(coordinated_scope, monkeypatch, capsys):
+def test_visionb_pipeline_stages_and_admits_validated_rows_once(coordinated_scope, monkeypatch, capsys):
     from analyzer import vision_engines
     from scripts import glm_stage
 
@@ -1464,10 +1464,10 @@ def test_visionb_pipeline_stages_and_replays_without_unreviewed_admission(coordi
 
     monkeypatch.setattr(vision_engines, "read_document_with_engine_b", read_b)
     monkeypatch.setattr(gem, "call_gemini", lambda *a, **kw: pytest.fail("GLM mode contacted Gemini"))
-    assert ocr_zero_rows.main() == 1
+    assert ocr_zero_rows.main() == 0
     first = json.loads(capsys.readouterr().out)
     assert first["completed_attempts"] == 2
-    assert first["work"]["by_state"] == {"needs_review": 2}
+    assert first["work"]["by_state"] == {"accepted": 2}
     assert sorted(calls) == ["a", "b"]
     for doc in ("a", "b"):
         record = glm_stage.load_staging_record(root, 2024, doc)
@@ -1477,16 +1477,16 @@ def test_visionb_pipeline_stages_and_replays_without_unreviewed_admission(coordi
         assert record["rows"] == gem.parse_gemini_output(output, expected_page_count=1).transactions
         assert record["rows"][0]["amount_raw"] == "$12,345.67"
         assert record["rows"][0]["owner"] == "SP"
-    assert ocr_zero_rows.main() == 1
+    assert ocr_zero_rows.main() == 0
     assert json.loads(capsys.readouterr().out)["completed_attempts"] == 0
     assert sorted(calls) == ["a", "b"]  # Durable evidence, not progress.json, prevents another bill.
     with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (2,)
     assert not (root / "progress.json").exists()
 
 
 @pytest.mark.parametrize("mode", [None, "gemini"])
-def test_single_engine_default_spends_only_gemini_and_replays_unreviewed_candidates(coordinated_scope, monkeypatch, capsys, mode):
+def test_single_engine_default_spends_only_gemini_and_admits_validated_candidates_once(coordinated_scope, monkeypatch, capsys, mode):
     from analyzer import vision_engines
     from analyzer.ocr import workers
     from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome
@@ -1506,12 +1506,12 @@ def test_single_engine_default_spends_only_gemini_and_replays_unreviewed_candida
 
     monkeypatch.setattr(gem, "call_gemini", read_a)
     monkeypatch.setattr(vision_engines, "read_document_with_engine_b", lambda *a, **kw: pytest.fail("Gemini mode contacted GLM"))
-    assert ocr_zero_rows.main() == 1
+    assert ocr_zero_rows.main() == 0
     first = json.loads(capsys.readouterr().out)
     assert first["completed_attempts"] == 2
-    assert first["work"]["by_state"] == {"needs_review": 2}
-    assert first["resolved"] == 0
-    assert first["unresolved"] == 2
+    assert first["work"]["by_state"] == {"accepted": 2}
+    assert first["resolved"] == 2
+    assert first["unresolved"] == 0
     assert sorted(calls) == ["a", "b"]
     bundles = {path: path.read_bytes() for path in (root / "pipeline" / "results").glob("*.json")}
     assert len(bundles) == 2
@@ -1522,21 +1522,19 @@ def test_single_engine_default_spends_only_gemini_and_replays_unreviewed_candida
         assert result.raw_response == output
         assert result.evidence["output_schema_version"] == 4
         assert result.rows == gem.parse_gemini_output(output, expected_page_count=1).transactions
-        decision = workers.admission_decision(result, root)
-        assert not decision["allowed"]
-        assert decision["reason"].startswith("grounded API review required:")
-    assert ocr_zero_rows.main() == 1
+        assert workers.admission_decision(result)["allowed"]
+    assert ocr_zero_rows.main() == 0
     replay = json.loads(capsys.readouterr().out)
     assert replay["completed_attempts"] == 0
-    assert replay["work"]["by_state"] == {"needs_review": 2}
-    assert replay["resolved"] == 0
-    assert replay["unresolved"] == 2
+    assert replay["work"]["by_state"] == {"accepted": 2}
+    assert replay["resolved"] == 2
+    assert replay["unresolved"] == 0
     assert sorted(calls) == ["a", "b"]
     assert {path: path.read_bytes() for path in (root / "pipeline" / "results").glob("*.json")} == bundles
     with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (2,)
         assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone() == (0,)
-        assert db.conn.execute("SELECT COUNT(*) FROM pdf_parse_runs").fetchone() == (0,)
+        assert db.conn.execute("SELECT COUNT(*) FROM pdf_parse_runs").fetchone() == (2,)
     assert not (root / "progress.json").exists()
 
 

@@ -327,17 +327,3 @@ class EscalationWiringTest(TestCase):
         self.assertIn("dry run", result.stdout)
 
 
-class BacklogOcrContractTest(TestCase):
-    def test_scheduled_drain_uses_one_coordinator_with_explicit_lanes(self):
-        text = (CRON_DIR / "backlog_ocr.sh").read_text()
-        self.assertIn('python3 -m analyzer.cli pipeline --data-dir "$repo/data"', text)
-        self.assertIn("--local-workers 3 --gemini-workers 0 --glm-workers 2", text)
-        self.assertIn('PYTHONPATH="$repo/src${PYTHONPATH:+:$PYTHONPATH}"', text)
-        self.assertNotIn("python3 - ", text)  # Spawn must be able to import __main__.
-        self.assertNotIn("glm_stage.py stage", text)
-        self.assertNotIn("--from-manifest", text)
-        self.assertIn('exit "$coordinator_rc"', text)
-        self.assertIn('exit "$backup_rc"', text)
-        self.assertIn('exit "$doctor_rc"', text)
-        self.assertNotIn("for year in 2013", text)
-        self.assertNotIn("for year in 2018", text)

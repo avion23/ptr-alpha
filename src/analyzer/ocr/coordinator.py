@@ -212,17 +212,59 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
     return receipt, predecessor
 
 
+def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None) -> str | None:
+    """Why no stored API result may change this document's rows, whichever task produced it."""
+    withdrawn = db.conn.execute("""SELECT 1 FROM extraction_results r JOIN extraction_work w ON w.task_id = r.task_id
+        WHERE json_extract_string(w.envelope, '$.doc_id') = ? AND r.state IN ('needs_review', 'blocked')
+          AND r.detail LIKE '{%' AND json_valid(r.detail)
+          AND json_extract_string(r.detail, '$.kind') = 'admission_decision' LIMIT 1""", [doc_id]).fetchone()
+    if withdrawn:
+        return "document admission was withdrawn; stored results cannot readmit it"
+    # The canonical view is costly per document; a run passes the set it computed once.
+    canonical = (doc_id in canonical_docs if canonical_docs is not None else
+                 db.conn.execute("""SELECT 1 FROM canonical_transactions
+                    WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
+    if canonical:
+        return "document already has canonical rows; stored results never replace them"
+    return None
+
+
+def _replay_order(paths: list[str], replay_docs: set[str]) -> list[str]:
+    """Per document, the stored result with the most admitted rows (ties: newest first).
+
+    A document no result of which admits a row keeps all its results, so each
+    refusal is re-recorded with its specific reason.
+    """
+    from analyzer.ocr.normalization import normalize_candidate
+    from analyzer.ocr.workers import admission_decision, load_result
+
+    by_doc: dict[str, list] = {}
+    for path in paths:  # newest first
+        result = load_result(path)
+        if result.work.doc_id not in replay_docs:
+            continue
+        candidate = normalize_candidate(result.work, result)
+        admitted = (len(candidate["rows"]) if admission_decision(result)["allowed"]
+                    and candidate["status"] == "candidate" else 0)
+        by_doc.setdefault(result.work.doc_id, []).append((admitted, path))
+    chosen = []
+    for results in by_doc.values():
+        best = max(results, key=lambda item: item[0])  # max keeps the first (newest) on ties
+        chosen.extend([best[1]] if best[0] else [path for _, path in results])
+    return chosen
+
+
 def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
     receipt, predecessor = _register_receipt(db, result, path)
     return _ingest_registered(db, result, receipt, predecessor, data_dir, source)
 
 
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
-                       data_dir: Path, source) -> str:
-    """Ingest the registered delivery; review authorization is rechecked under lock."""
-    from analyzer.ocr.ingestion import insert_transactions_outcome
+                       data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
+    """Ingest the registered delivery: validated rows are admitted, without document review."""
+    from analyzer.ocr.ingestion import final_ocr_projection, insert_transactions_outcome
     from analyzer.ocr.normalization import normalize_candidate
-    from analyzer.ocr.workers import admission_guard
+    from analyzer.ocr.workers import admission_decision, row_validated_version
 
     work = result.work
     finished = predecessor is not None
@@ -255,74 +297,90 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         existing = glm_stage.load_staging_record(data_dir, work.archive_year, work.doc_id)
         if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
             glm_stage.publish_staging_record(data_dir, record)
-    # Publish staging before entering the guard: publication takes the document
-    # lock itself. The guard rechecks the exact staged record and holds audit
-    # authorization through normalization and the atomic canonical receipt.
-    with admission_guard(result, data_dir) as gate:
-        if gate["allowed"] and work.lane != ExtractionLane.LOCAL:
-            from analyzer.ocr.review import assert_review_supersession
-
-            try:
-                # Read the actual current chain under the review lock, not an
-                # operator-supplied ID or the pre-lock inspection above.
-                assert_review_supersession(db.work, receipt["result_id"], gate["review_binding"])
-                if finished:
-                    predecessor = db.work.effective_admission_decision(receipt)
-            except ValueError as exc:
-                gate = {**gate, "allowed": False, "reason": str(exc)}
-        local_uncertain = (work.lane == ExtractionLane.LOCAL
-                           and result.evidence.get("artifact_verified") is True
-                           and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
-        # Deterministic rows already have the local cascade schema, not the OCR
-        # schema. _save_parse_results owns their existing complete-rowset
-        # consolidation/validation, so do not OCR-normalize them a second time.
-        local_candidate = (work.lane == ExtractionLane.LOCAL
-                           and result.outcome == ExtractionOutcome.CANDIDATE and bool(result.rows))
-        candidate = None if local_candidate else gate.get("candidate") or normalize_candidate(work, result)
-        status = result.outcome.value if candidate is None else candidate["status"]
-        if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
-            permanent = ((status == "blocked" or result.outcome == ExtractionOutcome.BLOCKED)
-                         and not local_uncertain) or gate["reason"] in {
-                "extraction recipe changed", "artifact verification evidence missing"}
-            disposition = "blocked" if permanent else "needs_review"
-            if not finished:
-                db.work.finish(receipt, disposition, result.detail or gate["reason"] or str(candidate["findings"] if candidate else []))
-            return "needs_review" if finished else disposition
-        if gate.get("source_proposal") is not None and not finished:
-            # Source correction is a new decision, never a rewrite/retag of the
-            # original extraction result. Register that immutable refusal first.
-            db.work.finish(receipt, "needs_review", "source proposal requires a separate source-reviewed admission decision")
-            return "needs_review"
+    gate = admission_decision(result)
+    local_uncertain = (work.lane == ExtractionLane.LOCAL
+                       and result.evidence.get("artifact_verified") is True
+                       and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
+    # Deterministic rows already have the local cascade schema, not the OCR
+    # schema. _save_parse_results owns their existing complete-rowset
+    # consolidation/validation, so do not OCR-normalize them a second time.
+    local_candidate = (work.lane == ExtractionLane.LOCAL
+                       and result.outcome == ExtractionOutcome.CANDIDATE and bool(result.rows))
+    candidate = None if local_candidate else normalize_candidate(work, result)
+    status = result.outcome.value if candidate is None else candidate["status"]
+    if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
+        permanent = ((status == "blocked" or result.outcome == ExtractionOutcome.BLOCKED)
+                     and not local_uncertain) or gate["reason"] in {
+            "extraction recipe changed", "artifact verification evidence missing"}
+        disposition = "blocked" if permanent else "needs_review"
+        reason = gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate)
         if finished:
-            receipt["admission_decision"] = {
-                "predecessor": predecessor, "result": result,
-                "spool": str(data_dir / "pipeline" / "admission-decisions"),
-            }
-        if local_candidate:
-            source._save_parse_results(
-                work.archive_year,
-                [(Path(work.artifact_path),
-                  result.rows, result.evidence.get("engines", []))],
-                {work.doc_id: {"First": work.member, "Last": "", "FilingDate": work.filing_date}},
-                work.generation_id, recipe=work.extraction_recipe, receipt=receipt,
-            )
-        else:
-            from analyzer.ocr.common import MODEL
+            # The registered result stays immutable; its work row shows the current reason.
+            db.conn.execute("UPDATE extraction_work SET detail = ?, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE task_id = ? AND result_id = ?", [reason, work.task_id, predecessor["result_id"]])
+            return "needs_review"
+        db.work.finish(receipt, disposition, reason)
+        return disposition
+    if work.lane != ExtractionLane.LOCAL:
+        blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
+        if blocked:
+            if not finished:
+                db.work.finish(receipt, "needs_review", blocked)
+            return "needs_review"
+    if finished:
+        receipt["admission_decision"] = {
+            "predecessor": predecessor, "result": result,
+            "spool": str(data_dir / "pipeline" / "admission-decisions"),
+        }
+    if local_candidate:
+        source._save_parse_results(
+            work.archive_year,
+            [(Path(work.artifact_path),
+              result.rows, result.evidence.get("engines", []))],
+            {work.doc_id: {"First": work.member, "Last": "", "FilingDate": work.filing_date}},
+            work.generation_id, recipe=work.extraction_recipe, receipt=receipt,
+        )
+    else:
+        from analyzer.ocr.common import MODEL
 
-            model = ("visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
-                     if work.lane == ExtractionLane.GLM else MODEL)
-            insert_transactions_outcome(
-                work.doc_id, work.archive_year, work.member, candidate["rows"],
-                conn=db.conn, receipt=receipt, evidence=result.evidence,
-                admission=gate,
-                raw_count=len(candidate["rows"]) if gate.get("source_proposal") is not None else len(result.rows),
-                parser_version=work.extraction_recipe,
-                artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
-                engine_model=model, checkpoint=False,
-            )
-        if not db.work.is_finished(receipt):
-            raise RuntimeError("canonical persistence did not atomically finish its result receipt")
-        return db.work.effective_admission_decision(receipt)["state"]
+        model = ("visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
+                 if work.lane == ExtractionLane.GLM else MODEL)
+        try:
+            projection = final_ocr_projection(work, candidate["rows"])
+        except ValueError as exc:
+            if not finished:
+                db.work.finish(receipt, "needs_review", str(exc))
+            return "needs_review"
+        insert_transactions_outcome(
+            work.doc_id, work.archive_year, work.member, candidate["rows"],
+            conn=db.conn, receipt=receipt, evidence=result.evidence,
+            admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
+                           normalization_recipe=candidate["normalization_recipe"],
+                           raw_row_count=candidate["raw_row_count"],
+                           member_disagreement=candidate["member_disagreement"],
+                           cleared_notification_claims=sum(
+                               1 for row in candidate["rows"] if row["cleared_notification_claim"]),
+                           dropped_rows={key: len(value) if isinstance(value, list) else value
+                                         for key, value in candidate["findings"].items()}),
+            raw_count=candidate["raw_row_count"],
+            parser_version=row_validated_version(work.extraction_recipe),
+            artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
+            engine_model=model, checkpoint=False,
+        )
+    if not db.work.is_finished(receipt):
+        raise RuntimeError("canonical persistence did not atomically finish its result receipt")
+    return db.work.effective_admission_decision(receipt)["state"]
+
+
+def _refusal_reason(result, candidate) -> str:
+    """Why a registered, admissible result produced no canonical rows."""
+    if candidate["document_findings"]:
+        return "document rejected: " + json.dumps(candidate["document_findings"], sort_keys=True)
+    if result.rows:
+        dropped = {key: len(value) if isinstance(value, list) else value
+                   for key, value in candidate["findings"].items()}
+        return f"no row passed validation (0 of {len(result.rows)}): " + json.dumps(dropped, sort_keys=True)
+    return result.detail or result.outcome.value
 
 
 def run_pipeline(
@@ -331,11 +389,16 @@ def run_pipeline(
     refresh_recipe: bool = False, publish_every: int = 100,
     lease_seconds: int = 3600, database: Database | None = None,
     doc_ids: list[str] | None = None, extract_doc_ids: list[str] | None = None,
+    replay_only: bool = False,
 ) -> dict:
     """Drain ready work, including scoped GLM rate retries, with explicit API use.
 
     A provider retry never consumes another provider's slots. Unresolved local
     results may escalate to configured API lanes; a retry is not an escalation.
+
+    ``replay_only`` re-ingests stored API results of documents without canonical
+    rows through the current admission path: no worker, dispatch or escalation,
+    and one snapshot publication at the end.
     """
     assert_publication_allowed(Path(data_dir) / "congress.duckdb")
     from analyzer.download import HouseTransactionSource
@@ -344,7 +407,9 @@ def run_pipeline(
 
     capacities = {ExtractionLane.LOCAL: local_workers, ExtractionLane.GEMINI: gemini_workers,
                   ExtractionLane.GLM: glm_workers}
-    if any(type(n) is not int or n < 0 for n in capacities.values()) or not any(capacities.values()):
+    if replay_only:
+        capacities = dict.fromkeys(capacities, 0)
+    elif any(type(n) is not int or n < 0 for n in capacities.values()) or not any(capacities.values()):
         raise ValueError("worker slots must be nonnegative, with at least one enabled lane")
     if publish_every < 1 or lease_seconds < 1:
         raise ValueError("publish_every and lease_seconds must be positive")
@@ -375,7 +440,7 @@ def run_pipeline(
             stack.callback(source.close)
             # Ownership may follow price, metadata, or other maintenance writes.
             # A document-only signature cannot establish whole-database freshness.
-            publication = db.publish_snapshot()
+            publication = None if replay_only else db.publish_snapshot()
             scoped = {(s["archive_year"], s["generation_id"], s["doc_id"]): s for s in scope}
             scoped_doc_ids = sorted({s["doc_id"] for s in scope})
             extraction_doc_ids = sorted({s["doc_id"] for s in extraction_scope})
@@ -391,6 +456,7 @@ def run_pipeline(
             satisfied = set()
             replayed_reviews = []
             replaying = True
+            replay_docs = set()
 
             def binding(work):
                 return (work.archive_year, work.generation_id, work.doc_id, work.artifact_sha256)
@@ -413,16 +479,19 @@ def run_pipeline(
                     db.work.register(work, priority=priority)
 
             def receive(path):
-                nonlocal publication
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
                     return
                 if doc_ids is not None and binding(result.work) not in scoped_bindings:
                     return
+                if replay_only and key[2] not in replay_docs:
+                    return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
                 prior = predecessor["state"] if predecessor is not None else "extracted"
-                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source)
+                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source, canonical_docs)
+                if state == "accepted":
+                    canonical_docs.add(key[2])
                 generation = (result.work.archive_year, result.work.generation_id)
                 if state in {"accepted", "verified_empty"} and (
                         prior not in {"accepted", "verified_empty"}
@@ -455,15 +524,29 @@ def run_pipeline(
                     satisfied.add(binding(result.work))
                     eligible.discard(binding(result.work))
                     db.work.supersede_pending(result.work, "binding satisfied by an admitted extraction")
-                if (state in {"accepted", "verified_empty"}
-                        and prior not in {"accepted", "verified_empty"}
-                        and result.work.lane != ExtractionLane.LOCAL):
-                    publication = db.publish_snapshot()
+                if replay_only and state in {"accepted", "verified_empty"}:
+                    replay_docs.discard(key[2])
                 if replaying and state == "needs_review":
                     replayed_reviews.append(result)
                 else:
                     escalate(result, state)
 
+            canonical_docs = {doc_id for (doc_id,) in db.conn.execute(
+                "SELECT DISTINCT doc_id FROM canonical_transactions "
+                "WHERE source IN ('house_pdf', 'gemini_ocr')").fetchall()}
+            if replay_only:
+                replay_docs = {s["doc_id"] for s in scope} - canonical_docs
+                candidate_documents = len(replay_docs)
+                stored = db.conn.execute("""SELECT r.path FROM extraction_work w
+                    JOIN extraction_results r ON r.result_id = w.result_id
+                    WHERE w.status = 'needs_review' AND w.lane IN ('gemini', 'glm')
+                    ORDER BY w.updated_at DESC, w.task_id""").fetchall()
+                for path in _replay_order([path for (path,) in stored], replay_docs):
+                    receive(path)
+                publication = db.publish_snapshot()
+                return {"candidate_documents": candidate_documents,
+                        "admitted_documents": candidate_documents - len(replay_docs),
+                        "snapshot": publication}
             # Import durable responses before recovering leases or dispatching
             # replacements. A completed response must not trigger another bill.
             for path in sorted((spool / "results").glob("*.json")):

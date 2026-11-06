@@ -11,7 +11,7 @@ from analyzer.ocr.contracts import ExtractionLane, WorkEnvelope, ResultBundle
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v5"
+NORMALIZATION_RECIPE = "house-ocr-normalization-v6"
 
 
 def typed_instrument_fields(row):
@@ -77,6 +77,51 @@ def normalize_amount(value):
     return result
 
 
+_AMOUNT_TOKEN = re.compile(
+    r"\$?\d[\d,]*(?:\.\d{1,2})?\s*(?:-|to)\s*\$?\d[\d,]*(?:\.\d{1,2})?"
+    r"|(?:over|greater than|>)\s*\$?\d[\d,]*(?:\.\d{1,2})?", re.I)
+_AMOUNT_ANNOTATION_WORDS = {"x", "under", "amount", *"abcdefghijk"}
+
+
+def annotated_amount(value):
+    """normalize_amount, also reading one dollar range wrapped in a band letter or X mark.
+
+    "B ($15,001-$50,000)", "A ($1,001-$15,000) X", "X under $100,001-$250,000".
+    Several ranges, other words, or a band letter that contradicts the range stay unknown.
+    """
+    from analyzer.ocr.common import AMOUNT_MIDPOINTS
+
+    amount = normalize_amount(value)
+    if amount["amount_kind"] != "unknown" or not isinstance(value, str):
+        return amount
+    text = value.replace("–", "-").replace("—", "-")
+    tokens = _AMOUNT_TOKEN.findall(text)
+    if len(tokens) != 1:
+        return amount
+    words = re.findall(r"\w+", _AMOUNT_TOKEN.sub(" ", text).lower())
+    letters = [word for word in words if len(word) == 1 and word != "x"]
+    if not set(words) <= _AMOUNT_ANNOTATION_WORDS or len(letters) > 1:
+        return amount
+    claim = normalize_amount(tokens[0])
+    if letters:
+        letter_midpoint = AMOUNT_MIDPOINTS.get(letters[0].upper())
+        lower = Decimal(claim["amount_lower"]) if claim["amount_lower"] is not None else None
+        upper = Decimal(claim["amount_upper"]) if claim["amount_upper"] is not None else None
+        if (letter_midpoint is None or lower is None or lower > letter_midpoint
+                or upper is not None and letter_midpoint > upper):
+            return amount
+    return claim
+
+
+def annotated_type(value, normalize):
+    """A transaction type, also read through a check mark: "PURCHASE: X"."""
+    claim = normalize(value)
+    if claim is not None or not isinstance(value, str):
+        return claim
+    unmarked = re.sub(r"(?<!\w)(?:x|✓|✔|☑)(?!\w)|[:\[\]()]", " ", value, flags=re.I)
+    return normalize(" ".join(unmarked.split()))
+
+
 def raw_cell_consistency_findings(row, occurrence):
     """Negative internal check only: model raw_cells cannot verify source fidelity.
 
@@ -93,7 +138,7 @@ def raw_cell_consistency_findings(row, occurrence):
         return []  # Schema validation owns missing/malformed raw_cells.
 
     def amount_claim(value):
-        amount = normalize_amount(value)
+        amount = annotated_amount(value)
         if amount["amount_kind"] == "unknown":
             return None
         return (amount["amount_kind"], amount.get("amount_letter"),
@@ -112,7 +157,7 @@ def raw_cell_consistency_findings(row, occurrence):
         "amount_raw": _tx_amount(row),
     }
     parsers = {"transaction_date": _strict_date, "notification_date": _strict_date,
-               "type": _normalize_tx_type, "owner": owner_claim,
+               "type": lambda value: annotated_type(value, _normalize_tx_type), "owner": owner_claim,
                "amount_raw": amount_claim}
     headings = {
         "transaction_date": {"date", "transactiondate", "txdate", "dateoftransaction"},
@@ -167,7 +212,7 @@ def raw_cell_consistency_findings(row, occurrence):
             return "type", header.title()
         if header in {"sp", "jt", "dc"}:
             return "owner", header.upper()
-        if normalize_amount(key)["amount_kind"] in {"range", "open"}:
+        if annotated_amount(key)["amount_kind"] in {"range", "open"}:
             return "amount_raw", key
         return None, None
 
@@ -272,6 +317,11 @@ def raw_cell_consistency_findings(row, occurrence):
                     compare(exact_field, child_source_key, child_value)
                 handled = True
                 continue
+            if (exact_field is not None and heading_fields.get(child_normalized) == exact_field
+                    and not isinstance(child_value, (dict, list))):
+                compare(exact_field, child_source_key, child_value)  # {"Date": {"Date": "..."}}
+                handled = True
+                continue
             if exact_field in top_level_checkboxes:
                 child_field, claim = option(child_key) if isinstance(child_key, str) else (None, None)
                 if child_field == exact_field:
@@ -337,8 +387,8 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
     rows, findings = [], {}
     if not raw:
         return validate_transactions(doc_id, member, raw, filing_date, expected_member, as_of_date=filing)
-    # Validate individually to retain the original occurrence/claims across row
-    # rejection and notification-date clearing; never attach tracking fields to raw.
+    # Validate individually: a rejected row is dropped and attributed to its
+    # position in the model output (source_occurrence); the others are kept.
     for source_occurrence, claim in enumerate(raw, 1):
         valid, rejected = validate_transactions(doc_id, member, [claim], filing_date, expected_member, as_of_date=filing)
         for key, count in rejected.items():
@@ -346,22 +396,22 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         if not valid:
             continue
         row = valid[0]
-        rows.append(row)
-        occurrence = len(rows)
-        conflicts = raw_cell_consistency_findings(claim, occurrence)
+        conflicts = raw_cell_consistency_findings(claim, source_occurrence)
+        if conflicts:
+            findings.setdefault("raw_cell_consistency", []).extend(conflicts)
+            continue
+        # validate_transactions already cleared a notification claim dated after
+        # filing and kept the lot; record that clearing on the row.
         notification_claim = _strict_date(_tx_notification_date(claim))
-        if notification_claim is not None and notification_claim > filing:
-            findings.setdefault("notification_after_filing", []).append({
-                "occurrence": occurrence, "source_occurrence": source_occurrence,
-                "field": "notification_date", "notification_date": notification_claim.isoformat(),
-                "filing_date": filing.isoformat(),
-            })
+        row["cleared_notification_claim"] = (notification_claim.isoformat()
+                                             if notification_claim is not None and notification_claim > filing else None)
         row["raw_instrument_type"] = row.get("raw_instrument_type", row.get("instrument_type"))
         row["raw_strike_price"] = row.get("raw_strike_price", row.get("strike_price"))
         try:
             row.update(typed_instrument_fields(row))
         except (TypeError, ValueError, OverflowError):
-            findings["invalid_strike_price"] = findings.get("invalid_strike_price", 0) + 1
+            findings.setdefault("invalid_strike_price", []).append({"source_occurrence": source_occurrence})
+            continue
         row["transaction_date"] = _strict_date(row.get("date") or row.get("transaction_date")).isoformat()
         row["date"] = row["transaction_date"]
         notification = _strict_date(row.get("notif_date") or row.get("notification_date"))
@@ -370,9 +420,8 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         owner = row.get("raw_owner", row.get("owner", row.get("owner_code")))
         row["raw_owner"] = owner
         row["owner_code"] = extract_owner_code(owner)
-        row["occurrence"] = occurrence
-        if conflicts:
-            findings.setdefault("raw_cell_consistency", []).extend(conflicts)
+        row["source_occurrence"] = source_occurrence
+        rows.append(row)
     return rows, findings
 
 
@@ -406,35 +455,48 @@ def verified_empty_evidence(evidence):
 
 
 def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
+    """Validated subset of a result: per-row failures drop the row, not the document.
+
+    ``findings`` lists dropped rows by reason; ``document_findings`` (page
+    evidence, obsolete schema) reject the whole document.
+    """
     if work != result.work:
         raise ValueError("result work identity does not match admission work")
     member = result.evidence.get("member", work.member)
     rows, findings = normalize_rows(work.doc_id, member, result.rows, work.filing_date,
                                     work.member, work.artifact_sha256)
+    document_findings = {}
+    from analyzer.ocr.common import member_reading_disagrees
+    member_disagreement = (dict(member_read=member, filing_index_member=work.member)
+                           if member_reading_disagrees(member, work.member) else None)
     if not complete_page_evidence(result.evidence, work.page_count):
-        findings["invalid_page_evidence"] = 1
+        document_findings["invalid_page_evidence"] = 1
     else:
         outcomes = result.evidence["page_outcomes"]
-        for row in result.rows:
+        admitted = []
+        for row in rows:
             page = row.get("page_number")
             if page is not None and (type(page) is not int or not 1 <= page <= work.page_count
                                      or outcomes[page - 1]["outcome"] == "verified_nontransaction"):
-                findings["row_page_conflict"] = findings.get("row_page_conflict", 0) + 1
+                findings.setdefault("row_page_conflict", []).append({"source_occurrence": row["source_occurrence"]})
+                continue
+            admitted.append(row)
+        rows = admitted
     schema = result.evidence.get("output_schema_version")
     legacy = type(schema) is not int or schema != 4 or any("raw_cells" not in row for row in result.rows)
     status = result.outcome.value
     if work.lane != ExtractionLane.LOCAL and legacy and status in {"candidate", "verified_empty"}:
-        findings["obsolete_output_schema"] = len(result.rows) or 1
+        document_findings["obsolete_output_schema"] = len(result.rows) or 1
     if status not in {"candidate", "verified_empty", "needs_review", "blocked"}:
         status = "blocked"
-    if findings or (result.rows and len(rows) != len(result.rows)):
+    if document_findings or (result.rows and not rows):
         status = "needs_review"
     if not result.rows and status in {"candidate", "verified_empty"}:
         status = "verified_empty" if verified_empty_evidence(result.evidence) and result.evidence.get("page_count") == work.page_count else "needs_review"
     if result.rows and status == "verified_empty":
         status = "needs_review"
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows,
-                raw_rows=deepcopy(result.rows), findings=findings,
+    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(result.rows), member_disagreement=member_disagreement,
+                raw_rows=deepcopy(result.rows), findings=findings, document_findings=document_findings,
                 page_outcomes=deepcopy(result.evidence.get("page_outcomes", [])),
                 status=status, rowset_sha256=digest, legacy_limited=legacy)

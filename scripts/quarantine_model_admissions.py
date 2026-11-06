@@ -19,7 +19,7 @@ if __name__ == "__main__":
 import duckdb
 
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle
-from analyzer.ocr.workers import _publish, load_result
+from analyzer.ocr.workers import _publish, load_result, row_validated_version
 from analyzer.persistence.ownership import database_owner, publication_pointer
 from analyzer.persistence.work_repository import WorkRepository
 from analyzer.sql_fragments import HOUSE_PARSE_SOURCE
@@ -86,9 +86,10 @@ def quarantine(conn, scope: list[dict], baseline: Path, data_dir: Path,
                 WHERE doc_id = ? AND source = 'gemini_ocr'""",
                 [finished, work.generation_id, work.artifact_sha256, work.doc_id]).fetchone()
             runs = conn.execute("""SELECT status, transaction_count, rowset_created_at
-                FROM pdf_parse_runs WHERE doc_id = ? AND parser_version = ?
+                FROM pdf_parse_runs WHERE doc_id = ? AND parser_version IN (?, ?)
                   AND ingestion_generation = ? AND artifact_sha256 = ?""",
-                [work.doc_id, work.extraction_recipe, work.generation_id, work.artifact_sha256]).fetchall()
+                [work.doc_id, work.extraction_recipe, row_validated_version(work.extraction_recipe),
+                 work.generation_id, work.artifact_sha256]).fetchall()
             if changed or not count or runs != [("success", count, finished)]:
                 raise ValueError(f"Scope changed: current rowset no longer matches receipt for {work.doc_id}")
             plans.append((receipt, decision))
@@ -100,7 +101,9 @@ def quarantine(conn, scope: list[dict], baseline: Path, data_dir: Path,
         for receipt, decision in plans:
             doc = decision.work.doc_id
             current_runs = conn.execute("SELECT * FROM pdf_parse_runs parse_run WHERE " + run_filter
-                                       + " AND parser_version <> ?", [[doc], decision.work.extraction_recipe]).fetchall()
+                                       + " AND parser_version NOT IN (?, ?)",
+                                       [[doc], decision.work.extraction_recipe,
+                                        row_validated_version(decision.work.extraction_recipe)]).fetchall()
             prior_runs = conn.execute("SELECT * FROM quarantine_baseline.pdf_parse_runs parse_run WHERE "
                                      + run_filter, [[doc]]).fetchall()
             if sorted(map(repr, current_runs)) != sorted(map(repr, prior_runs)):

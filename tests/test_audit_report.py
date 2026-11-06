@@ -46,7 +46,7 @@ def test_attempt_bundles_preserve_old_evidence(data_dir, monkeypatch):
     monkeypatch.setattr(glm_stage, "manifest_artifact", lambda *a: (Path("source.pdf"), {"pdf_bytes": pdf}))
     monkeypatch.setattr(gemini_ocr_common, "pdf_page_count", lambda *a: 1)
 
-    def render(snapshot, out_dir):
+    def render(snapshot, out_dir, **kwargs):
         assert snapshot.read_bytes() == pdf
         out_dir.mkdir()
         page = out_dir / "page-1.png"
@@ -206,7 +206,7 @@ def test_attempt_bundle_failed_render_does_not_publish(data_dir, monkeypatch):
     monkeypatch.setattr(glm_stage, "manifest_artifact", lambda *a: (Path("source.pdf"), {"pdf_bytes": b"PDF"}))
     monkeypatch.setattr(gemini_ocr_common, "pdf_page_count", lambda *a: 1)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("render failed")
 
     monkeypatch.setattr(audit_sample, "render_pdf_pages", fail)
@@ -236,7 +236,7 @@ def test_attempt_bundle_seal_rejects_changed_payload_before_writes(data_dir, mon
     monkeypatch.setattr(glm_stage, "manifest_artifact", lambda *a: (Path("source.pdf"), {"pdf_bytes": b"PDF"}))
     monkeypatch.setattr(gemini_ocr_common, "pdf_page_count", lambda *a: 2)
 
-    def render(snapshot, out_dir):
+    def render(snapshot, out_dir, **kwargs):
         out_dir.mkdir()
         for number, color in enumerate(("white", "black"), 1):
             (out_dir / f"page-{number}.png").write_bytes(tiny_png(color))
@@ -301,7 +301,7 @@ def test_attempt_bundle_initial_truncated_png_never_published(data_dir, monkeypa
     monkeypatch.setattr(glm_stage, "manifest_artifact", lambda *a: (Path("source.pdf"), {"pdf_bytes": b"PDF"}))
     monkeypatch.setattr(gemini_ocr_common, "pdf_page_count", lambda *a: 1)
 
-    def render(snapshot, out_dir):
+    def render(snapshot, out_dir, **kwargs):
         out_dir.mkdir()
         (out_dir / "page-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 

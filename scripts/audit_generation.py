@@ -611,9 +611,9 @@ def check_source_report_equation(conn: duckdb.DuckDBPyConnection) -> CheckResult
            OR accepted_row_count IS NULL
            OR rejected_row_count IS NULL
            OR outcome = 'parsed'
-          AND NOT (raw_row_count = accepted_row_count
+          AND NOT (raw_row_count = accepted_row_count + rejected_row_count
                    AND accepted_row_count > 0
-                   AND rejected_row_count = 0)
+                   AND rejected_row_count >= 0)
            OR outcome = 'no_txs'
           AND NOT (raw_row_count = 0 AND accepted_row_count = 0
                   AND rejected_row_count = 0)

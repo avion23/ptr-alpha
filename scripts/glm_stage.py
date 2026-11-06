@@ -1075,9 +1075,7 @@ def stage_batch(
     Concurrency caps (finding 11): ``workers`` above MAX_WORKERS (2) raises
     ValueError — the Z.AI subscription allows two concurrent vision
     streams, and an operator override above that is a quota-budget
-    violation, not a tuning knob. Cross-process exclusion is the cron
-    wrapper's single-instance flock (``cron/backlog_ocr.sh`` holds
-    ``data/logs/ocr-backlog-cron/drain.lock``). A per-document publication
+    violation, not a tuning knob. A per-document publication
     lock also protects direct invocations and serializes archive-plus-live
     replacement without holding a lock during inference.
 
@@ -1983,7 +1981,7 @@ def _promote_docs_locked(
             return
 
         if outcome.status == "needs_review":
-            print(f"  [{doc_id}] refused: {outcome.detail}; use the immutable pipeline result review commands", flush=True)
+            print(f"  [{doc_id}] refused: {outcome.detail}", flush=True)
             refused += 1
             return
         if outcome.complete:

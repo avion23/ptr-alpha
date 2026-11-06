@@ -79,12 +79,12 @@ def _stable_row_key(row: pd.Series, columns: list[str]) -> str:
     return json.dumps(fields, sort_keys=True, separators=(",", ":"))
 
 
-def _collapse_refilings(frame: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
+def _collapse_refilings(frame: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     if frame.empty:
         frame = frame.copy()
         frame["filing_count"] = pd.Series(dtype="int64")
         frame["J"] = pd.array([], dtype="Int64")
-        return frame, 0, 0
+        return frame, 0
 
     out = frame.copy().reset_index(drop=True)
     out["transaction_date"] = pd.to_datetime(out["transaction_date"], errors="coerce").dt.normalize()
@@ -128,18 +128,6 @@ def _collapse_refilings(frame: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
         na_position="last",
     )
     episodes = ordered.drop_duplicates(group_columns, keep="first").copy()
-    conflict_count = 0
-    for episode_key, filings in out.groupby("_episode_key", dropna=False, sort=False):
-        states = set(filings["jurisdiction_state"].dropna().astype(str))
-        sectors = set(filings["sic2"].dropna().astype(str))
-        if len(states) > 1 or len(sectors) > 1:
-            conflict_count += 1
-            episode_index = episodes.index[episodes["_episode_key"].eq(episode_key)][0]
-            episodes.at[episode_index, "J"] = pd.NA
-            episodes.at[episode_index, "jurisdiction_state"] = "UNKNOWN"
-            episodes.at[episode_index, "jurisdiction_reason"] = "conflicting_refiling_classification"
-            if len(sectors) > 1:
-                episodes.at[episode_index, "sic2"] = None
     episodes["J"] = pd.array(episodes["J"], dtype="Int64")
     episodes = episodes.sort_values(
         ["transaction_date", "ticker", "direction", "person_id", "issuer_id"],
@@ -148,7 +136,7 @@ def _collapse_refilings(frame: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
     ).drop(
         columns=["_row_id", "_issuer_group", "_episode_key", "_amount_rank", "_stable_tie"]
     )
-    return episodes.reset_index(drop=True), len(out) - len(episodes), conflict_count
+    return episodes.reset_index(drop=True), len(out) - len(episodes)
 
 
 @canonical_decision("canonical_date")
@@ -246,7 +234,7 @@ def load_read_only_jurisdiction_episodes(
         "jurisdiction_state", "jurisdiction_reason", "jurisdiction_source_version", "J",
     ]
     records = pd.DataFrame.from_records(candidates, columns=list(dict.fromkeys(candidate_columns)))
-    episodes, collapsed_refilings, classification_conflicts = _collapse_refilings(records)
+    episodes, collapsed_refilings = _collapse_refilings(records)
     if not episodes.empty:
         episodes["J"] = pd.array(episodes["J"], dtype="Int64")
     priced = price_episodes(db, episodes)
@@ -274,7 +262,6 @@ def load_read_only_jurisdiction_episodes(
         "eligible_source_rows": len(candidates),
         "episodes": len(episodes),
         "refilings_collapsed": collapsed_refilings,
-        "classification_conflict_episodes": classification_conflicts,
         "classification_state_counts": dict(state_counts),
         "classification_reason_counts": dict(classification_reasons),
         "classifier_source_versions": dict(versions),

@@ -213,3 +213,23 @@ def excess_return(
     if not math.isfinite(excess):
         return math.nan, ReturnStatus.MISSING_PRICE
     return excess, ReturnStatus.OK
+
+
+def session_close(
+    closes: dict[tuple[str, int], tuple[float, object, object, object]],
+    ticker: str,
+    session: pd.Timestamp,
+) -> float:
+    """Adjusted close of ``ticker`` on ``session``, NaN unless comparable provenance."""
+    state = closes.get((ticker, session.value))
+    if state is None:
+        return math.nan
+    close, generation_id, status, basis = state
+    if (
+        status != "comparable"
+        or basis != _PRICE_BASIS
+        or generation_id is None
+        or pd.isna(generation_id)
+    ):
+        return math.nan
+    return close

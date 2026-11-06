@@ -143,3 +143,145 @@ def test_replay_admits_stored_results_once_and_never_touches_canonical_documents
     assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='stored'").fetchone() == (1,)
     assert db.conn.execute("SELECT * FROM canonical_transactions WHERE doc_id='canon' ORDER BY source_row_id").fetchall() == before
     assert len(list(snapshots.glob("*.duckdb"))) == published + 1
+
+
+def publish(result, root):
+    return Path(workers._publish(result, str(root / "pipeline")))
+
+
+def withdraw(db, work, root):
+    """Append the needs_review decision a quarantine leaves on a task."""
+    from dataclasses import replace
+
+    result = bundle(work, [row()])
+    receipt, _ = coordinator._register_receipt(db, result, publish(result, root))
+    db.work.finish(receipt, "needs_review", "withdrawn")
+    decision = replace(result, outcome=ExtractionOutcome.NEEDS_REVIEW, rows=[], detail="withdrawn")
+    path = workers._publish(decision, str(root / "pipeline" / "admission-decisions"))
+    db.work.append_admission_decision(receipt, decision, path, "needs_review", {"reason": "quarantine"})
+
+
+def run_normal(db, root, monkeypatch):
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata), ptr_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata)")
+    dispatched = []
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
+    coordinator.run_pipeline(root, [2025], database=db, gemini_workers=1)
+    assert not dispatched
+
+
+CANON = "SELECT source_row_id, source FROM canonical_transactions WHERE doc_id=? ORDER BY 1"
+
+
+def test_a_stored_result_with_fewer_rows_never_changes_a_canonical_document(env, monkeypatch):
+    db, root = env
+    first = register(db, root, "canon")
+    assert ingest(db, bundle(first, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    sibling = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
+    publish(bundle(sibling, [row(), BAD]), root)
+    before = db.conn.execute(CANON, ["canon"]).fetchall()
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute(CANON, ["canon"]).fetchall() == before and len(before) == 2
+
+
+def test_a_stored_verified_empty_result_never_deletes_a_canonical_documents_rows(env, monkeypatch):
+    db, root = env
+    first = register(db, root, "canon")
+    assert ingest(db, bundle(first, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
+    sibling = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
+    empty = ResultBundle(sibling, ExtractionOutcome.VERIFIED_EMPTY, [], None, {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1, "absence_verified": True,
+        "page_outcomes": [{"page_number": 1, "outcome": "verified_nontransaction"}]})
+    publish(empty, root)
+    before = db.conn.execute(CANON, ["canon"]).fetchall()
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute(CANON, ["canon"]).fetchall() == before and len(before) == 2
+
+
+def test_a_stored_result_never_duplicates_a_canonical_house_pdf_document(env):
+    import pandas as pd
+
+    db, root = env
+    work = register(db, root, "local")
+    candidate = normalize_candidate(work, bundle(work, [row()]))
+    local = {**final_ocr_projection(work, candidate["rows"])[0], "source": "house_pdf", "source_row_id": "local:r1"}
+    db.upsert_transactions(pd.DataFrame([local]), source="house_pdf")
+    db.parse_runs.upsert(doc_id="local", year=2025, parser_version="pdftotext", status="success",
+                         engines_attempted="pdftotext", raw_row_count=1, transaction_count=1,
+                         artifact_sha256=work.artifact_sha256, ingestion_generation="g")
+    assert ingest(db, bundle(work, [row(), row(asset="Microsoft (MSFT)")]), root) == "needs_review"
+    assert db.conn.execute(CANON, ["local"]).fetchall() == [("local:r1", "house_pdf")]
+
+
+def test_a_quarantined_document_stays_out_whichever_task_offers_a_result(env):
+    db, root = env
+    first = register(db, root, "q")
+    withdraw(db, first, root)
+    sibling = register(db, root, "q", ExtractionLane.GLM, new_document=False)
+    assert ingest(db, bundle(sibling, [row()]), root) == "needs_review"
+    assert db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='q'").fetchone() == (0,)
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [sibling.task_id]).fetchone()
+    assert "withdrawn" in detail
+
+
+def test_a_normal_run_publishes_one_snapshot_not_one_per_admitted_document(env, monkeypatch):
+    db, root = env
+    for doc in ("a", "b", "c"):
+        publish(bundle(register(db, root, doc), [row()]), root)
+    run_normal(db, root, monkeypatch)
+    assert db.conn.execute("SELECT COUNT(DISTINCT doc_id) FROM canonical_transactions").fetchone() == (3,)
+    assert len(list((root / "congress.duckdb.snapshots").glob("*.duckdb"))) <= 2
+
+
+def test_replay_admits_the_stored_result_with_the_most_admitted_rows(env):
+    db, root = env
+    glm = register(db, root, "d", ExtractionLane.GLM)
+    gemini = register(db, root, "d", ExtractionLane.GEMINI, new_document=False)
+    for work, rows in ((glm, [row(), row(asset="Microsoft (MSFT)")]), (gemini, [row()])):
+        result = bundle(work, rows)
+        receipt, _ = coordinator._register_receipt(db, result, publish(result, root))
+        db.work.finish(receipt, "needs_review", "GLM pixel audit required")
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+    db.conn.execute("UPDATE extraction_work SET updated_at = TIMESTAMP '2026-01-01' WHERE lane = 'glm'")
+    db.conn.execute("UPDATE extraction_work SET updated_at = TIMESTAMP '2026-02-01' WHERE lane = 'gemini'")
+    assert coordinator.run_pipeline(root, [2025], database=db, replay_only=True)["admitted_documents"] == 1
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='d'").fetchone() == (2,)
+
+
+def test_a_model_name_that_disagrees_with_the_index_is_recorded_not_a_reason_to_drop_rows(env):
+    db, root = env
+    work = register(db, root, "m")
+    assert ingest(db, bundle(work, [row(), row(asset="Microsoft (MSFT)")], member="Jane Dooe"), root) == "accepted"
+    assert db.conn.execute("SELECT DISTINCT member FROM canonical_transactions WHERE doc_id='m'").fetchall() == [("Jane Doe",)]
+    detail, = db.conn.execute("SELECT detail FROM extraction_results WHERE task_id=? AND state='accepted'", [work.task_id]).fetchone()
+    assert json.loads(detail)["member_disagreement"] == {"member_read": "Jane Dooe", "filing_index_member": "Jane Doe"}
+
+
+def cell_findings(typed, cells):
+    from analyzer.ocr.normalization import raw_cell_consistency_findings
+
+    return [f["reason"] for f in raw_cell_consistency_findings({**row(**typed), "raw_cells": cells}, 1)]
+
+
+@pytest.mark.parametrize("typed,cells", [
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($15,001-$50,000)"}),
+    ({"amount_raw": "$50,001-$100,000"}, {"Amount": {"C $50,001-$100,000": "X", "D $100,001-$250,000": ""}}),
+    ({"amount_raw": "$100,001-$250,000"}, {"Amount": "X under $100,001-$250,000"}),
+    ({"amount_raw": "$1,001-$15,000"}, {"Amount": "A ($1,001-$15,000) X"}),
+    ({"type": "Purchase"}, {"Type": "PURCHASE: X"}),
+    ({"date": "02/26/25"}, {"Date": {"Date": "02/26/2025"}}),
+])
+def test_annotated_cells_that_agree_with_the_typed_value_produce_no_finding(typed, cells):
+    assert cell_findings(typed, cells) == []
+
+
+@pytest.mark.parametrize("typed,cells,reason", [
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($50,001-$100,000)"}, "source_unreadable_or_ambiguous"),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "C $50,001-$100,000: X"}, "typed_source_mismatch"),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "$15,001-$50,000 or $50,001-$100,000"}, "source_unreadable_or_ambiguous"),
+    ({"type": "Purchase"}, {"Type": "SALE: X"}, "typed_source_mismatch"),
+    ({"date": "02/26/25"}, {"Date": {"Date": "02/27/2025"}}, "typed_source_mismatch"),
+    ({"owner": "(GA)"}, {"Owner": "(GA)"}, "source_unreadable_or_ambiguous"),
+    ({"notif_date": "03/01/25"}, {"Notification Date": "\" (same as above)"}, "source_unreadable_or_ambiguous"),
+])
+def test_cells_that_disagree_or_cannot_be_read_still_produce_a_finding(typed, cells, reason):
+    assert cell_findings(typed, cells) == [reason]

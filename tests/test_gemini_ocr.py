@@ -302,13 +302,14 @@ def test_validation_preserves_repeated_lots_without_source_identity():
     assert "duplicate_collapsed" not in rejections
 
 
-def test_validation_member_mismatch_is_rejected():
+def test_member_reading_disagreement_keeps_rows_under_the_filing_index_member():
     valid, rejections = gemini_ocr_common.validate_transactions(
         "doc-member", "Injected Junk", [_tx()], datetime(2024, 1, 20), "Jane Q. Doe"
     )
 
-    assert valid == []
-    assert rejections["member_mismatch"] == 1
+    assert rejections == {}
+    assert [tx["member"] for tx in valid] == ["Jane Q. Doe"]
+    assert gemini_ocr_common.member_reading_disagrees("Injected Junk", "Jane Q. Doe")
 
 
 def test_call_gemini_empty_stdout_not_cached(monkeypatch, tmp_path):

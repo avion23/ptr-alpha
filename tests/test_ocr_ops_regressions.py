@@ -281,12 +281,13 @@ def test_fresh_response_is_parsed_once(stored, monkeypatch):
 
 
 @pytest.mark.parametrize('left,right', [('John A Smith', 'John B Smith'), ('John Adam Smith', 'John Bruce Smith')])
-def test_identity_mismatch_rejected(left, right):
+def test_identity_mismatch_is_recorded_not_dropped(left, right):
     valid, rejected = common.validate_transactions(
         '1', left, [{'asset': 'Apple', 'type': 'Purchase',
         'date': '01/01/24', 'amount_letter': 'A'}], date(2024, 2, 1), right)
-    assert valid == []
-    assert rejected == {'member_mismatch': 1}
+    assert rejected == {}
+    assert [tx['member'] for tx in valid] == [right]
+    assert common.member_reading_disagrees(left, right)
 
 
 def test_parenthetical_asset_class_is_not_official_ticker():
@@ -559,5 +560,54 @@ def test_empty_mismatched_report_is_not_no_transactions(stored):
     try:
         assert db.conn.execute("SELECT status FROM pdf_parse_runs WHERE parser_version = ?", [common.GEMINI_PARSER_VERSION]).fetchone() is None
         assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mutation", ["replacement", "no_txs", "error"])
+def test_ocr_mutations_preserve_accepted_historical_rows(stored, mutation):
+    from analyzer.ocr import coordinator, workers
+    from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle
+    from analyzer.ocr.normalization import normalize_candidate
+
+    cache_and_insert(stored)
+    path, pdf, _ = stored
+    digest = common.pdf_sha256(pdf)
+    db = Database(path)
+    db.conn.execute("UPDATE house_archive_generations SET promoted_at='2024-02-01'")
+    db.conn.execute("UPDATE transactions SET created_at='2024-02-02'")
+    db.conn.execute("UPDATE pdf_parse_runs SET parsed_at='2024-02-03',rowset_created_at='2024-02-02' WHERE status='success'")
+    with db.canonical_as_of(date(2024, 3, 1)):
+        assert db.get_transactions(2024).ticker.tolist() == ["AAPL"]
+    db.close()
+    # A later admission mutation by a second extraction (written below the coordinator guard).
+    with Database(path) as db:
+        work = coordinator._envelope(dict(archive_year=2024, generation_id='g', doc_id='1', artifact_sha256=digest,
+                                          first_name='Jane', last_name='Doe', filing_date='2024-02-01'),
+                                     path.parent, ExtractionLane.GLM, workers.extraction_recipe(ExtractionLane.GLM))
+        db.work.register(work)
+        work = db.work.claim(work.task_id)
+        output = make_ocr_output(asset="Microsoft (MSFT)")
+        rows = common.parse_gemini_output(output).transactions if mutation == "replacement" else []
+        result = ResultBundle(work, ExtractionOutcome.CANDIDATE, rows, output, {
+            "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
+            "page_outcomes": [{"page_number": 1, "outcome": "transactions"}],
+        })
+        receipt, _ = coordinator._register_receipt(db, result, Path(workers._publish(result, str(path.parent / "pipeline"))))
+        candidate = normalize_candidate(work, result)
+        admission = dict(raw_result_id=receipt["result_id"], work=work.to_dict(),
+                         projection=ops.final_ocr_projection(work, candidate["rows"]),
+                         normalization_recipe=candidate["normalization_recipe"], raw_row_count=len(rows),
+                         dropped_rows={}, cleared_notification_claims=0, member_disagreement=None)
+        ops.insert_transactions_outcome(
+            '1', 2024, 'Jane Doe', candidate["rows"], conn=db.conn, receipt=receipt, admission=admission,
+            raw_count=len(rows) or int(mutation == "error"), parser_version="row-validated-v1:test",
+            artifact_sha256=digest, ingestion_generation='g', checkpoint=False)
+    db = Database(path)
+    try:
+        with db.canonical_as_of(date(2024, 3, 1)):
+            assert db.get_transactions(2024).ticker.tolist() == ["AAPL"]
+        assert db.conn.execute("SELECT ticker FROM transactions WHERE created_at='2024-02-02'").fetchall() == [('AAPL',)] \
+            or db.conn.execute("SELECT COUNT(*) FROM transaction_versions WHERE created_at='2024-02-02'").fetchone()[0] == 1
     finally:
         db.close()

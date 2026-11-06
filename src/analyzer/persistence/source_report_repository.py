@@ -362,12 +362,13 @@ class SourceReportRepository:
         parsed = reports_df["outcome"].eq(SourceReportOutcome.PARSED.value)
         invalid_parsed_counts = parsed & (
             numeric_counts["accepted_row_count"].le(0)
-            | numeric_counts["rejected_row_count"].ne(0)
-            | numeric_counts["raw_row_count"].ne(numeric_counts["accepted_row_count"])
+            | numeric_counts["rejected_row_count"].lt(0)
+            | numeric_counts["raw_row_count"].ne(
+                numeric_counts["accepted_row_count"] + numeric_counts["rejected_row_count"])
         )
         if invalid_parsed_counts.any():
             raise ValueError(
-                "parsed reports require accepted>0, rejected=0, and raw=accepted"
+                "parsed reports require accepted>0, rejected>=0, and raw=accepted+rejected"
             )
         parsed_hash_invalid = parsed & (
             reports_df["artifact_sha256"].isna()

@@ -77,6 +77,51 @@ def normalize_amount(value):
     return result
 
 
+_AMOUNT_TOKEN = re.compile(
+    r"\$?\d[\d,]*(?:\.\d{1,2})?\s*(?:-|to)\s*\$?\d[\d,]*(?:\.\d{1,2})?"
+    r"|(?:over|greater than|>)\s*\$?\d[\d,]*(?:\.\d{1,2})?", re.I)
+_AMOUNT_ANNOTATION_WORDS = {"x", "under", "amount", *"abcdefghijk"}
+
+
+def annotated_amount(value):
+    """normalize_amount, also reading one dollar range wrapped in a band letter or X mark.
+
+    "B ($15,001-$50,000)", "A ($1,001-$15,000) X", "X under $100,001-$250,000".
+    Several ranges, other words, or a band letter that contradicts the range stay unknown.
+    """
+    from analyzer.ocr.common import AMOUNT_MIDPOINTS
+
+    amount = normalize_amount(value)
+    if amount["amount_kind"] != "unknown" or not isinstance(value, str):
+        return amount
+    text = value.replace("–", "-").replace("—", "-")
+    tokens = _AMOUNT_TOKEN.findall(text)
+    if len(tokens) != 1:
+        return amount
+    words = re.findall(r"\w+", _AMOUNT_TOKEN.sub(" ", text).lower())
+    letters = [word for word in words if len(word) == 1 and word != "x"]
+    if not set(words) <= _AMOUNT_ANNOTATION_WORDS or len(letters) > 1:
+        return amount
+    claim = normalize_amount(tokens[0])
+    if letters:
+        letter_midpoint = AMOUNT_MIDPOINTS.get(letters[0].upper())
+        lower = Decimal(claim["amount_lower"]) if claim["amount_lower"] is not None else None
+        upper = Decimal(claim["amount_upper"]) if claim["amount_upper"] is not None else None
+        if (letter_midpoint is None or lower is None or lower > letter_midpoint
+                or upper is not None and letter_midpoint > upper):
+            return amount
+    return claim
+
+
+def annotated_type(value, normalize):
+    """A transaction type, also read through a check mark: "PURCHASE: X"."""
+    claim = normalize(value)
+    if claim is not None or not isinstance(value, str):
+        return claim
+    unmarked = re.sub(r"(?<!\w)(?:x|✓|✔|☑)(?!\w)|[:\[\]()]", " ", value, flags=re.I)
+    return normalize(" ".join(unmarked.split()))
+
+
 def raw_cell_consistency_findings(row, occurrence):
     """Negative internal check only: model raw_cells cannot verify source fidelity.
 
@@ -93,7 +138,7 @@ def raw_cell_consistency_findings(row, occurrence):
         return []  # Schema validation owns missing/malformed raw_cells.
 
     def amount_claim(value):
-        amount = normalize_amount(value)
+        amount = annotated_amount(value)
         if amount["amount_kind"] == "unknown":
             return None
         return (amount["amount_kind"], amount.get("amount_letter"),
@@ -112,7 +157,7 @@ def raw_cell_consistency_findings(row, occurrence):
         "amount_raw": _tx_amount(row),
     }
     parsers = {"transaction_date": _strict_date, "notification_date": _strict_date,
-               "type": _normalize_tx_type, "owner": owner_claim,
+               "type": lambda value: annotated_type(value, _normalize_tx_type), "owner": owner_claim,
                "amount_raw": amount_claim}
     headings = {
         "transaction_date": {"date", "transactiondate", "txdate", "dateoftransaction"},
@@ -167,7 +212,7 @@ def raw_cell_consistency_findings(row, occurrence):
             return "type", header.title()
         if header in {"sp", "jt", "dc"}:
             return "owner", header.upper()
-        if normalize_amount(key)["amount_kind"] in {"range", "open"}:
+        if annotated_amount(key)["amount_kind"] in {"range", "open"}:
             return "amount_raw", key
         return None, None
 
@@ -270,6 +315,11 @@ def raw_cell_consistency_findings(row, occurrence):
                     refuse_unknown(exact_field, child_source_key, child_value)
                 else:
                     compare(exact_field, child_source_key, child_value)
+                handled = True
+                continue
+            if (exact_field is not None and heading_fields.get(child_normalized) == exact_field
+                    and not isinstance(child_value, (dict, list))):
+                compare(exact_field, child_source_key, child_value)  # {"Date": {"Date": "..."}}
                 handled = True
                 continue
             if exact_field in top_level_checkboxes:
@@ -416,6 +466,9 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
     rows, findings = normalize_rows(work.doc_id, member, result.rows, work.filing_date,
                                     work.member, work.artifact_sha256)
     document_findings = {}
+    from analyzer.ocr.common import member_reading_disagrees
+    member_disagreement = (dict(member_read=member, filing_index_member=work.member)
+                           if member_reading_disagrees(member, work.member) else None)
     if not complete_page_evidence(result.evidence, work.page_count):
         document_findings["invalid_page_evidence"] = 1
     else:
@@ -443,7 +496,7 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
     if result.rows and status == "verified_empty":
         status = "needs_review"
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(result.rows),
+    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(result.rows), member_disagreement=member_disagreement,
                 raw_rows=deepcopy(result.rows), findings=findings, document_findings=document_findings,
                 page_outcomes=deepcopy(result.evidence.get("page_outcomes", [])),
                 status=status, rowset_sha256=digest, legacy_limited=legacy)

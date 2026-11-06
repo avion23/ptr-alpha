@@ -102,6 +102,8 @@ excess return = (stock_exit / stock_entry - 1)
 
 Q1 is used to estimate and test member informedness. Q2 is a separate measure of what a follower might have experienced after public disclosure; it is not used by the current member score or `member-score-eval`, and it is not a complete realized-portfolio return. A price label is complete only when both stock and SPY have the required endpoints. Missing or immature windows stay missing rather than becoming zero or shortened returns.
 
+An explicitly evidenced terminal event may use the security's actual final trading session, with SPY on that same session. Such an outcome is usable only after both its exit and the evidence's public availability date; stale price tails alone are not terminal evidence. This path is programmatic only until a caller supplies that evidence.
+
 The existing `backtest` command is a separate public-time evaluation of the retained consensus recommendation path. It enters on the next NYSE session and evaluates the requested `--horizon`; do not interpret it as a test of the member-score model.
 
 ### What is mathematically solid

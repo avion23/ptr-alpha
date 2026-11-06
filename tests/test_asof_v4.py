@@ -181,7 +181,7 @@ def test_phantom_purge_archives_deleted_row_and_acceptance(tmp_path):
         db.close()
 
 
-def test_initialization_migration_preserves_old_values(tmp_path):
+def test_initialization_preserves_legacy_values_in_current_and_historical_views(tmp_path):
     path = tmp_path / "db.duckdb"
     db = Database(path)
     seed(db, accepted="2026-08-04")
@@ -192,7 +192,7 @@ def test_initialization_migration_preserves_old_values(tmp_path):
         with db.canonical_as_of(date(2026, 9, 21)):
             assert db.conn.execute("SELECT owner_code,amount_raw FROM canonical_transactions").fetchall() == [(None, None)]
         with db.canonical_as_of(date.today()):
-            assert db.conn.execute("SELECT owner_code,amount_raw FROM canonical_transactions").fetchall() == [("", "")]
+            assert db.conn.execute("SELECT owner_code,amount_raw FROM canonical_transactions").fetchall() == [(None, None)]
     finally:
         db.close()
 

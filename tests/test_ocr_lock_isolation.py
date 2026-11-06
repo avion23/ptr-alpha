@@ -143,11 +143,15 @@ def test_late_superseded_bundle_replays_without_poisoning_current_attempt(scope)
             assert db.conn.execute("SELECT state, finished_at IS NOT NULL FROM extraction_results WHERE attempt_id = ?", [attempt_a.attempt_id]).fetchall() == [("superseded", True)]
 
 
-def test_rolling_local_and_provider_lanes_share_one_owner(scope, monkeypatch):
+@pytest.mark.parametrize("initially_published", [False, True])
+def test_rolling_local_and_provider_lanes_share_one_owner(scope, monkeypatch, initially_published):
     root, digest = scope
     with Database(root / "congress.duckdb") as db:
         for priority, doc in enumerate(("d", "c", "b", "a"), 1):
             db.work.register(bound_work(root, digest, doc), priority=priority * 100)
+        if initially_published:
+            db.publish_snapshot()
+    before = publication_state(root / "congress.duckdb")
     owner_thread = threading.get_ident()
     writer_opens = []
     real_init = Database.__init__
@@ -175,7 +179,9 @@ def test_rolling_local_and_provider_lanes_share_one_owner(scope, monkeypatch):
     def extract(work, spool):
         assert threading.get_ident() != owner_thread
         state = publication_state(root / "congress.duckdb")
-        assert state["owner_active"] and state["published"]
+        assert state["owner_active"]
+        assert state["published"] == initially_published
+        assert state.get("version") == before.get("version")
         assert set(work.to_dict()).isdisjoint({"db", "db_path", "connection"})
         with call_lock:
             calls.append((work.lane, work.doc_id))
@@ -211,6 +217,7 @@ def test_rolling_local_and_provider_lanes_share_one_owner(scope, monkeypatch):
     assert summary["work"]["by_state"]["retry_wait"] == 1
     assert summary["work"]["by_state"]["pending"] == 1
     assert summary["publication"]["published"]
+    assert summary["publication"]["version"] != before.get("version")
     assert not publication_state(root / "congress.duckdb")["owner_active"]
     with Database(root / "congress.duckdb", read_only=True) as reader:
         assert reader.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)

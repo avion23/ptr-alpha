@@ -70,7 +70,8 @@ def test_mixed_dates_survive(dates):
     assert result.disclosure_date.eq(pd.Timestamp("2021-01-02")).all()
 
 
-def test_completed_pdf_checkpoint_precedes_stalled_batch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_batch_publishes_once_on_success_and_preserves_rows_on_failure(tmp_path, monkeypatch, interrupted):
     from analyzer.ocr import common, coordinator, workers
     from analyzer.ocr.contracts import ExtractionOutcome, ResultBundle
 
@@ -87,31 +88,45 @@ def test_completed_pdf_checkpoint_precedes_stalled_batch(tmp_path, monkeypatch):
         db.conn.execute("INSERT INTO house_pdf_artifacts (archive_year, generation_id, doc_id, artifact_sha256) VALUES (2021, 'g', ?, ?)", [doc, digest])
     monkeypatch.setattr(common, "pdf_page_count", lambda _: 1)
     monkeypatch.setattr(coordinator, "ProcessPoolExecutor", lambda slots, **kwargs: ThreadPoolExecutor(slots))
-    checkpoint = threading.Event()
+    admitted = threading.Event()
+    ingest = coordinator._ingest_registered
+    publications = []
     publish = db.publish_snapshot
+
+    def ingested(database, result, *args, **kwargs):
+        state = ingest(database, result, *args, **kwargs)
+        if result.work.doc_id == "fast":
+            admitted.set()
+        return state
 
     def published():
         state = publish()
-        if db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='fast'").fetchone()[0] == 1:
-            checkpoint.set()
+        publications.append(state)
         return state
 
+    monkeypatch.setattr(coordinator, "_ingest_registered", ingested)
     monkeypatch.setattr(db, "publish_snapshot", published)
 
     def worker(work, spool):
         if work.doc_id == "slow":
-            assert checkpoint.wait(10), "completed rowset was not checkpointed while another worker stalled"
-            raise RuntimeError("interrupted batch")
+            assert admitted.wait(10), "fast rowset was not admitted while another worker stalled"
+            assert not publications, "batch published before its last worker finished"
+            if interrupted:
+                raise RuntimeError("interrupted batch")
         return workers._publish(ResultBundle(work, ExtractionOutcome.CANDIDATE, [_tx()],
             evidence={"artifact_verified": True, "engines": ["pdftotext"]}), spool)
 
     monkeypatch.setattr(workers, "extract_document", worker)
     try:
-        with pytest.raises(RuntimeError, match="interrupted batch"):
-            coordinator.run_pipeline(tmp_path, [2021], database=db, local_workers=2, publish_every=1)
+        if interrupted:
+            with pytest.raises(RuntimeError, match="interrupted batch"):
+                coordinator.run_pipeline(tmp_path, [2021], database=db, local_workers=2)
+        else:
+            coordinator.run_pipeline(tmp_path, [2021], database=db, local_workers=2)
+        assert len(publications) == (0 if interrupted else 1)
         assert len(db.get_transactions_for_doc("fast")) == 1
         assert db.conn.execute("SELECT status FROM pdf_parse_runs WHERE doc_id='fast'").fetchone() == ("success",)
-        assert db.work.status()["by_state"] == {"accepted": 1, "running": 1}
+        assert db.work.status()["by_state"] == ({"accepted": 1, "running": 1} if interrupted else {"accepted": 2})
     finally:
         source.close()
         db.close()

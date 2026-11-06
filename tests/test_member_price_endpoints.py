@@ -296,9 +296,11 @@ def test_terminal_q1_waits_for_public_evidence_availability(
         assert matured_units(missing_date, pd.Timestamp("2024-03-01")).empty
         assert episode_counts(missing_date, pd.Timestamp("2024-03-01"))["not_matured"] == 1
 
-        unknown_availability = result.drop(columns="q1_outcome_available_date")
-        assert matured_units(unknown_availability, pd.Timestamp("2024-03-01")).empty
-        assert episode_counts(unknown_availability, pd.Timestamp("2024-03-01"))["not_matured"] == 1
+        missing_column = result.drop(columns="q1_outcome_available_date")
+        with pytest.raises(KeyError, match="q1_outcome_available_date"):
+            matured_units(missing_column, pd.Timestamp("2024-03-01"))
+        with pytest.raises(KeyError, match="q1_outcome_available_date"):
+            episode_counts(missing_column, pd.Timestamp("2024-03-01"))
     finally:
         conn.close()
 

@@ -235,29 +235,10 @@ def add_returns(
     return out
 
 
-def _q1_outcome_available_dates(episodes: pd.DataFrame) -> pd.Series:
-    """Return Q1 availability; a terminal outcome without evidence timing is unknown."""
-    if "q1_outcome_available_date" in episodes:
-        return pd.to_datetime(episodes["q1_outcome_available_date"], errors="coerce")
-
-    # Older synthetic/nonterminal episode tables predate explicit availability;
-    # their fixed Q1 endpoint is the availability date. Never apply that rule to
-    # a row identified as terminal, or whose terminal flag is unknown.
-    exits = pd.to_datetime(episodes["q1_exit"], errors="coerce")
-    terminal = pd.Series(False, index=episodes.index)
-    if "q1_terminal" in episodes:
-        terminal_flag = episodes["q1_terminal"].astype("boolean")
-        terminal |= terminal_flag.fillna(True).astype(bool)
-    for column in (
-        "q1_terminal_kind",
-        "q1_terminal_event_date",
-        "q1_terminal_evidence_available_date",
-        "q1_terminal_source",
-        "q1_terminal_reference",
-    ):
-        if column in episodes:
-            terminal |= pd.to_datetime(episodes[column], errors="coerce").notna()
-    return exits.where(~terminal)
+def _q1_outcomes_matured(episodes: pd.DataFrame, t) -> pd.Series:
+    """Both the selected exit and its evidence must predate decision time."""
+    available = pd.to_datetime(episodes["q1_outcome_available_date"], errors="coerce")
+    return (episodes["q1_exit"] < t) & (available < t)
 
 
 def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
@@ -268,10 +249,9 @@ def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
     calendar quarter of transaction); the mean is the observation y.
     """
     t = pd.Timestamp(t)
-    available = _q1_outcome_available_dates(episodes)
     known = episodes.loc[
         (episodes["disclosure_date"] < t)
-        & (available < t)
+        & _q1_outcomes_matured(episodes, t)
         & (episodes["q1_status"] == ReturnStatus.OK.value)
     ]
     quarters = known.assign(quarter=known["transaction_date"].dt.to_period("Q"))
@@ -429,7 +409,7 @@ def episode_counts(episodes: pd.DataFrame, t) -> dict[str, int]:
     """Why episodes do not count at decision time ``t`` (mutually exclusive)."""
     t = pd.Timestamp(t)
     disclosed = episodes["disclosure_date"] < t
-    matured = _q1_outcome_available_dates(episodes) < t
+    matured = _q1_outcomes_matured(episodes, t)
     status = episodes["q1_status"]
     ok = status == ReturnStatus.OK.value
     window = disclosed & matured

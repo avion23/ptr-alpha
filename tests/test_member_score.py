@@ -20,6 +20,7 @@ from analyzer.member_names import MemberResolver
 from analyzer.member_score import (
     active_purchases,
     build_episodes,
+    episode_counts,
     estimate_hyperparameters,
     matured_units,
     member_posteriors,
@@ -52,6 +53,7 @@ def simulate(n_persons=600, tau=2.0, noise=17.0, seed=0, theta=None):
                     "disclosure_date": tx + pd.Timedelta(days=30),
                     "q1": th + rng.normal(0.0, noise),
                     "q1_exit": tx + pd.Timedelta(days=90),
+                    "q1_outcome_available_date": tx + pd.Timedelta(days=90),
                     "q1_status": ReturnStatus.OK.value,
                     "q1_entry_close": 100.0,
                 }
@@ -109,6 +111,7 @@ def test_changes_at_or_after_t_leave_scores_unchanged():
     extra = changed.iloc[:5].copy()
     extra["disclosure_date"] = t
     extra["q1_exit"] = t - pd.Timedelta(days=1)
+    extra["q1_outcome_available_date"] = t - pd.Timedelta(days=1)
     extra["q1"] = 500.0
     changed = pd.concat([changed, extra], ignore_index=True)
 
@@ -158,6 +161,7 @@ def test_same_quarter_purchases_of_one_ticker_are_one_unit():
             "disclosure_date": days + pd.Timedelta(days=10),
             "q1": np.arange(10, dtype=float),
             "q1_exit": days + pd.Timedelta(days=90),
+            "q1_outcome_available_date": days + pd.Timedelta(days=90),
             "q1_status": ReturnStatus.OK.value,
         }
     )
@@ -165,6 +169,41 @@ def test_same_quarter_purchases_of_one_ticker_are_one_unit():
     assert len(units) == 1
     assert units.loc[0, "n_episodes"] == 10
     assert units.loc[0, "y"] == pytest.approx(4.5)
+
+
+def test_maturity_requires_exit_and_outcome_availability_strictly_before_t():
+    t = pd.Timestamp("2024-02-15")
+    episodes = pd.DataFrame(
+        {
+            "person_id": ["future_exit", "future_availability", "exit_on_t", "matured"],
+            "ticker": ["A", "B", "C", "D"],
+            "transaction_date": pd.to_datetime(["2024-01-01"] * 4),
+            "disclosure_date": pd.to_datetime(["2024-01-02"] * 4),
+            "q1": [1.0, 2.0, 3.0, 4.0],
+            "q1_exit": pd.to_datetime(
+                ["2024-03-01", "2024-02-01", "2024-02-15", "2024-02-01"]
+            ),
+            "q1_outcome_available_date": pd.to_datetime(
+                ["2024-02-01", "2024-02-20", "2024-02-01", "2024-02-14"]
+            ),
+            "q1_status": ReturnStatus.OK.value,
+        }
+    )
+
+    units = matured_units(episodes, t)
+    assert units["person_id"].tolist() == ["matured"]
+    assert episode_counts(episodes, t)["not_matured"] == 3
+    assert episode_counts(episodes, t)["usable"] == 1
+
+
+def test_missing_outcome_availability_column_fails_visibly():
+    episodes, _ = simulate(n_persons=2, seed=7)
+    episodes = episodes.drop(columns="q1_outcome_available_date")
+
+    with pytest.raises(KeyError, match="q1_outcome_available_date"):
+        matured_units(episodes, pd.Timestamp("2030-01-01"))
+    with pytest.raises(KeyError, match="q1_outcome_available_date"):
+        episode_counts(episodes, pd.Timestamp("2030-01-01"))
 
 
 def _prices(rows):
@@ -289,6 +328,7 @@ def test_monthly_model_is_estimated_at_month_start_not_from_the_whole_month():
     late_filed["ticker"] = "LATE" + late_filed.index.astype(str)
     late_filed["transaction_date"] = pd.Timestamp("2017-06-01")
     late_filed["q1_exit"] = pd.Timestamp("2017-08-30")
+    late_filed["q1_outcome_available_date"] = pd.Timestamp("2017-08-30")
     late_filed["disclosure_date"] = pd.Timestamp("2018-02-10")  # mid-month, before the Feb trades
     late_filed["q1"] = 1000.0
     both = pd.concat([episodes, late_filed], ignore_index=True)
@@ -312,7 +352,11 @@ def test_persistence_scores_units_at_their_transaction_date():
     one = episodes.loc[episodes["person_id"] == "P0000"].sort_values("transaction_date")
     new_tx = one["transaction_date"].iloc[6]
     scored = score_trades(episodes, pd.Series([new_tx], index=[one.index[6]]))
-    expected = ((one["disclosure_date"] < new_tx) & (one["q1_exit"] < new_tx)).sum()
+    expected = (
+        (one["disclosure_date"] < new_tx)
+        & (one["q1_exit"] < new_tx)
+        & (one["q1_outcome_available_date"] < new_tx)
+    ).sum()
     assert scored["n_units"].iloc[0] == expected
 
 

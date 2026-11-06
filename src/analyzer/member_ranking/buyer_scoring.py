@@ -233,9 +233,16 @@ def get_consensus_ticker_purchases(
 
 
 def prepare_consensus_purchases(
-    transactions_df: pd.DataFrame, *, include_below_floor: bool = False
+    transactions_df: pd.DataFrame,
+    *,
+    include_below_floor: bool = False,
+    keep_excluded: bool = False,
 ) -> pd.DataFrame:
-    """Return valid purchase rows with resolver and member identities attached."""
+    """Return valid purchase rows with resolver and member identities attached.
+
+    With ``keep_excluded`` rows without a usable equity ticker or member are
+    returned too, with the cause in ``_exclusion_reason`` (None when usable).
+    """
     required = {"transaction_type", "transaction_date", "disclosure_date"}
     if transactions_df.empty or not required.issubset(transactions_df.columns):
         return transactions_df.iloc[0:0].copy()
@@ -280,6 +287,7 @@ def prepare_consensus_purchases(
         return purchases
 
     resolved_symbols = []
+    exclusion_reasons = []
     canonical_members = []
     # Column-major extraction: same per-row checks as before, without the
     # Series construction cost of iterrows. Missing columns read as None,
@@ -314,15 +322,17 @@ def prepare_consensus_purchases(
         _column("transaction_date"),
         _column("disclosure_date"),
     ):
-        if not equity_transaction_fields(
+        reason = equity_rejection_reason(
             ticker_origin,
             row_source,
             raw_asset_class,
             asset_description,
             raw_asset_description,
             instrument_type,
-        ):
+        )
+        if reason is not None:
             resolved_symbols.append(None)
+            exclusion_reasons.append(reason)
         else:
             ticker = _normalize_ticker_text(ticker_value)
             reference_value = (
@@ -332,12 +342,17 @@ def prepare_consensus_purchases(
             resolution_key = (ticker_value, reference_date)
             resolved = resolve_cache.get(resolution_key, _CACHE_MISS)
             if resolved is _CACHE_MISS:
-                resolved = _resolved_ticker_symbol(ticker_value, reference_date)
+                resolved = _ticker_resolution(ticker_value, reference_date)
                 resolve_cache[resolution_key] = resolved
-            resolved_symbols.append(resolved)
+            resolved_symbols.append(resolved[0])
+            exclusion_reasons.append(resolved[1])
         canonical_members.append(_canonical_member_or_blank(member))
 
     purchases["_resolved_symbol"] = resolved_symbols
+    purchases["_exclusion_reason"] = [
+        reason if reason is not None else (None if member else "blank_member")
+        for reason, member in zip(exclusion_reasons, canonical_members)
+    ]
     legacy_rows = (
         purchases["source"].isin(_LEGACY_SCORING_SOURCES).tolist()
         if "source" in purchases.columns
@@ -354,10 +369,10 @@ def prepare_consensus_purchases(
         member_groups.get(member, member) if resolved is not None else ""
         for member, resolved in zip(canonical_members, resolved_symbols)
     ]
-    return purchases.loc[
-        purchases["_resolved_symbol"].notna()
-        & pd.Series(canonical_members, index=purchases.index).ne("")
-    ].copy()
+    if keep_excluded:
+        return purchases
+    usable = purchases.loc[purchases["_exclusion_reason"].isna()]
+    return usable.drop(columns="_exclusion_reason").copy()
 
 
 def resolve_consensus_ticker(ticker: str, as_of_date: pd.Timestamp) -> str:
@@ -453,19 +468,26 @@ def get_consensus_price_tickers(transactions_df: pd.DataFrame) -> list[str]:
     return sorted(symbols)
 
 
-def _resolved_ticker_symbol(value, trade_date=None) -> str | None:
+def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
+    """(price symbol, None) or (None, why the ticker cannot be used)."""
     normalized = _normalize_ticker_text(value)
-    if normalized is None or not _VALID_TICKER_RE.fullmatch(normalized):
-        return None
+    if normalized is None:
+        return None, "no_ticker"
+    if not _VALID_TICKER_RE.fullmatch(normalized):
+        return None, "malformed_ticker"
     if normalized in _NON_EQUITY_TICKERS:
-        return None
+        return None, "non_equity_ticker"
     resolution = _TICKER_RESOLVER.resolve(normalized, trade_date)
     if resolution.status in _REJECTED_TICKER_STATUSES or resolution.status in {
         "date_required",
         "pre_listing",
     }:
-        return None
-    return resolution.price_symbol
+        return None, f"ticker_{resolution.status}"
+    return resolution.price_symbol, None
+
+
+def _resolved_ticker_symbol(value, trade_date=None) -> str | None:
+    return _ticker_resolution(value, trade_date)[0]
 
 
 def _transaction_date(value):
@@ -477,18 +499,18 @@ def _transaction_date(value):
     return pd.Timestamp(parsed).date()
 
 
-def equity_transaction_fields(
+def equity_rejection_reason(
     ticker_origin, source, raw_asset_class, asset_description,
     raw_asset_description, instrument_type,
-) -> bool:
-    """Scalar core of `_equity_transaction_row` (same checks, same order)."""
+) -> str | None:
+    """Why a row is not an equity purchase (same checks, same order), else None."""
     origin = _normalize_ticker_text(ticker_origin)
     if origin is not None and origin.lower() in _REJECTED_TICKER_ORIGINS:
-        return False
+        return "rejected_ticker_origin"
 
     source_text = _normalize_ticker_text(source)
     if source_text is not None and source_text.lower() not in OFFICIAL_SOURCES:
-        return False
+        return "non_official_source"
 
     description = " ".join(
         str(value)
@@ -505,7 +527,7 @@ def equity_transaction_fields(
         _STOCK_BRACKET_RE.search(description)
         and _ST_CRYPTO_VEHICLE_RE.search(description)
     ):
-        return False
+        return "crypto_vehicle"
     if _UNSUPPORTED_ASSET_RE.search(description):
         # Keep today's [ST] rows eligible when a flattened trailing note adds
         # one of the new markers/tokens, without relaxing any old exclusion.
@@ -513,16 +535,23 @@ def equity_transaction_fields(
             not _STOCK_BRACKET_RE.search(description)
             or _LEGACY_UNSUPPORTED_ASSET_RE.search(description)
         ):
-            return False
+            return "unsupported_asset"
     if extract_instrument_type(description) == "private":
-        return False
+        return "private_asset"
     if _OPTION_BRACKET_RE.search(
         description
     ) and not _STOCK_BRACKET_RE.search(description):
-        return False
+        return "option"
 
     instrument = _normalize_ticker_text(instrument_type)
-    return instrument is None or instrument.lower() not in _NON_EQUITY_INSTRUMENTS
+    if instrument is not None and instrument.lower() in _NON_EQUITY_INSTRUMENTS:
+        return "non_equity_instrument"
+    return None
+
+
+def equity_transaction_fields(*fields) -> bool:
+    """Scalar core of `_equity_transaction_row`."""
+    return equity_rejection_reason(*fields) is None
 
 
 def _equity_transaction_row(row: pd.Series) -> bool:

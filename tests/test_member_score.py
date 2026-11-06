@@ -1,0 +1,422 @@
+"""Behavioural tests for the member score (Q1 informedness) and its evaluation."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analyzer.actors import compute_skill_table
+from analyzer.excess_return import (
+    ReturnStatus,
+    StartRule,
+    endpoint_closes,
+    excess_return,
+    return_window,
+)
+from analyzer.member_names import MemberResolver
+from analyzer.member_score import (
+    active_purchases,
+    build_episodes,
+    estimate_hyperparameters,
+    matured_units,
+    member_posteriors,
+    score_as_of,
+    score_trades,
+    stock_signal,
+    winsor_limits,
+    winsorise,
+)
+from analyzer.member_score_data import load_roster, read_pinned_roster
+from analyzer.member_score_eval import fama_macbeth, persistence_units
+
+QUARTER_STARTS = pd.date_range("2016-01-01", periods=12, freq="QS")
+
+
+def simulate(n_persons=600, tau=2.0, noise=17.0, seed=0, theta=None):
+    """One ticker per person-quarter: Q1 = theta_i + noise; disclosed 30d, exit 90d after trade."""
+    rng = np.random.default_rng(seed)
+    if theta is None:
+        theta = rng.normal(0.0, tau, n_persons)
+    rows = []
+    for i, th in enumerate(theta):
+        for q, start in enumerate(QUARTER_STARTS):
+            tx = start + pd.Timedelta(days=20)
+            rows.append(
+                {
+                    "person_id": f"P{i:04d}",
+                    "ticker": f"T{q}",
+                    "transaction_date": tx,
+                    "disclosure_date": tx + pd.Timedelta(days=30),
+                    "q1": th + rng.normal(0.0, noise),
+                    "q1_exit": tx + pd.Timedelta(days=90),
+                    "q1_status": ReturnStatus.OK.value,
+                    "q1_entry_close": 100.0,
+                }
+            )
+    return pd.DataFrame(rows), np.asarray(theta)
+
+
+def fit(episodes, t="2030-01-01"):
+    units = matured_units(episodes, pd.Timestamp(t))
+    units = winsorise(units, winsor_limits(units))
+    hyper = estimate_hyperparameters(units)
+    return units, hyper
+
+
+def test_hyperparameters_recover_injected_truth():
+    episodes, theta = simulate(tau=2.0)
+    units, hyper = fit(episodes)
+    assert hyper["between_member_variance_detected"]
+    assert hyper["tau2"] ** 0.5 == pytest.approx(2.0, abs=0.8)
+    assert hyper["sigma2"] ** 0.5 == pytest.approx(17.0, rel=0.1)
+    table = member_posteriors(units, hyper)
+    truth = pd.Series(theta, index=[f"P{i:04d}" for i in range(len(theta))])
+    assert np.corrcoef(table["posterior_mean"], truth.loc[table.index])[0, 1] > 0.25
+
+
+def test_no_between_member_variance_is_explicit_and_not_fabricated():
+    rows = []
+    for i in range(5):
+        for q, y in enumerate([-3.0, 3.0, -1.0, 1.0]):  # same values for everyone: MSB = 0
+            rows.append({"person_id": f"P{i}", "ticker": "A", "quarter": q, "y": y, "n_episodes": 1})
+    hyper = estimate_hyperparameters(pd.DataFrame(rows))
+    assert hyper["tau2"] == 0.0
+    assert hyper["between_member_variance_detected"] is False
+    table = member_posteriors(pd.DataFrame(rows), hyper)
+    assert (table["posterior_mean"] == hyper["mu"]).all()
+    assert table["p_informed"].isna().all()
+    assert table["posterior_sd"].isna().all()
+
+
+def test_simulated_zero_tau_gives_small_tau_estimate():
+    episodes, _ = simulate(tau=0.0, seed=3)
+    _, hyper = fit(episodes)
+    assert hyper["tau2"] ** 0.5 < 1.0
+
+
+def test_changes_at_or_after_t_leave_scores_unchanged():
+    episodes, _ = simulate(n_persons=80, seed=1)
+    t = pd.Timestamp("2018-07-01")
+    base, base_hyper, _ = score_as_of(episodes, t)
+
+    changed = episodes.copy()
+    late_outcome = changed["q1_exit"] >= t
+    changed.loc[late_outcome, "q1"] += 1000.0
+    changed.loc[changed["disclosure_date"] >= t, "q1"] = -1000.0
+    extra = changed.iloc[:5].copy()
+    extra["disclosure_date"] = t
+    extra["q1_exit"] = t - pd.Timedelta(days=1)
+    extra["q1"] = 500.0
+    changed = pd.concat([changed, extra], ignore_index=True)
+
+    after, after_hyper, _ = score_as_of(changed, t)
+    pd.testing.assert_frame_equal(base, after)
+    assert base_hyper == after_hyper
+
+    matured = episodes.copy()
+    matured.loc[matured["q1_exit"] < t, "q1"] += 5.0
+    assert not score_as_of(matured, t)[0].equals(base)  # control: matured data does move scores
+
+
+def test_score_trades_ignores_outcomes_that_exit_after_the_decision_date():
+    episodes, _ = simulate(n_persons=80, seed=2)
+    cutoff = pd.Timestamp("2018-07-01")
+    base = score_trades(episodes, episodes["disclosure_date"])
+    changed = episodes.copy()
+    changed.loc[changed["q1_exit"] >= cutoff, "q1"] += 1000.0
+    after = score_trades(changed, changed["disclosure_date"])
+    early = episodes["disclosure_date"] <= cutoff
+    columns = ["posterior_mean", "posterior_sd", "n_units", "score_status"]
+    pd.testing.assert_frame_equal(base.loc[early, columns], after.loc[early, columns])
+    assert (base.loc[~early, "posterior_mean"] != after.loc[~early, "posterior_mean"]).any()
+
+
+def test_one_extreme_unit_ranks_below_many_moderate_units_and_sd_falls_with_n():
+    hyper = {"mu": 0.0, "tau2": 4.0, "sigma2": 289.0, "between_member_variance_detected": True}
+    units = pd.DataFrame(
+        {
+            "person_id": ["one"] + ["many"] * 20 + ["five"] * 5,
+            "y": [30.0] + [5.0] * 20 + [5.0] * 5,
+            "n_episodes": 1,
+        }
+    )
+    table = member_posteriors(units, hyper)
+    assert table.loc["many", "posterior_mean"] > table.loc["one", "posterior_mean"]
+    assert table.loc["many", "posterior_sd"] < table.loc["five", "posterior_sd"] < table.loc["one", "posterior_sd"]
+
+
+def test_same_quarter_purchases_of_one_ticker_are_one_unit():
+    days = pd.date_range("2020-01-06", periods=10, freq="3D")
+    episodes = pd.DataFrame(
+        {
+            "person_id": "P1",
+            "ticker": "AAA",
+            "transaction_date": days,
+            "disclosure_date": days + pd.Timedelta(days=10),
+            "q1": np.arange(10, dtype=float),
+            "q1_exit": days + pd.Timedelta(days=90),
+            "q1_status": ReturnStatus.OK.value,
+        }
+    )
+    units = matured_units(episodes, pd.Timestamp("2021-01-01"))
+    assert len(units) == 1
+    assert units.loc[0, "n_episodes"] == 10
+    assert units.loc[0, "y"] == pytest.approx(4.5)
+
+
+def _prices(rows):
+    return pd.DataFrame(
+        [
+            {
+                "ticker": t, "date": d, "close": c, "price_generation_id": "g1",
+                "comparability_status": "comparable", "price_generation_basis": _basis(),
+            }
+            for t, d, c in rows
+        ]
+    )
+
+
+def _basis():
+    from analyzer.price_source import _PRICE_BASIS
+
+    return _PRICE_BASIS
+
+
+def test_q1_starts_on_transaction_date_and_q2_on_the_session_after_disclosure():
+    saturday, wednesday = pd.Timestamp("2024-01-06"), pd.Timestamp("2024-01-03")
+    assert return_window(wednesday, StartRule.ON_OR_AFTER)[0] == wednesday
+    assert return_window(saturday, StartRule.ON_OR_AFTER)[0] == pd.Timestamp("2024-01-08")
+    assert return_window(wednesday, StartRule.AFTER)[0] == pd.Timestamp("2024-01-04")
+    assert return_window(wednesday, StartRule.AFTER)[1] == pd.Timestamp("2024-04-02")
+
+    prices = _prices(
+        [("AAA", "2024-01-03", 100.0), ("AAA", "2024-01-04", 110.0), ("AAA", "2024-04-02", 121.0),
+         ("SPY", "2024-01-03", 400.0), ("SPY", "2024-01-04", 400.0), ("SPY", "2024-04-02", 420.0)]
+    )
+    needed = {(t, d) for t in ("AAA", "SPY") for d in pd.to_datetime(["2024-01-03", "2024-01-04", "2024-04-02"])}
+    closes = endpoint_closes(prices, needed)
+    q1, status1 = excess_return(closes, "AAA", wednesday, StartRule.ON_OR_AFTER)
+    q2, status2 = excess_return(closes, "AAA", wednesday, StartRule.AFTER)
+    assert status1 is status2 is ReturnStatus.OK
+    assert q1 == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)
+    assert q2 == pytest.approx(((121 / 110 - 1) - (420 / 400 - 1)) * 100)
+
+
+def test_compute_skill_table_uses_the_shared_return_function():
+    prices = _prices(
+        [("AAA", "2024-01-04", 110.0), ("AAA", "2024-04-02", 121.0),
+         ("SPY", "2024-01-04", 400.0), ("SPY", "2024-04-02", 420.0)]
+    )
+    disclosures = pd.DataFrame(
+        {"actor_id": ["congress:a"], "ticker": ["AAA"], "source": ["house_pdf"],
+         "disclosure_date": [pd.Timestamp("2024-01-03")]}
+    )
+    table = compute_skill_table(disclosures, prices, pd.Timestamp("2024-06-01"))
+    expected = ((121 / 110 - 1) - (420 / 400 - 1)) * 100
+    assert table.loc[0, "mean_excess_pct"] == pytest.approx(expected)
+    assert table.loc[0, "n_matured"] == 1
+
+
+def test_episodes_keep_earliest_disclosure_and_count_rows_without_person():
+    roster = [
+        {"id": "A000001", "name": {"first": "Robert", "last": "Smith"},
+         "terms": [{"type": "rep", "start": "2015-01-01", "end": "2030-01-01"}]},
+    ]
+    purchases = pd.DataFrame(
+        {
+            "member": ["Robert Smith", "Robert Smith", "Nobody Known"],
+            "source": ["house_pdf"] * 3,
+            "chamber": ["house", "House", None],
+            "transaction_date": pd.to_datetime(["2020-02-03"] * 3),
+            "disclosure_date": pd.to_datetime(["2020-03-20", "2020-03-01", "2020-03-01"]),
+            "_resolved_symbol": ["AAA"] * 3,
+        }
+    )
+    episodes, excluded = build_episodes(purchases, MemberResolver(roster))
+    assert len(episodes) == 1
+    assert episodes.loc[0, "disclosure_date"] == pd.Timestamp("2020-03-01")
+    assert episodes.loc[0, "n_filings"] == 2
+    assert excluded == {"unmatched_name": 1}
+
+
+def _monthly(slope, seed, months=60, per_month=40, detected=True):
+    rng = np.random.default_rng(seed)
+    frames = []
+    for m in pd.period_range("2016-01", periods=months, freq="M"):
+        x = rng.normal(0.0, 1.0, per_month)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "month": m,
+                    "between_member_variance_detected": detected,
+                    "x": x,
+                    "y": slope * x + rng.normal(0.0, 10.0, per_month),
+                }
+            )
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_fama_macbeth_detects_a_real_effect():
+    result = fama_macbeth(_monthly(1.0, seed=0), "x", standardise=True)
+    assert result["slope"] > 0.5 and result["t"] > 3 and result["ci_low"] > 0
+    assert result["months"] == 60 and result["n"] == 2400
+    assert result["mde"] == pytest.approx(2.8 * result["se"])
+
+
+def test_fama_macbeth_without_effect_is_centred_on_zero():
+    slopes = [fama_macbeth(_monthly(0.0, seed=s), "x", standardise=True)["slope"] for s in range(20)]
+    assert abs(np.mean(slopes)) < 0.15
+
+
+def test_fama_macbeth_skips_months_without_between_member_variance():
+    sample = _monthly(1.0, seed=0)
+    flat = sample["month"] < pd.Period("2017-01", freq="M")
+    sample.loc[flat, "between_member_variance_detected"] = False
+    sample.loc[flat, "x"] = 0.3
+    result = fama_macbeth(sample, "x", standardise=False)
+    assert result["months_without_spread"] == 12 and result["months"] == 48
+
+
+def test_monthly_model_is_estimated_at_month_start_not_from_the_whole_month():
+    episodes, _ = simulate(n_persons=80, seed=4)
+    february = episodes["disclosure_date"].dt.to_period("M") == pd.Period("2018-02", freq="M")
+    assert february.any()
+    late_filed = episodes.iloc[:240].copy()  # three late-filed rows per person-ish
+    late_filed["ticker"] = "LATE" + late_filed.index.astype(str)
+    late_filed["transaction_date"] = pd.Timestamp("2017-06-01")
+    late_filed["q1_exit"] = pd.Timestamp("2017-08-30")
+    late_filed["disclosure_date"] = pd.Timestamp("2018-02-10")  # mid-month, before the Feb trades
+    late_filed["q1"] = 1000.0
+    both = pd.concat([episodes, late_filed], ignore_index=True)
+    decided = episodes["disclosure_date"]
+    clean = score_trades(episodes, decided)
+    injected = score_trades(both, decided)
+    model = ["hyper_mu", "hyper_tau2", "hyper_sigma2", "winsor_low", "winsor_high"]
+    pd.testing.assert_frame_equal(clean.loc[february, model], injected.loc[february, model])
+    # control: it is the posterior of the Feb trades that sees data disclosed before them,
+    # and the model of the following month that refreshes with it
+    assert (clean.loc[february, "posterior_mean"] != injected.loc[february, "posterior_mean"]).any()
+    march_or_later = episodes["disclosure_date"] >= pd.Timestamp("2018-03-01")
+    assert (clean.loc[march_or_later, "hyper_mu"] != injected.loc[march_or_later, "hyper_mu"]).any()
+
+
+def test_persistence_scores_units_at_their_transaction_date():
+    episodes, _ = simulate(n_persons=80, seed=5)
+    units = persistence_units(episodes)
+    assert units["month"].min() >= pd.Period("2016-01", freq="M")
+    # a same-person earlier unit whose window ends after the new transaction is not in its score
+    one = episodes.loc[episodes["person_id"] == "P0000"].sort_values("transaction_date")
+    new_tx = one["transaction_date"].iloc[6]
+    scored = score_trades(episodes, pd.Series([new_tx], index=[one.index[6]]))
+    expected = ((one["disclosure_date"] < new_tx) & (one["q1_exit"] < new_tx)).sum()
+    assert scored["n_units"].iloc[0] == expected
+
+
+def test_score_as_of_without_matured_units_says_so():
+    episodes, _ = simulate(n_persons=5, seed=6)
+    with pytest.raises(ValueError, match="no matured units"):
+        score_as_of(episodes, pd.Timestamp("2012-01-01"))
+
+
+def test_non_finite_units_are_rejected():
+    units = pd.DataFrame({"person_id": ["a", "a", "b", "b"], "y": [1.0, np.nan, 2.0, 3.0], "n_episodes": 1})
+    with pytest.raises(ValueError, match="non-finite"):
+        estimate_hyperparameters(units)
+
+
+def test_stock_signal_adds_buyer_edges_and_ignores_repeats_and_unscored_members():
+    hyper = {"mu": -0.5, "tau2": 4.0, "sigma2": 100.0, "between_member_variance_detected": True}
+    table = pd.DataFrame(
+        {"posterior_mean": [1.5, 0.5, -0.5], "posterior_sd": [1.0, 2.0, 1.5]}, index=["a", "b", "c"]
+    )
+    purchases = pd.DataFrame(
+        {
+            "person_id": ["a", "a", "b", "z", "c", "a"],
+            "ticker": ["X", "X", "X", "X", "Y", "Y"],
+            "q1_entry_close": [10.0, 20.0, 30.0, 50.0, 8.0, 12.0],
+        }
+    )
+    signal = stock_signal(purchases, table, hyper)
+    x = signal.loc["X"]
+    assert x["edge"] == pytest.approx((1.5 + 0.5) + (0.5 + 0.5))  # a once, b; z unscored adds 0
+    assert x["edge_sd"] == pytest.approx(np.sqrt(1.0**2 + 2.0**2))
+    assert (x["n_scored"], x["n_unscored"]) == (2, 1)
+    assert x["p_above_baseline"] == pytest.approx(
+        0.5 * (1 + math.erf(x["edge"] / np.sqrt(100.0 + x["edge_sd"] ** 2) / math.sqrt(2)))
+    )
+    assert signal.loc["Y", "edge"] == pytest.approx(2.0 + 0.0)  # a: +2.0, c at the baseline: 0
+    assert x["entry_ref"] == pytest.approx(np.mean([15.0, 30.0, 50.0]))
+    assert list(signal.index) == ["X", "Y"]
+
+
+def test_stock_signal_has_no_edge_when_members_cannot_be_told_apart():
+    hyper = {"mu": 1.0, "tau2": 0.0, "sigma2": 100.0, "between_member_variance_detected": False}
+    table = pd.DataFrame({"posterior_mean": [1.0], "posterior_sd": [np.nan]}, index=["a"])
+    purchases = pd.DataFrame({"person_id": ["a"], "ticker": ["X"], "q1_entry_close": [1.0]})
+    assert (stock_signal(purchases, table, hyper)["edge"] == 0).all()
+
+
+def test_purchase_is_active_from_disclosure_through_transaction_plus_90_days():
+    tx = pd.Timestamp("2026-01-02")
+    episodes = pd.DataFrame({"transaction_date": [tx], "disclosure_date": [tx + pd.Timedelta(days=20)]})
+    assert active_purchases(episodes, tx + pd.Timedelta(days=19)).empty
+    assert len(active_purchases(episodes, tx + pd.Timedelta(days=20))) == 1
+    assert len(active_purchases(episodes, tx + pd.Timedelta(days=90))) == 1
+    assert active_purchases(episodes, tx + pd.Timedelta(days=91)).empty
+
+
+def test_packaged_roster_is_hash_pinned(tmp_path):
+    people, label = load_roster()
+    assert people and "revision" in label
+    roster = tmp_path / "roster.json"
+    roster.write_text("[]")
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text('{"roster_sha256": "0", "revision": "abc"}')
+    with pytest.raises(ValueError, match="hash mismatch"):
+        read_pinned_roster(roster, provenance)
+
+
+def test_cli_explains_a_date_without_matured_units(monkeypatch):
+    from typer.testing import CliRunner
+
+    from analyzer import cli
+
+    episodes, _ = simulate(n_persons=5, seed=7)
+
+    class Db:
+        def close(self):
+            pass
+
+    funnel = {"purchase_rows": 0, "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
+              "no_person_id_by_reason": {}, "eligible_rows": 0, "episodes": 0, "excluded_by_reason": {}}
+    monkeypatch.setattr(cli, "_load_member_score_inputs", lambda *a: (episodes, {}, funnel, "snap", "roster", Db()))
+    result = CliRunner().invoke(cli.app, ["member-score", "--as-of", "2012-01-01"])
+    assert result.exit_code == 1
+    assert "no matured units" in result.output and "Traceback" not in result.output
+
+
+def test_purchase_preparation_reports_why_a_row_is_unusable():
+    from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
+
+    day = pd.Timestamp("2022-03-01")
+    rows = pd.DataFrame(
+        {
+            "transaction_type": "Purchase",
+            "source": "house_pdf",
+            "transaction_date": day,
+            "disclosure_date": day + pd.Timedelta(days=10),
+            "member": ["Robert Smith", "Robert Smith", "Robert Smith", "Robert Smith", None],
+            "ticker": ["AAPL", "BOND", None, "AAPL", "AAPL"],
+            "instrument_type": [None, None, None, "Option", None],
+            "amount_midpoint": 50000.0,
+        }
+    )
+    kept = prepare_consensus_purchases(rows, keep_excluded=True)
+    reasons = kept["_exclusion_reason"]
+    assert reasons.isna().tolist() == [True, False, False, False, False]
+    assert reasons.iloc[1:].tolist() == ["non_equity_ticker", "no_ticker", "non_equity_instrument", "blank_member"]
+    assert len(prepare_consensus_purchases(rows)) == 1

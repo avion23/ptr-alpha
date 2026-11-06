@@ -1,6 +1,6 @@
 # PTR Alpha
 
-PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. Its research recommendation signal sums the posterior edges of members with active purchases. It is not a claim that any member used inside information or that a recommendation will be profitable.
+PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. `recommend` defaults to summing posterior member edges and also exposes two positive-only legacy ranking rules. These are research signals, not claims that any member used inside information or that a recommendation will be profitable.
 
 ## What the project is for
 
@@ -65,17 +65,21 @@ Capitol Trades is useful for **reconciliation**, but `fetch-capitol` does not wr
 
 The model partially pools each member's matured Q1 observations under a normal-normal prior. A unit is a member/ticker/calendar-quarter group; its episodes must have been disclosed and their Q1 outcome windows must have closed before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the amount of history. This is a statistical estimate, not a causal finding that the member trades on inside information.
 
-For `recommend --as-of t`, a purchase is active when it was disclosed by `t` and `t` is no later than 90 days after its transaction date. The stock edge is
+For `recommend --as-of t --rule summed-edge`, a purchase is active when it was disclosed by `t` and `t` is no later than 90 days after its transaction date. This is the default rule. The stock edge is
 
 ```text
 edge = A (m - mu)
 ```
 
-where `A` marks active member-stock purchases and `m` is the member posterior mean. `recommend` ranks by this summed edge and reports uncertainty plus entry/current price references. The price references are informational; the entry-price rule is undecided. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
+where `A` marks active member-stock purchases and `m` is the member posterior mean. The summed-edge rule ranks by this edge and reports uncertainty plus entry/current price references. The price references are informational; the entry-price rule is undecided. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
+
+`recommend` also accepts `--rule oldtool-july` and `--rule oldtool-august`. Each reconstructs its corresponding historical member-track-record ranking with at least three distinct buyers in a 28-day public-disclosure window, positive scores only, and a top-20 cap. The two variants retain their different training windows. The port uses Bioguide identity and current purchase eligibility; its output prints those adaptations and the legacy label convention. The July port applies a positive-only filter even though that filter was absent from its original version.
+
+Legacy ranking labels start at the first close **on or after disclosure**. That is neither Q1 (the member's own purchase, starting on or after transaction date) nor Q2 (a hypothetical follower, starting strictly after disclosure). The legacy buyer-history average is not a summed posterior edge or a profit forecast.
 
 ### Retained legacy analysis
 
-`analyze --mode ranks` and `analyze --mode tickers` remain available in the current CLI. They are separate legacy analyses, not aliases for `member-score` or the Bayesian `recommend` signal. The historical old-tool ranking rule has not yet been ported into `recommend`; keep `analyze` and its old ranking paths until the `recommend_oldtool_rule` work item is completed and verified. Both the July and August old-list variants must be preserved during that work because their training windows differ. The port has no CLI flag yet; add future command examples only after the implementation exists in the merged CLI.
+`analyze --mode ranks` and `analyze --mode tickers` remain available as separate legacy analyses; neither is an alias for `member-score` or `recommend`. The July and August old-list rules are now separately selectable through `recommend --rule`; their historical variants remain distinct.
 
 The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. They are not established estimates of a repeatable edge or actual follower profit; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
 
@@ -113,7 +117,7 @@ The existing `backtest` command is a separate public-time evaluation of the reta
 
 - the normal-normal member hierarchy, winsorisation, and stock-signal assumptions;
 - portfolio rebalance cadence, holding period, maximum position count, and any explicitly declared slippage assumption;
-- validation sensitivity results and the not-yet-ported July/August old-list variants.
+- validation sensitivity results and the legacy July/August rule variants, which use different training windows and legacy disclosure-start labels.
 
 These are modeling assumptions and research choices, not laws of the data-generating process.
 
@@ -155,11 +159,15 @@ Common commands:
 | `ptr-alpha parse --year 2026` | Parse cached House PDFs into a generation |
 | `ptr-alpha parse --year 2026 --gemini-ocr` | Add optional Gemini recovery for unresolved PDFs |
 | `ptr-alpha refresh --year 2026` | Official House fetch + parse refresh |
+| `ptr-alpha fill-tickers --model-dir MODEL --reference-snapshot SNAPSHOT --manifest NEW.json --data-dir data` | Apply missing ticker fills from the accepted frozen v2 resolver and publish one snapshot; writes a new source-bound manifest |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha fetch-capitol --all --output capitol.json --generation run-id` | Write Capitol Trades reconciliation artifact only |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
-| `ptr-alpha recommend --as-of 2026-11-01 --top 25` | Rank active stocks by summed member posterior edge |
+| `ptr-alpha recommend --as-of 2026-11-01 --rule summed-edge --top 25` | Default: rank active stocks by summed member posterior edge |
+| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule; legacy top 20 cap |
+| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule; legacy top 20 cap |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
+| `ptr-alpha follow-member --member "Nancy Pelosi" --as-of 2026-11-01` | Reconstruct open positions and compare cost basis with current prices |
 | `ptr-alpha analyze --year 2026 --mode tickers` | Retained distinct-buyer ticker analysis; not the Bayesian `recommend` signal |
 | `ptr-alpha setups --as-of 2026-10-23` | Separate weighted setups; records a decision receipt by default |
 | `ptr-alpha analyze --year 2026 --ticker SPCX` | Analyze one ticker with the retained analysis path |
@@ -169,11 +177,11 @@ Common commands:
 | `ptr-alpha portfolio --start 2024-01-01 --end 2025-12-31` | Shared-cash equal-slot portfolio simulation; optional slippage is declared in basis points |
 | `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`member-score`, `recommend`, `member-score-eval`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval`, `follow-member`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication
-remain readable. Fetch/parse/refresh are mutating paths.
+remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot.
 
 The database is single-owner, not a collection of independent writer services.
 Writable `Database` instances acquire ownership before connecting. Raw repair
@@ -208,7 +216,7 @@ score using only evidence inside that window.
 
 Price coverage is partial. The 2026-11-06 price-coverage assessment reported endpoint prices for 22,870 of 26,067 score episodes (**87.74%**) on a database copy; the 90% target was not met, and independent total-return validation remained incomplete. On a separate ticker-fill copy, person ID, resolved ticker, and price were all available for 57.10% of purchase rows. These are scoped measurements, not a claim that every canonical transaction is scoreable.
 
-The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis.
+The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The study has not been implemented as a `recommend` feature or flag.
 
 The old-list reconstruction reported August and July 90-day SPY-relative point estimates above, but does not establish actual follower profitability. `member-score-eval` separately reports Q1 member persistence/calibration and stock adding-up with uncertainty. None of these reports is an automatic hypothesis verdict.
 

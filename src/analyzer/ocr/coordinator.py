@@ -212,7 +212,7 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
     return receipt, predecessor
 
 
-def _stored_result_blocker(db: Database, doc_id: str) -> str | None:
+def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None) -> str | None:
     """Why no stored API result may change this document's rows, whichever task produced it."""
     withdrawn = db.conn.execute("""SELECT 1 FROM extraction_results r JOIN extraction_work w ON w.task_id = r.task_id
         WHERE json_extract_string(w.envelope, '$.doc_id') = ? AND r.state IN ('needs_review', 'blocked')
@@ -220,8 +220,10 @@ def _stored_result_blocker(db: Database, doc_id: str) -> str | None:
           AND json_extract_string(r.detail, '$.kind') = 'admission_decision' LIMIT 1""", [doc_id]).fetchone()
     if withdrawn:
         return "document admission was withdrawn; stored results cannot readmit it"
-    canonical = db.conn.execute("""SELECT 1 FROM canonical_transactions
-        WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone()
+    # The canonical view is costly per document; a run passes the set it computed once.
+    canonical = (doc_id in canonical_docs if canonical_docs is not None else
+                 db.conn.execute("""SELECT 1 FROM canonical_transactions
+                    WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
     if canonical:
         return "document already has canonical rows; stored results never replace them"
     return None
@@ -258,7 +260,7 @@ def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
 
 
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
-                       data_dir: Path, source) -> str:
+                       data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
     """Ingest the registered delivery: validated rows are admitted, without document review."""
     from analyzer.ocr.ingestion import final_ocr_projection, insert_transactions_outcome
     from analyzer.ocr.normalization import normalize_candidate
@@ -296,12 +298,6 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
             glm_stage.publish_staging_record(data_dir, record)
     gate = admission_decision(result)
-    if gate["allowed"] and work.lane != ExtractionLane.LOCAL:
-        blocked = _stored_result_blocker(db, work.doc_id)
-        if blocked:
-            if not finished:
-                db.work.finish(receipt, "needs_review", blocked)
-            return "needs_review"
     local_uncertain = (work.lane == ExtractionLane.LOCAL
                        and result.evidence.get("artifact_verified") is True
                        and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
@@ -325,6 +321,12 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             return "needs_review"
         db.work.finish(receipt, disposition, reason)
         return disposition
+    if work.lane != ExtractionLane.LOCAL:
+        blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
+        if blocked:
+            if not finished:
+                db.work.finish(receipt, "needs_review", blocked)
+            return "needs_review"
     if finished:
         receipt["admission_decision"] = {
             "predecessor": predecessor, "result": result,
@@ -487,7 +489,9 @@ def run_pipeline(
                     return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
                 prior = predecessor["state"] if predecessor is not None else "extracted"
-                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source)
+                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source, canonical_docs)
+                if state == "accepted":
+                    canonical_docs.add(key[2])
                 generation = (result.work.archive_year, result.work.generation_id)
                 if state in {"accepted", "verified_empty"} and (
                         prior not in {"accepted", "verified_empty"}
@@ -527,11 +531,11 @@ def run_pipeline(
                 else:
                     escalate(result, state)
 
+            canonical_docs = {doc_id for (doc_id,) in db.conn.execute(
+                "SELECT DISTINCT doc_id FROM canonical_transactions "
+                "WHERE source IN ('house_pdf', 'gemini_ocr')").fetchall()}
             if replay_only:
-                canonical = {doc_id for (doc_id,) in db.conn.execute(
-                    "SELECT DISTINCT doc_id FROM canonical_transactions "
-                    "WHERE source IN ('house_pdf', 'gemini_ocr')").fetchall()}
-                replay_docs = {s["doc_id"] for s in scope} - canonical
+                replay_docs = {s["doc_id"] for s in scope} - canonical_docs
                 candidate_documents = len(replay_docs)
                 stored = db.conn.execute("""SELECT r.path FROM extraction_work w
                     JOIN extraction_results r ON r.result_id = w.result_id

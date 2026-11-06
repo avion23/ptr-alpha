@@ -19,6 +19,7 @@ if __name__ == "__main__":
 
 import duckdb
 
+from analyzer.asset_ticker_map import _without_account_metadata, asset_reason
 from analyzer.issuer_resolution import IssuerCatalog, IssuerNameResolver, symbol_key
 from analyzer.member_names import MemberResolver
 from scripts.evaluate_ticker_identity import (
@@ -36,6 +37,7 @@ DESIGN = {
     "unit": "same SEC CIK or explicit true rename; unknown issuers use exact symbol identity",
     "truth_filter": "dated lifetime plus positive finite close at previous NYSE session; no resolver predictions",
     "share_class": "named class only; otherwise most positive finite closes in fixed snapshot; lexical tie",
+    "ordinary_share_inventory": "fixed registry or positive source common-share type evidence; abstain if an unclassified sibling could outrank the verified class",
     "spent_holdout": "exclude all v1 holdout descriptions entirely before the independent truth filter and new split",
 }
 
@@ -104,12 +106,17 @@ def wilson_lower(successes, total):
     return (p + z*z/(2*total) - z*math.sqrt(p*(1-p)/total + z*z/(4*total*total))) / (1 + z*z/total)
 
 
+def fit_resolver(train, catalog):
+    return IssuerNameResolver(((r["description"], r["ticker"], date.fromisoformat(r["day"]) if r.get("day") else None, r["instrument"] or "") for r in train
+                               if asset_reason(_without_account_metadata(r["description"]), r["instrument"] or "") is None), catalog)
+
+
 def evaluate(resolver, holdout):
     predictions = []
     for row in holdout:
         day = date.fromisoformat(row["day"])
         result = resolver.resolve(row["description"], day, row["instrument"])
-        correct = bool(result.ticker) and resolver.catalog.same_issuer(result.ticker, row["ticker"])
+        correct = bool(result.ticker) and resolver.catalog.same_issuer(result.ticker, row["ticker"], day)
         predictions.append(dict(row, predicted=result.ticker, reason=result.reason, issuer_correct=correct,
                                 class_correct=bool(result.ticker) and symbol_key(result.ticker) == symbol_key(row["ticker"])))
     resolved = [r for r in predictions if r["predicted"]]
@@ -134,6 +141,7 @@ def apply_copy(snapshot, output, scratch, resolver, roster):
     people = MemberResolver(json.loads(roster.read_text()))
     with duckdb.connect(str(copy), config={"threads": 2}) as conn:
         conn.execute("CREATE TEMP TABLE before_canonical AS SELECT * FROM canonical_transactions")
+        conn.execute("CREATE TEMP TABLE before_transactions AS SELECT * FROM transactions")
         conn.execute("SELECT * FROM canonical_transactions ORDER BY id")
         columns = [c[0] for c in conn.description]
         records = [dict(zip(columns, row)) for row in conn.fetchall()]
@@ -146,8 +154,8 @@ def apply_copy(snapshot, output, scratch, resolver, roster):
             r.update(after_ticker=r["ticker"] if r["ticker"] is not None else fill, person_id=person.person_id)
             enrichment.append((r["id"], fill, person.person_id, result.reason, result.support, person.reason))
         # Project only the price lookup keys; retain every filed ticker below.
-        priced = [dict(r, ticker=resolver.catalog.price_symbol(r["ticker"]) if r["ticker"] else None,
-                       after_ticker=resolver.catalog.price_symbol(r["after_ticker"]) if r["after_ticker"] else None) for r in rows]
+        priced = [dict(r, ticker=resolver.catalog.price_symbol(r["ticker"], r["transaction_date"]) if r["ticker"] else None,
+                       after_ticker=resolver.catalog.price_symbol(r["after_ticker"], r["transaction_date"]) if r["after_ticker"] else None) for r in rows]
         price_coverage(conn, priced)
         for r, p in zip(rows, priced):
             r.update(before_price=p["before_price"], after_price=p["after_price"])
@@ -157,6 +165,8 @@ def apply_copy(snapshot, output, scratch, resolver, roster):
             proof = {
                 "canonical_rows_lost_or_changed": conn.execute("SELECT count(*) FROM (SELECT * FROM before_canonical EXCEPT ALL SELECT * FROM canonical_transactions)").fetchone()[0],
                 "canonical_rows_added_or_changed": conn.execute("SELECT count(*) FROM (SELECT * FROM canonical_transactions EXCEPT ALL SELECT * FROM before_canonical)").fetchone()[0],
+                "raw_rows_lost_or_changed": conn.execute("SELECT count(*) FROM (SELECT * FROM before_transactions EXCEPT ALL SELECT * FROM transactions)").fetchone()[0],
+                "raw_rows_added_or_changed": conn.execute("SELECT count(*) FROM (SELECT * FROM transactions EXCEPT ALL SELECT * FROM before_transactions)").fetchone()[0],
                 "existing_tickers_changed": conn.execute("""SELECT count(*) FROM enriched_congress_transactions e JOIN before_canonical b USING(id)
                     WHERE b.ticker IS NOT NULL AND e.ticker IS DISTINCT FROM b.ticker""").fetchone()[0],
                 "enriched_rows_added_or_removed": conn.execute("""SELECT count(*) FROM (
@@ -199,7 +209,7 @@ def measure(snapshot, output, scratch, roster):
     with duckdb.connect(str(snapshot), read_only=True, config={"threads": 2}) as conn:
         catalog = load_catalog(conn, output / "sec-company-tickers.json")
     train = json.loads((output / "train.json").read_text())
-    resolver = IssuerNameResolver(((r["description"], r["ticker"]) for r in train), catalog)
+    resolver = fit_resolver(train, catalog)
     with (output / "holdout-consumed.json").open("x") as f:
         json.dump({"time": str(datetime.now(UTC)), "seed": SEED}, f)
     holdout = json.loads((output / "holdout.json").read_text())

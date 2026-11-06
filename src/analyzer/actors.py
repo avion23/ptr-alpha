@@ -16,11 +16,15 @@ import pandas as pd
 
 from analyzer.canonical_scope import canonical_decision
 from analyzer.member_names import actor_id, same_actor_identity
-from analyzer.persistence.price_repository import (
-    next_nyse_session,
-    previous_nyse_session,
+from analyzer.excess_return import (
+    ReturnStatus,
+    StartRule,
+    endpoint_closes,
+    excess_return,
+    return_window,
 )
-from analyzer.price_source import _PRICE_BASIS, price_generation_schema_exists
+from analyzer.persistence.price_repository import next_nyse_session
+from analyzer.price_source import price_generation_schema_exists
 from analyzer.ticker_resolver import TickerResolver
 
 logger = logging.getLogger(__name__)
@@ -102,38 +106,10 @@ def compute_skill_table(
         raise ValueError("prices must have ticker, date, and close columns")
 
     cutoff = pd.Timestamp(as_of).normalize()
-    price_dates = pd.to_datetime(prices["date"], errors="coerce")
-    price_values = pd.to_numeric(prices["close"], errors="coerce")
-    eligible_prices = prices.loc[
-        price_dates.notna()
-        & (price_dates < cutoff)
-        & price_values.notna()
-        & np.isfinite(price_values.to_numpy(dtype="float64"))
-        & price_values.gt(0)
-    ].copy()
-    eligible_prices["_date"] = price_dates.loc[eligible_prices.index].dt.normalize()
-    eligible_prices["_close"] = price_values.loc[eligible_prices.index]
-    if {"price_generation_id", "comparability_status"}.issubset(prices.columns):
-        eligible_prices["_generation_id"] = prices.loc[
-            eligible_prices.index, "price_generation_id"
-        ]
-        eligible_prices["_comparability_status"] = prices.loc[
-            eligible_prices.index, "comparability_status"
-        ]
-    else:
-        # Missing provenance is uncertainty, not evidence of comparability.
-        eligible_prices["_generation_id"] = None
-        eligible_prices["_comparability_status"] = "unknown"
-    if "price_generation_basis" in prices.columns:
-        eligible_prices["_generation_basis"] = prices.loc[
-            eligible_prices.index, "price_generation_basis"
-        ]
-    else:
-        eligible_prices["_generation_basis"] = None
 
     # Pass 1: resolve episodes and the exact price keys they will consult.
     disclosure_dates = pd.to_datetime(disclosures["disclosure_date"], errors="coerce")
-    episodes: list[tuple[str, str, pd.Timestamp, pd.Timestamp]] = []
+    episodes: list[tuple[str, str, pd.Timestamp, pd.Timestamp, pd.Timestamp]] = []
     seen: set[tuple[str, str, pd.Timestamp]] = set()
     identity_cells = disclosures[["actor_id", "ticker", "source"]].to_numpy().tolist()
     windows_by_disclosure: dict[pd.Timestamp, tuple[pd.Timestamp, pd.Timestamp]] = {}
@@ -153,127 +129,35 @@ def compute_skill_table(
 
         windows = windows_by_disclosure.get(disclosed)
         if windows is None:
-            entry = next_nyse_session(disclosed).normalize()
-            exit_date = previous_nyse_session(
-                disclosed + pd.Timedelta(days=SKILL_HORIZON_DAYS)
-            ).normalize()
-            windows = (entry, exit_date)
+            windows = return_window(disclosed, StartRule.AFTER, SKILL_HORIZON_DAYS)
             windows_by_disclosure[disclosed] = windows
         entry, exit_date = windows
         if entry >= cutoff or exit_date >= cutoff or exit_date < entry:
             continue
-        episodes.append((actor, ticker, entry, exit_date))
+        episodes.append((actor, ticker, disclosed, entry, exit_date))
 
     needed: set[tuple[str, pd.Timestamp]] = set()
-    for _, ticker, entry, exit_date in episodes:
+    for _, ticker, _, entry, exit_date in episodes:
         needed.add((ticker, entry))
         needed.add((ticker, exit_date))
         needed.add(("SPY", entry))
         needed.add(("SPY", exit_date))
 
-    # Pass 2: price dict holds only consulted pairs, selected by a hash
-    # join instead of a per-row Python scan. Rows are applied in the same
-    # order as the previous full build (price-row order within a pair), so
-    # duplicate ticker/date rows keep the same last-write-wins value;
-    # unconsulted pairs are never read.
-    ticker_codes, unique_tickers = pd.factorize(eligible_prices["ticker"], sort=False)
-    ticker_keys = np.array(
-        [str(ticker).strip().upper() for ticker in unique_tickers], dtype=object
-    )
-    code_of = {ticker: code for code, ticker in enumerate(ticker_keys)}
-    day_ints = (
-        pd.DatetimeIndex(eligible_prices["_date"])
-        .to_numpy(dtype="datetime64[ns]")
-        .view("int64")
-    )
-    # Needed pairs whose ticker never appears in the price rows cannot
-    # match anything; they are dropped here exactly as the previous scan
-    # never matched them (the episode then sees None and is skipped).
-    known_pairs = [
-        (code_of[ticker], day)
-        for ticker, day in needed
-        if ticker in code_of
-    ]
-    needed_codes = np.fromiter(
-        (code for code, _ in known_pairs), dtype="int64", count=len(known_pairs)
-    )
-    needed_days = np.fromiter(
-        (day.value for _, day in known_pairs), dtype="int64", count=len(known_pairs)
-    )
-    wanted = pd.DataFrame(
-        {"_code": needed_codes, "_day": needed_days}
-    ).drop_duplicates()
-    matched = pd.DataFrame(
-        {"_code": np.asarray(ticker_codes), "_day": day_ints,
-          "_close": eligible_prices["_close"].to_numpy(),
-          "_generation_id": eligible_prices["_generation_id"].to_numpy(),
-          "_comparability_status": eligible_prices["_comparability_status"].to_numpy(),
-          "_generation_basis": eligible_prices["_generation_basis"].to_numpy()}
-    ).merge(wanted, on=["_code", "_day"], how="inner")
-    matched = matched.drop_duplicates(["_code", "_day"], keep="last")
-    closes: dict[tuple[str, int], float] = {}
-    generation_states: dict[tuple[str, int], tuple[object, object, object]] = {}
-    for code, day_int, close, generation_id, comparability_status, generation_basis in zip(
-        matched["_code"].tolist(),
-        matched["_day"].tolist(),
-        matched["_close"].tolist(),
-        matched["_generation_id"].tolist(),
-        matched["_comparability_status"].tolist(),
-        matched["_generation_basis"].tolist(),
-    ):
-        key = (ticker_keys[code], day_int)
-        closes[key] = float(close)
-        generation_states[key] = (
-            generation_id, comparability_status, generation_basis
-        )
+    closes = endpoint_closes(prices, needed, cutoff)
 
     by_actor: dict[str, list[float]] = {}
     noncomparable_drops = 0
     missing_price_drops = 0
-    for actor, ticker, entry, exit_date in episodes:
-        keys = [
-            (ticker, entry.value),
-            (ticker, exit_date.value),
-            ("SPY", entry.value),
-            ("SPY", exit_date.value),
-        ]
-        security_entry, security_exit, spy_entry, spy_exit = (
-            closes.get(key) for key in keys
+    for actor, ticker, disclosed, _, _ in episodes:
+        excess, status = excess_return(
+            closes, ticker, disclosed, StartRule.AFTER, SKILL_HORIZON_DAYS
         )
-        if None in (security_entry, security_exit, spy_entry, spy_exit):
-            missing_price_drops += 1
-            continue
-        endpoint_states = [generation_states.get(key) for key in keys]
-        generation_ids = []
-        valid_states = True
-        for state in endpoint_states:
-            if state is None:
-                valid_states = False
-                break
-            generation_id, comparability_status, generation_basis = state
-            if (
-                comparability_status != "comparable"
-                or generation_basis != _PRICE_BASIS
-                or generation_id is None
-                or pd.isna(generation_id)
-                or not str(generation_id).strip()
-            ):
-                valid_states = False
-                break
-            generation_ids.append(str(generation_id))
-        if (
-            not valid_states
-            or generation_ids[0] != generation_ids[1]
-            or generation_ids[2] != generation_ids[3]
-        ):
-            noncomparable_drops += 1
-            continue
-        excess = (
-            (security_exit / security_entry - 1.0)
-            - (spy_exit / spy_entry - 1.0)
-        ) * 100.0
-        if math.isfinite(excess):
+        if status is ReturnStatus.OK:
             by_actor.setdefault(actor, []).append(excess)
+        elif status is ReturnStatus.NONCOMPARABLE:
+            noncomparable_drops += 1
+        else:
+            missing_price_drops += 1
 
     if noncomparable_drops:
         logger.warning(
@@ -431,11 +315,7 @@ def load_skill_table(
         disclosed = pd.Timestamp(disclosed).normalize()
         windows = sessions.get(disclosed)
         if windows is None:
-            entry = next_nyse_session(disclosed).normalize()
-            exit_date = previous_nyse_session(
-                disclosed + pd.Timedelta(days=SKILL_HORIZON_DAYS)
-            ).normalize()
-            windows = (entry, exit_date)
+            windows = return_window(disclosed, StartRule.AFTER, SKILL_HORIZON_DAYS)
             sessions[disclosed] = windows
         entry, exit_date = windows
         if entry >= cutoff or exit_date >= cutoff or exit_date < entry:

@@ -54,19 +54,21 @@ published readers can observe them; a successful repair is not proof that the
 served version changed. OCR parallel work belongs to the unified coordinator,
 not an independently scheduled writer loop.
 
-An active publication `quality_hold` is an operator block, even when the pinned
-snapshot is readable and fresh. Doctor emits `publication.quality_hold` FAIL
-with its reason. Coordinator startup and publication already refuse the hold;
-broader API admission-policy gating is under development. Sources may remain
-queued/source-staged, not admitted or published. Verified repair/quarantine and
-new source-grounded Gemini plus GLM review are required before explicit manual
-release through the publication guard; no force bypass. Model names and valid
-JSON alone are not source-fidelity evidence.
+Row admission does not depend on a sampler, document verdict, paired readers,
+or promotion approval. Do not add publication holds or scheduled transcription
+jobs. A legacy `quality_hold` pointer is still understood by the existing
+publication guard; do not silently bypass one if encountered. Model names and
+valid JSON alone are not source-fidelity evidence.
+
+The dedicated nightly transcription job was removed. The existing acquisition
+wrapper still passes `--gemini-ocr` to refresh; that is a remaining configured
+provider-use decision, not a new job added by the manual-reading workflow.
+Changes to the remaining cron entries are tracked in worklog row `cron_remaining`.
 
 - `cron/crontab.txt` — source of truth (`@REPO@` placeholder).
 - `cron/install.sh` — dry-run diff / `-y` apply with timestamped backup.
 - `cron/weekly_prices.sh` — Tue/Thu/Sat 00:17 UTC: refresh + merge + snapshot.
-  The 17-minute offset keeps starts away from the 03:30 UTC OCR drain and
+  The 17-minute offset keeps starts away from the
   04:30 UTC Tue/Sat acquisition. With the latest completed weekday close
   one day old at refresh, the worst pre-refresh age is four calendar days;
   `tests/test_cron_contract.py` checks the schedule arithmetic.

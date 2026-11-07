@@ -84,7 +84,7 @@ Important current behavior:
 
 If pdfplumber's candidate multiset is contained in pdftotext's result, pdftotext is accepted. If pdftotext is contained in pdfplumber, pdfplumber is accepted. This is the cheap trusted-agreement path.
 
-Otherwise the parse is uncertain and OCR corroboration is required.
+Otherwise the parse remains uncertain. A text-layer filing does not need a model call when the deterministic parser establishes its rows.
 
 ### 4. OCR path
 
@@ -111,7 +111,11 @@ If no backend establishes complete enough coverage, the document raises `ParserC
 
 A per-document wall-clock watchdog bounds the accepted cascade. Docling/Tesseract subprocesses also have their own bounded execution paths. `PTR_SKIP_DOCS` is an explicit operator escape hatch for known pathological documents; skipped documents are recorded as failures, not successes.
 
-The optional Gemini pass is separate. It targets unresolved deterministic parses, validates the response contract, records provenance, and caches the model response. Gemini output is never treated as semantically correct merely because it is valid JSON.
+Vision transcription is separate. The measured local OCR attempts do not reliably read handwritten scans: use the Z.AI vision lane only when explicitly requested, or one Luna reader per filing. No transcription job is scheduled. Default provider worker counts are zero.
+
+Manual Luna readings use `analyzer.ocr.manual` and schema 4. If native PDF input is unsupported, render the unchanged PDF locally to PNG without OCR and let the same reader make its first visual pass. Preserve the exact transcript, source artifact hash, actual model and reader identity; do not obtain a second witness or reread the image to resolve uncertainty.
+
+Admission is per row through the shared deterministic validators. A finding excludes that row, not its valid siblings. A filing with no admitted row remains `needs_review` with the reason; a model's `NO_TRANSACTIONS` claim does not establish verified absence. Valid JSON alone does not establish source fidelity. Stored readings can be replayed without another model call.
 
 ## Table parsing
 
@@ -142,16 +146,13 @@ only `--data-dir`, `--years`, and `--workers`. Readers resolve one immutable
 published version and keep it pinned for the read. Missing publication while
 an owner is active is an explicit error.
 
-Repair/backfill/promotion tools acquire the same exclusive maintenance lease.
+Repair and ingestion tools acquire the same exclusive maintenance lease.
 If the coordinator is active, arrange a handoff and wait for it to release
 ownership; do not start another writer, remove its lease file, or guess from
 process names. Resume the owner and publish after maintenance: changing the
 working file alone does not advance an existing publication pointer.
 
-These ownership and publication boundaries do not replace semantic admission.
-In particular, a historical five-field audit is not proof of the full rowset,
-artifact, generation, availability, or archive-completeness contract. Existing
-admission and validation gates remain required.
+Ownership and publication do not replace source binding or row validation. The retired document-review, sampler, verdict and promotion machinery is not an admission prerequisite. Publish one snapshot after a completed batch, never one per filing. Normal replay never replaces an already-canonical filing's rows, and withdrawn admissions remain blocked.
 
 `consolidate_transactions()` joins parsed document IDs to House metadata, assigns member/disclosure identity, normalizes dates, and rejects impossible rows.
 
@@ -171,12 +172,11 @@ For reparses, `preserve_existing_fields()` can carry forward an existing ticker 
 ### Canonical producer priority
 
 After existing artifact selection and source-family admission checks, an
-accepted Gemini transaction rowset takes priority over House rows for the same
-known document, artifact hash, and generation. Its complete rowset is selected;
-the two producers are not merged, and repeated Gemini occurrences are retained.
+accepted vision rowset takes priority over invalid/noncanonical House rows for the same
+known document, artifact hash, and generation. Its admitted row subset is selected;
+the two producers are not merged, and repeated occurrences are retained.
 Raw observations and parse history remain stored. Failed, unaccepted, empty, or
-unbound Gemini results do not gain priority. This rule does not relax OCR gates
-or establish that Gemini extracted every transaction correctly.
+unbound results do not gain priority. This rule does not establish that a model extracted every transaction correctly; existing canonical rows remain protected from stored-result replacement.
 
 Past-date recomputations apply this current preference with the existing
 availability cutoffs. They are counterfactuals, not replacements for published
@@ -189,9 +189,10 @@ The useful operational distinction is cost, not parser prestige.
 | Class | Engines | Typical cost | Use |
 | --- | --- | ---: | --- |
 | Text layer | pdfplumber, Camelot, pdftotext | milliseconds to seconds | default path |
-| Raster/OCR | Tesseract | seconds to minutes | uncertain/scanned documents |
-| Large OCR pipeline | Docling | seconds to minutes with high memory | difficult scans |
-| External model | Gemini OCR | API latency/quota/cost | explicit recovery pass |
+| Raster/OCR | Tesseract | seconds to minutes | legacy backend; not a reliable handwriting reader |
+| Large OCR pipeline | Docling | seconds to minutes with high memory | legacy backend; not a reliable handwriting reader |
+| External model | Z.AI vision lane / optional Gemini | API latency/quota/cost | explicitly started only |
+| Single reader | Luna | model latency | one artifact-bound reading, shared row admission |
 
 The text path should do as much work as possible, but **uncertainty must not be converted into confidence merely to avoid OCR cost**.
 

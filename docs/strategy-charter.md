@@ -1,9 +1,15 @@
-# Strategy charter: skilled-insider delayed filings, fair-price entry
+# LEGACY strategy charter: scheduled actor-weighted setups
+
+This is the historical R6 charter for the actor-weighted `setups` command
+currently called by `cron/daily_setups.sh`. That cron entry and its code remain
+in place pending the owner's decision about the remaining cron jobs. This is a
+separate legacy path from the member-score and `recommend` path specified in
+[`core-algorithm.md`](core-algorithm.md); it does not change that algorithm.
 
 Written 2026-10-16 from the first-principles review. This is the R6 the
 review found missing: the single objective, what is NOT claimed, and the
-pre-registered rule for real money. Parameters below are the current
-operating values, not tuned optima — tuning without an objective was the
+pre-registered rule for real money. Parameters below are the operating values
+for this legacy path, not tuned optima — tuning without an objective was the
 trap this charter closes.
 
 This charter covers the actor-weighted `setups` path and its `kind: setups`
@@ -24,19 +30,44 @@ hit rate (fraction of entries with excess > 0), worst-decision loss.
 - Non-goals: sizing (flat $3k always), timing within the window, dividends
   capture (avoided, currently operator-enforced — see R9).
 
-## What the weighted-setup score is (and is not)
+## What the legacy weighted-setup score is (and is not)
 
-Score(T) = 1.5^C(T) · Σ w_a · d_a over accepted actors (see
-`src/analyzer/setups.py:score`). Weighted-setup weights take exactly five
-values ({0.52, 0.26, 0.60, 0.30, 0}; `actors.py:compute_actor_weights`).
-The score is a ranker over entry-quality-weighted recent activity — an
-actor-count vote with adjustments — NOT a predicted return and NOT a
-validated skill estimate. Rank differences above the floor mostly order
-actor counts. Never size by score magnitude.
+For ticker T, the score is
+`(1.5 if valid 13F corroboration else 1) × Σ(w_a × d_a)` over accepted
+initiating actors (see `src/analyzer/setups.py:score`). Each actor contributes
+at most once: the scorer chooses that actor's usable evidence with the highest
+decay, multiplies by the actor weight, and drops contributions below 0.05
+before summing.
 
-Tie degeneracy is substantive: 77 tickers at score 0.78 are one tied score
-cluster, not 77 distinguishable ranks. Alphabetical ordering is a deterministic
-tie-break only, never evidence of a score difference.
+The actor weight is the point-in-time Beta-binomial posterior mean
+`w_a = (hits_a + 20 × p_s) / (n_matured_a + 20)`
+(`src/analyzer/actors.py:compute_weight`). `n_matured` counts matured, priced,
+comparable 90-day total-return excess episodes measured from the first NYSE
+close after disclosure through the close on or before disclosure + 90 days;
+`hits` counts positive episodes. This is the legacy setup skill history, not
+the transaction-date Q1 member score. House PTR, House OCR (`gemini_ocr` as
+the stored source value), Senate eFD, and Form 4 use the measured common prior
+`p_s = 4846/10530 ≈ 0.460209`.
+With no matured episodes the weight is that prior; 13F is not an initiating
+source and has weight zero. Skill history is point-in-time: disclosures and
+outcome windows must be mature before the decision date.
+
+For event evidence, `d_a = 0.5 ** (days_since_disclosure / 90)` by default;
+position evidence has `d_a = 1`. The 90-day value is the event half-life, and
+evidence older than two calendar months is not usable. The default fair-price
+condition is current price at or below `1.05 × entry reference`. Valid 13F
+corroboration is opt-in and requires a distinct non-initiating actor on the
+curated manager watchlist with a current positive-share position disclosed by
+the decision date and no more than 180 days old. It applies one 1.5 multiplier
+to the summed score: not `1.5^C`, and not once per corroborator.
+
+The score is a legacy setup rank, not a predicted return or proof of skill.
+Accepted actor count is used by the ranking eligibility rule, not as a score
+multiplier or vote. Never size by score magnitude.
+
+Tie degeneracy is substantive: a prior output with 77 tickers at score 0.78
+is one tied score cluster, not 77 distinguishable ranks. Alphabetical ordering
+is a deterministic tie-break only, never evidence of a score difference.
 
 13F corroboration remains disabled by default. The explicit opt-in is
 `INSIDER_ENABLE_13F_CORROBORATION=1`. The setups CLI resolves it once and passes

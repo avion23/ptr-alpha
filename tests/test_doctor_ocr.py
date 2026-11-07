@@ -1,9 +1,8 @@
 """OCR pipeline observability: doctor staging checks + freshness.
 
-Review finding 12 (ocr-pipeline-astra-review-20261018.md): ``glm_stage.py
-stage`` exits 0 even when individual documents error. These tests pin the
-fail-loud monitors that close that gap: staging disposition counts with
-retry/audit starvation, OCR staging freshness, and House ingestion freshness.
+``glm_stage.py stage`` exits 0 even when individual documents error. These
+tests pin the fail-loud monitors that close that gap: staging disposition
+counts with stale parse errors, OCR staging freshness, and House ingestion freshness.
 
 Every case runs in temporary directories with injected clocks; no network,
 and ``data/congress.duckdb`` is never opened.
@@ -58,12 +57,9 @@ def _write_record(
     doc_id: str,
     *,
     status: str = "success",
-    audit: str | None = None,
     age_days: float = 0.0,
     error: str | None = None,
     epoch: float = NOW,
-    asset_review: bool = False,
-    audit_severity: str | None = None,
 ) -> Path:
     stamp = datetime.fromtimestamp(
         epoch - age_days * 86_400, tz=timezone.utc
@@ -72,15 +68,10 @@ def _write_record(
         "doc_id": doc_id,
         "year": year,
         "parse_status": status,
-        "audit": audit,
         "parsed_at_utc": stamp,
     }
     if error is not None:
         record["error"] = error
-    if asset_review:
-        record["asset_review"] = True
-    if audit_severity is not None:
-        record["audit_severity"] = audit_severity
     path = root / str(year) / f"{doc_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record), encoding="utf-8")
@@ -148,8 +139,7 @@ class OcrBacklogFreshnessTest(TestCase):
         self.assertIn("4d old", check.detail)
 
     def test_root_level_files_do_not_count_as_staged_records(self):
-        # promoted.jsonl / audit-results.json live in the root, not a year
-        # dir: audit activity must not masquerade as staging activity.
+        # The promotion journal lives in the root, not a year directory.
         root = Path(tempfile.mkdtemp())
         (root / "promoted.jsonl").write_text("{}\n")
         os.utime(root / "promoted.jsonl", (NOW, NOW))
@@ -201,15 +191,12 @@ class OcrStagingCheckTest(TestCase):
 
     def test_healthy_tree_passes_with_counts(self):
         root = Path(tempfile.mkdtemp())
-        _write_record(root, 2017, "20001", status="success", audit="pass")
-        _write_record(root, 2017, "20002", status="success", audit="fail", age_days=1)
+        _write_record(root, 2017, "20001", status="success")
+        _write_record(root, 2017, "20002", status="success", age_days=1)
         _write_record(root, 2017, "20003", status="no_txs", age_days=1)
         check = doctor_mod._ocr_staging_check(root, now=NOW)
         self.assertTrue(check.ok, check.detail)
         self.assertIn("2 success / 1 no_txs / 0 error", check.detail)
-        self.assertIn(
-            "audit pass/critical-fail/cosmetic-fail/unaudited 1/1/0/1", check.detail
-        )
         self.assertIn("promoted-consumed-absent 0", check.detail)
 
     def test_retry_starvation_fails_and_names_the_artifact(self):
@@ -227,25 +214,6 @@ class OcrStagingCheckTest(TestCase):
         _write_record(root, 2016, "30001", status="error", age_days=7)
         self.assertTrue(doctor_mod._ocr_staging_check(root, now=NOW).ok)
 
-    def test_audit_starvation_fails_and_names_the_sampler(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2015, "40001", status="success", audit=None, age_days=15)
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("audit:null", check.detail)
-        self.assertIn("audit_sample.py", check.detail)
-
-    def test_success_record_exactly_14d_old_with_null_audit_passes(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2015, "40001", status="success", audit=None, age_days=14)
-        self.assertTrue(doctor_mod._ocr_staging_check(root, now=NOW).ok)
-
-    def test_audited_success_records_never_starve(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2015, "40001", status="success", audit="pass", age_days=40)
-        _write_record(root, 2015, "40002", status="success", audit="fail", age_days=40)
-        self.assertTrue(doctor_mod._ocr_staging_check(root, now=NOW).ok)
-
     def test_unreadable_record_fails_loudly(self):
         root = Path(tempfile.mkdtemp())
         bad = root / "2017" / "50001.json"
@@ -260,7 +228,7 @@ class OcrStagingCheckTest(TestCase):
         root = Path(tempfile.mkdtemp())
         path = root / "2017" / "60001.json"
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"parse_status": "error", "audit": None}))
+        path.write_text(json.dumps({"parse_status": "error"}))
         check = doctor_mod._ocr_staging_check(root, now=NOW)
         self.assertFalse(check.ok)
         self.assertIn("retry starved", check.detail)
@@ -413,52 +381,6 @@ def test_publication_quality_hold_uses_canonical_not_repo_root(tmp_path, held):
         assert pointer.read_bytes() == before
 
 
-def test_staging_audit_severity_split_uses_sticky_worst_and_legacy_default(tmp_path):
-    root = tmp_path / "staging"
-    _write_record(root, 2024, "pass", audit="pass")
-    _write_record(root, 2024, "critical", audit="fail", audit_severity="cosmetic")
-    _write_record(root, 2024, "cosmetic", audit="fail", audit_severity="cosmetic")
-    _write_record(root, 2024, "legacy", audit="fail")
-    _write_record(root, 2024, "unaudited")
-    (root / "audit-results.json").write_text(
-        json.dumps(
-            [
-                {"doc_id": "critical", "verdict": "fail", "severity": "cosmetic"},
-                {"doc_id": "critical", "verdict": "fail", "severity": "critical"},
-                {"doc_id": "cosmetic", "verdict": "fail", "severity": "cosmetic"},
-                {"doc_id": "legacy", "verdict": "fail"},
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    check = doctor_mod._ocr_staging_check(root, now=NOW)
-
-    assert check.ok, check.detail  # cosmetic fails are visible, not blocking
-    assert "audit pass/critical-fail/cosmetic-fail/unaudited 1/2/1/1" in check.detail
-    assert "cosmetic fails are tracked, not blocking" in check.detail
-
-
-def test_asset_review_info_counts_only_successful_unaudited_records(tmp_path):
-    root = tmp_path / "staging"
-    _write_record(root, 2024, "flagged-unreviewed", asset_review=True)
-    _write_record(root, 2024, "flagged-audited", audit="pass", asset_review=True)
-    _write_record(root, 2024, "flagged-history", asset_review=True)
-    _write_record(root, 2024, "flagged-error", status="error", asset_review=True)
-    _write_record(root, 2024, "plain-unreviewed")
-    (root / "audit-results.json").write_text(
-        json.dumps([{"doc_id": "flagged-history", "verdict": "fail"}]),
-        encoding="utf-8",
-    )
-
-    check = doctor_mod._ocr_staging_check(root, now=NOW)
-
-    assert (
-        "INFO: asset_review flagged, unaudited: 1 (audit sampler draws these first)"
-        in check.detail
-    )
-
-
 def _ocr_start(stamp: str) -> str:
     return f"ocr backlog start: {stamp} UTC (repo /fixture @ abc123)\n"
 
@@ -569,8 +491,7 @@ class DoctorIntegrationTest(TestCase):
 
     def test_healthy_staging_and_drain_show_as_pass(self):
         staging = Path(tempfile.mkdtemp(prefix="stag-"))
-        _write_record(staging, 2017, "20001", status="success", audit="pass",
-                      epoch=time.time())
+        _write_record(staging, 2017, "20001", status="success", epoch=time.time())
         _write_record(staging, 2017, "20002", status="no_txs", epoch=time.time())
         logs = Path(tempfile.mkdtemp(prefix="logs-"))
         _write_run_dir(

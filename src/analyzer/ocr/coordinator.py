@@ -259,6 +259,26 @@ def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
     return _ingest_registered(db, result, receipt, predecessor, data_dir, source)
 
 
+def _engine_model_for(result) -> str:
+    """Persist the actual model; manual is not a Gemini or VisionB provider lane."""
+    if result.work.lane is ExtractionLane.MANUAL:
+        model = result.evidence.get("model")
+        reader_id = result.evidence.get("reader_id")
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or not isinstance(reader_id, str)
+            or not reader_id.strip()
+        ):
+            raise ValueError("manual result lacks model/reader attribution")
+        return model
+    if result.work.lane is ExtractionLane.GLM:
+        return "visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
+    from analyzer.ocr.common import MODEL
+
+    return MODEL
+
+
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
                        data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
     """Ingest the registered delivery: validated rows are admitted, without document review."""
@@ -297,7 +317,17 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         existing = glm_stage.load_staging_record(data_dir, work.archive_year, work.doc_id)
         if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
             glm_stage.publish_staging_record(data_dir, record)
+    manual_error = None
+    if work.lane is ExtractionLane.MANUAL:
+        try:
+            from analyzer.ocr.manual import validate_manual_result
+
+            validate_manual_result(result)
+        except ValueError as exc:
+            manual_error = str(exc)
     gate = admission_decision(result)
+    if manual_error:
+        gate = {"allowed": False, "reason": manual_error}
     local_uncertain = (work.lane == ExtractionLane.LOCAL
                        and result.evidence.get("artifact_verified") is True
                        and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
@@ -306,8 +336,16 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
     # consolidation/validation, so do not OCR-normalize them a second time.
     local_candidate = (work.lane == ExtractionLane.LOCAL
                        and result.outcome == ExtractionOutcome.CANDIDATE and bool(result.rows))
-    candidate = None if local_candidate else normalize_candidate(work, result)
-    status = result.outcome.value if candidate is None else candidate["status"]
+    candidate = (
+        None
+        if local_candidate or manual_error
+        else normalize_candidate(work, result)
+    )
+    status = (
+        "needs_review"
+        if manual_error
+        else result.outcome.value if candidate is None else candidate["status"]
+    )
     if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
         permanent = ((status == "blocked" or result.outcome == ExtractionOutcome.BLOCKED)
                      and not local_uncertain) or gate["reason"] in {
@@ -341,10 +379,7 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             work.generation_id, recipe=work.extraction_recipe, receipt=receipt,
         )
     else:
-        from analyzer.ocr.common import MODEL
-
-        model = ("visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
-                 if work.lane == ExtractionLane.GLM else MODEL)
+        model = _engine_model_for(result)
         try:
             projection = final_ocr_projection(work, candidate["rows"])
         except ValueError as exc:
@@ -396,8 +431,8 @@ def run_pipeline(
     A provider retry never consumes another provider's slots. Unresolved local
     results may escalate to configured API lanes; a retry is not an escalation.
 
-    ``replay_only`` re-ingests stored API results of documents without canonical
-    rows through the current admission path: no worker, dispatch or escalation.
+    ``replay_only`` re-ingests stored API/manual results of documents without
+    canonical rows through current admission: no worker, dispatch or escalation.
     Each successful run publishes one snapshot after the batch finishes. A failed
     run retains committed admissions without replacing the published snapshot.
     """
@@ -537,7 +572,7 @@ def run_pipeline(
                 candidate_documents = len(replay_docs)
                 stored = db.conn.execute("""SELECT r.path FROM extraction_work w
                     JOIN extraction_results r ON r.result_id = w.result_id
-                    WHERE w.status = 'needs_review' AND w.lane IN ('gemini', 'glm')
+                    WHERE w.status = 'needs_review' AND w.lane IN ('gemini', 'glm', 'manual')
                     ORDER BY w.updated_at DESC, w.task_id""").fetchall()
                 for path in _replay_order([path for (path,) in stored], replay_docs):
                     receive(path)

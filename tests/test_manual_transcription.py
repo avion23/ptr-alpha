@@ -156,6 +156,14 @@ def test_schema4_transcript_uses_row_validators_and_keeps_good_siblings(tmp_path
         assert candidate["document_findings"] == {}
 
 
+def test_saved_reader_identity_does_not_change_when_admission_rules_change(monkeypatch):
+    from analyzer.ocr import normalization
+
+    original = manual_extraction_recipe(MODEL, READER, PROMPT_SHA256)
+    monkeypatch.setattr(normalization, "NORMALIZATION_RECIPE", "synthetic-next-admission-version")
+    assert manual_extraction_recipe(MODEL, READER, PROMPT_SHA256) == original
+
+
 def test_zero_rows_are_review_not_verified_empty_and_invalid_schema_has_no_fallback(
     tmp_path,
 ):

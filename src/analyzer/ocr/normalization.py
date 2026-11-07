@@ -11,7 +11,7 @@ from analyzer.ocr.contracts import ExtractionLane, WorkEnvelope, ResultBundle
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v6"
+NORMALIZATION_RECIPE = "house-ocr-normalization-v7"
 
 
 def typed_instrument_fields(row):
@@ -78,7 +78,7 @@ def normalize_amount(value):
 
 
 _AMOUNT_TOKEN = re.compile(
-    r"\$?\d[\d,]*(?:\.\d{1,2})?\s*(?:-|to)\s*\$?\d[\d,]*(?:\.\d{1,2})?"
+    r"\$?\d[\d,]*(?:\.\d{1,2})?\s*(?:-|to|;)\s*\$?\d[\d,]*(?:\.\d{1,2})?"
     r"|(?:over|greater than|>)\s*\$?\d[\d,]*(?:\.\d{1,2})?", re.I)
 _AMOUNT_ANNOTATION_WORDS = {"x", "under", "amount", *"abcdefghijk"}
 
@@ -87,10 +87,9 @@ def annotated_amount(value):
     """normalize_amount, also reading one dollar range wrapped in a band letter or X mark.
 
     "B ($15,001-$50,000)", "A ($1,001-$15,000) X", "X under $100,001-$250,000".
-    Several ranges, other words, or a band letter that contradicts the range stay unknown.
+    Several ranges or other words stay unknown. Printed bounds are authoritative;
+    their group letter never supplies or overrides an amount.
     """
-    from analyzer.ocr.common import AMOUNT_MIDPOINTS
-
     amount = normalize_amount(value)
     if amount["amount_kind"] != "unknown" or not isinstance(value, str):
         return amount
@@ -102,15 +101,7 @@ def annotated_amount(value):
     letters = [word for word in words if len(word) == 1 and word != "x"]
     if not set(words) <= _AMOUNT_ANNOTATION_WORDS or len(letters) > 1:
         return amount
-    claim = normalize_amount(tokens[0])
-    if letters:
-        letter_midpoint = AMOUNT_MIDPOINTS.get(letters[0].upper())
-        lower = Decimal(claim["amount_lower"]) if claim["amount_lower"] is not None else None
-        upper = Decimal(claim["amount_upper"]) if claim["amount_upper"] is not None else None
-        if (letter_midpoint is None or lower is None or lower > letter_midpoint
-                or upper is not None and letter_midpoint > upper):
-            return amount
-    return claim
+    return normalize_amount(tokens[0].replace(";", "-"))
 
 
 def annotated_type(value, normalize):

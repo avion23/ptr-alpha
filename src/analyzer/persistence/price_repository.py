@@ -794,25 +794,38 @@ class PriceRepository:
                 {"ex_date": action_dates.dt.normalize(), "cash_amount": amounts}
             )
 
-        pair_results = []
-        for pair in combinations(sorted(frames), 2):
-            certification = certify_adjusted_price_generations(
+        pairs = list(combinations(sorted(frames), 2))
+
+        def pair_recency(pair):
+            return (
+                tuple(sorted(created_at[generation] for generation in pair)),
+                tuple(sorted(pair)),
+            )
+
+        ordered_pairs = sorted(
+            pairs,
+            key=lambda pair: (served_generation in pair, *pair_recency(pair)),
+            reverse=True,
+        )
+        certifications = {}
+        selected = None
+        for pair in ordered_pairs:
+            pair_certification = certify_adjusted_price_generations(
                 {generation: frames[generation] for generation in pair}, actions
             )
-            pair_results.append((pair, certification))
-        certified_pairs = [
-            (pair, certification)
-            for pair, certification in pair_results
-            if certification.get("certified")
-        ]
-        if not certified_pairs:
+            certifications[pair] = pair_certification
+            if pair_certification.get("certified"):
+                selected = (pair, pair_certification)
+                break
+
+        if selected is None:
             details = tuple(
                 {
                     "generations": pair,
-                    "reason": certification.get("reason", "uncertified"),
-                    "stats": certification.get("stats", {}),
+                    "reason": certifications[pair].get("reason", "uncertified"),
+                    "stats": certifications[pair].get("stats", {}),
                 }
-                for pair, certification in pair_results
+                for pair in pairs
             )
             reason = (
                 WindowUnavailableReason.INSUFFICIENT_WINDOW_OBSERVATIONS
@@ -825,19 +838,7 @@ class PriceRepository:
                 {"pairs": details},
             )
 
-        served_pairs = [
-            item for item in certified_pairs if served_generation in item[0]
-        ]
-        selection_pool = served_pairs or certified_pairs
-
-        def pair_recency(item):
-            pair, _ = item
-            return (
-                tuple(sorted(created_at[generation] for generation in pair)),
-                tuple(sorted(pair)),
-            )
-
-        selected_pair, certification = max(selection_pool, key=pair_recency)
+        selected_pair, certification = selected
         generation_id = (
             served_generation
             if served_generation in selected_pair

@@ -10,6 +10,7 @@ price generation; anything else is reported, not repaired.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from enum import Enum
 
 import numpy as np
@@ -169,7 +170,7 @@ def endpoint_closes(
 
 
 def excess_return(
-    closes: dict[tuple[str, int], tuple[float, object, object, object]],
+    closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     ticker: str,
     start,
     rule: StartRule,
@@ -187,7 +188,7 @@ def excess_return(
 
 
 def excess_return_for_window(
-    closes: dict[tuple[str, int], tuple[float, object, object, object]],
+    closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     ticker: str,
     entry,
     exit_date,
@@ -233,7 +234,7 @@ def excess_return_for_window(
 
 
 def session_close(
-    closes: dict[tuple[str, int], tuple[float, object, object, object]],
+    closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     ticker: str,
     session: pd.Timestamp,
 ) -> float:

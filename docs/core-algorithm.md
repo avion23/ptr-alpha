@@ -1,6 +1,6 @@
 # Core algorithm
 
-One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py`, `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` on branch `member-score`.
+One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py`, `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py`, integrated on `main` at `45b7c851` (originated on branch `member-score`).
 
 ## Quantities
 
@@ -88,3 +88,16 @@ Reported on every evaluation run. They are measurements, not gates.
 - Follower return, informational: slope -0.267pp per SD, SE 0.192.
 - Known defects that could hide persistence: 25% of purchase episodes have no price (acquired and delisted names missing, some large caps excluded as non-comparable); 40% of purchase rows have no usable ticker or member; options and sales are not scored; scanned filings are only partly admitted.
 - 22 specifications were run before the member-score module existed; none reached |t| = 2. Count every further variant.
+
+## Post-repair registered results (2026-11-07)
+
+The five fixed specifications registered with the core validity checks and the single jurisdiction contrast completed on snapshot `ecd9778f657948919eb5d91e0d5d8317`. The four core diagnostics completed on computational start 2 and were not rerun after the later allocation-only memory fix; the jurisdiction contrast completed on start 4 after three unsuccessful empty attempts. These remain historical re-estimations, not fresh-holdout confirmation. The existing Q1 availability and maturity rules above are still the rules in current `main`: score history requires both disclosure and Q1 exit before the score date. Since the frozen evaluation base, `45b7c851` changed only the close-map allocation path; the synthetic before/after output was identical. No criterion, threshold, horizon, cohort, or diagnostic was changed and no variant was added.
+
+| Fixed diagnostic | Estimate (SE) | 95% interval | Units |
+|---|---:|---|---|
+| Member persistence, pp per score SD | -0.190 (0.177) | [-0.537, +0.157] | 13,106 units; 123 months |
+| Member calibration, pp per pp | -6.785 (5.959) | [-18.464, +4.894] | 13,106 units; 123 months |
+| Stock adding-up, all stocks, pp per pp | -5.738 (4.953) | [-15.446, +3.969] | 14,037 units; 123 months |
+| Stock adding-up, at least two buyers, pp per pp | -2.312 (2.423) | [-7.061, +2.436] | 2,567 units; 94 months |
+
+The separate signed jurisdiction contrast was +0.823471 pp/90 days (SE 0.639702; 95% CI [-0.430345, +2.077287]; 7,000 episodes, 177 members, 128 months; MDE 1.791166 pp versus the +1.00 pp threshold). Its uncertainty is conditional on the registered member/month clustering, not issuer- or overlapping-window-robust. All five results are measurements only; there is no hypothesis verdict. The jurisdiction protocol remains the frozen design at `d80c1f4805240b21e2f002be9550ec6688c2e9ec`, SHA-256 `108fcbeca3067c4eb54a4726f62ec953718eb69000eb8a2e6870146effff69b4`; current status is not a design amendment. See the [completed report](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/report.md) and [core result log](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/core-validity-attempt-2.log).

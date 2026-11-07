@@ -1,7 +1,12 @@
-# Decision receipts: ledger-anchored publication
+# Decision receipts: ledger-anchored publication for selected commands
 
-Every production decision boundary publishes a receipt. This note describes the
-mechanism, the guarantees, and — honestly — the residual risk.
+The current CLI publishes receipts after successful `analyze --ticker` and
+`analyze --mode tickers` results with data; `setups` publishes by default and
+can opt out with `--no-receipt`. This is not a receipt for every production
+decision boundary: `recommend`, `member-score`, and backtests do not currently
+publish these receipts. This note describes the receipt
+mechanism, its guarantees, and — honestly — the residual risk for the paths that
+use it.
 
 ## Layout
 
@@ -60,8 +65,9 @@ integrity-only, and consensus receipts are snapshot-only. Verification does not
 rewrite receipts or migrate recipes.
 
 A receipt with no ledger entry, or a missing/corrupt ledger, is a mismatch —
-never a pass. Publication shares one code path for all boundaries (`_publish`);
-a receipt write failure is logged and propagated so serving fails closed.
+never a pass. The receipt-producing CLI paths share one publication code path
+(`_publish`); a receipt write failure is logged and propagated so those serving
+paths fail closed. `setups --no-receipt` skips publication by explicit option.
 
 ## Residual risk (read this before claiming immutability)
 

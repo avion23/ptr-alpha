@@ -14,6 +14,7 @@ class ExtractionLane(str, Enum):
     LOCAL = "local"
     GEMINI = "gemini"
     GLM = "glm"
+    MANUAL = "manual"  # parent-supplied result only; no worker/provider lane
 
 
 class ExtractionOutcome(str, Enum):

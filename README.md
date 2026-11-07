@@ -223,7 +223,7 @@ Price coverage is partial. The 2026-11-06 price-coverage assessment reported end
 
 The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The offline recommendation flag preserves those study ranges, not a complete legal assessment of committee authority. Four ambiguous source quarters and missing assignments/SIC remain unknown.
 
-The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Its single registered run is complete on the frozen post-repair snapshot. The 2026-11-07 report records all five fixed results:
+The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Its single registered contrast is complete on the frozen post-repair snapshot. The 2026-11-07 report records all five fixed results:
 
 | Fixed result | Estimate (SE) | 95% interval | Units |
 | --- | ---: | --- | --- |

@@ -83,7 +83,7 @@ All three recommendation rules display committee jurisdiction for their already-
 
 `analyze --mode ranks` and `analyze --mode tickers` remain available as separate legacy analyses; neither is an alias for `member-score` or `recommend`. The July and August old-list rules are now separately selectable through `recommend --rule`; their historical variants remain distinct.
 
-The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. They are not established estimates of a repeatable edge or actual follower profit; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
+The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. These historical point estimates do not establish a repeatable edge or verified follower profitability; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
 
 ## Return math and first-principles boundary
 
@@ -223,7 +223,17 @@ Price coverage is partial. The 2026-11-06 price-coverage assessment reported end
 
 The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The offline recommendation flag preserves those study ranges, not a complete legal assessment of committee authority. Four ambiguous source quarters and missing assignments/SIC remain unknown.
 
-The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Run it once only after the expanded input snapshot and classification inputs are frozen. Its two-way member/month interval is conditional, not fully robust to issuer reuse or overlapping windows. A post-repair historical re-estimation is not a fresh holdout.
+The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Its single registered run is complete on the frozen post-repair snapshot. The 2026-11-07 report records all five fixed results:
+
+| Fixed result | Estimate (SE) | 95% interval | Units |
+| --- | ---: | --- | --- |
+| Signed jurisdiction contrast, pp/90 days | +0.823 (0.640) | [-0.430, +2.077] | 7,000 episodes; 177 members; 128 months |
+| Member persistence, pp/score SD | -0.190 (0.177) | [-0.537, +0.157] | 13,106 units; 123 months |
+| Member calibration, pp/pp | -6.785 (5.959) | [-18.464, +4.894] | 13,106 units; 123 months |
+| Stock adding-up, all stocks, pp/pp | -5.738 (4.953) | [-15.446, +3.969] | 14,037 units; 123 months |
+| Stock adding-up, at least two buyers, pp/pp | -2.312 (2.423) | [-7.061, +2.436] | 2,567 units; 94 months |
+
+The jurisdiction MDE is 1.791 pp, above the registered +1.00 pp threshold; its interval includes both zero and that threshold. Uncertainty is conditional on member/month clustering, not issuer- or overlapping-window-robust. All five are historical re-estimations, not fresh-holdout confirmation, and none gives a hypothesis verdict. The core diagnostics completed on computational start 2 and were not rerun after the later allocation-only memory fix; the jurisdiction contrast completed on start 4 after three unsuccessful empty attempts. All six starts are retained in the [run report](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/report.md). The frozen statistical protocol remains identified by commit `d80c1f4805240b21e2f002be9550ec6688c2e9ec` and SHA-256 `108fcbeca3067c4eb54a4726f62ec953718eb69000eb8a2e6870146effff69b4`.
 
 The old-list reconstruction reported August and July 90-day SPY-relative point estimates above, but does not establish actual follower profitability. `member-score-eval` separately reports Q1 member persistence/calibration and stock adding-up with uncertainty. None of these reports is an automatic hypothesis verdict.
 

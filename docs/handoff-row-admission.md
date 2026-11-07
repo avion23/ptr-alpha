@@ -1,3 +1,5 @@
+> **Historical / superseded handoff.** For current status, see [`worklog.csv`](../worklog.csv). Historical decisions and results below are preserved.
+
 # Row admission: handoff
 
 Branch `row-admission` (from main `e8654a8d`), worktree `/home/ubuntu/worktrees/insider-row-admission`.

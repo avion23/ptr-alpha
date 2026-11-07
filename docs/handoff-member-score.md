@@ -1,3 +1,5 @@
+> **Historical / superseded handoff.** For current status, see [`worklog.csv`](../worklog.csv). Historical decisions and results below are preserved.
+
 # Member score: handoff
 
 Branch `member-score`, worktree `/home/ubuntu/worktrees/insider-member-score`. Snapshot dd4201cc (read-only).

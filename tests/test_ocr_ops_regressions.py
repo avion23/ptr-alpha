@@ -46,7 +46,7 @@ def stored(tmp_path, monkeypatch):
 
 
 def cache_and_insert(stored, notification='01/20/24'):
-    from analyzer.ocr import coordinator, review, workers
+    from analyzer.ocr import coordinator, workers
     from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle
 
     path, pdf, digest = stored
@@ -69,19 +69,12 @@ def cache_and_insert(stored, notification='01/20/24'):
             "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
             "page_outcomes": [{"page_number": 1, "outcome": "transactions"}],
         })
-        review.prepare_review(result, path.parent)
-        report = review.review_report_template(result)
-        projection, = review.review_material(result)["projection"]
-        assert (projection["ticker"], projection["transaction_type"], projection["transaction_date"],
-                projection["notification_date"], projection["amount_raw"], projection["owner_code"]) == (
-                    "AAPL", "Purchase", "2024-01-15", "2024-01-20" if notification else None, "$12,345.67", "SP")
-        report["evidence"] = "Unit oracle: synthetic Jane Doe House PTR filed 02/01/24, one Apple row."
-        report["pages"][0].update(outcome="transactions", evidence="Entire page has only the declared Apple row; no examples or omissions.")
-        report["rows"][0]["evidence"] = f"Apple (AAPL), Purchase, 01/15/24, notification {notification or 'blank'}, $12,345.67, SP; no option or instrument terms."
-        report["omissions_checked"] = True
-        review.record_review(result, path.parent, report, verdict="pass", human_reviewed=True)
         result_path = workers._publish(result, str(path.parent / 'pipeline'))
         assert coordinator._ingest(db, result, Path(result_path), path.parent, None) == "accepted"
+        assert db.conn.execute("""SELECT ticker,transaction_type,transaction_date,
+            notification_date,amount_raw,owner_code FROM canonical_transactions""").fetchone() == (
+                "AAPL", "Purchase", date(2024, 1, 15), date(2024, 1, 20) if notification else None,
+                "$12,345.67", "SP")
 
 
 @pytest.mark.parametrize(

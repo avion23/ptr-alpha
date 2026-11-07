@@ -780,72 +780,8 @@ def run_pipeline(
                         delays.append(delay)
                 return time.monotonic() + min(delays) if delays else None
 
-            review_seen = {}
-            review_poll_seconds = 30
-            next_review_poll = 0.0
-
-            def poll_review_inbox():
-                """Apply changed native review selectors to their registered raw result only."""
-                from analyzer.ocr.ingestion import read_work_artifact
-
-                review_dir = spool / "reviews"
-                try:
-                    paths = sorted(review_dir.glob("*.json"))
-                except OSError:
-                    return
-                present = {path.name for path in paths}
-                for missing in review_seen.keys() - present:
-                    del review_seen[missing]
-                for selector_path in paths:
-                    raw_id = selector_path.stem
-                    if (len(raw_id) != 64
-                            or any(char not in "0123456789abcdef" for char in raw_id)):
-                        continue
-                    try:
-                        stat = selector_path.stat()
-                        content = read_work_artifact(base, selector_path)
-                    except (OSError, RuntimeError):
-                        continue
-                    content_sha = hashlib.sha256(content).hexdigest()
-                    stat_signature = (stat.st_mtime_ns, stat.st_size, content_sha)
-                    previous = review_seen.get(selector_path.name)
-                    if previous is not None and previous[:3] == stat_signature:
-                        continue
-                    try:
-                        selection = json.loads(content)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        signature = (*stat_signature, raw_id, None)
-                        review_seen[selector_path.name] = signature
-                        continue
-                    binding_data = selection.get("binding") if isinstance(selection, dict) else None
-                    verdict_sha = selection.get("verdict_sha256") if isinstance(selection, dict) else None
-                    signature = (*stat_signature, raw_id, verdict_sha)
-                    if (not isinstance(binding_data, dict)
-                            or binding_data.get("raw_result_id") != raw_id
-                            or not isinstance(verdict_sha, str) or len(verdict_sha) != 64
-                            or any(char not in "0123456789abcdef" for char in verdict_sha)):
-                        review_seen[selector_path.name] = signature
-                        continue
-                    row = db.conn.execute("""SELECT path, task_id, attempt_id, finished_at FROM extraction_results
-                        WHERE result_id = ?""", [raw_id]).fetchone()
-                    if row is None:
-                        # A selector may arrive just before its worker result is registered.
-                        continue
-                    review_seen[selector_path.name] = signature
-                    path, task_id, attempt_id, finished_at = row
-                    if finished_at is not None:
-                        effective = db.work.effective_admission_decision(dict(
-                            result_id=raw_id, task_id=task_id, attempt_id=attempt_id, path=path))
-                        if effective["state"] not in {"needs_review", "blocked"}:
-                            continue
-                    receive(path)
-
             completed = 0
             while True:
-                now = time.monotonic()
-                if now >= next_review_poll:
-                    poll_review_inbox()
-                    next_review_poll = time.monotonic() + review_poll_seconds
                 if not seeds_done:
                     window = max(1, sum(capacities.values()) * 2)
                     budget = window - len(ready(lanes[0], window))
@@ -890,13 +826,12 @@ def run_pipeline(
                     if retry_wakeup is not None:
                         # Unknown quota errors retain their whole-lane backoff.
                         deadline = max(retry_wakeup, lane_backoff[ExtractionLane.GLM])
-                        delay = min(deadline, next_review_poll) - time.monotonic()
+                        delay = deadline - time.monotonic()
                         if delay > 0:
                             time.sleep(delay)
                         continue
                     break
-                wakeups.append(next_review_poll)
-                timeout = max(0, min(wakeups) - time.monotonic())
+                timeout = max(0, min(wakeups) - time.monotonic()) if wakeups else None
                 done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
                 for future in done:
                     work = running.pop(future)

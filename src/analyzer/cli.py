@@ -734,43 +734,6 @@ def parse(
 
 
 @app.command()
-def ocr_review_prepare(
-    result_path: Path = typer.Argument(..., help="Immutable pipeline result JSON"),
-    data_dir: str = typer.Option("data", help="Data root containing the sealed PDF"),
-    supersedes_admission_decision: str | None = typer.Option(
-        None, "--supersedes-admission-decision", help="Retraction result ID supplied by the operator; owner validates currentness at admission"),
-    source_proposal: Path | None = typer.Option(None, "--source-proposal", help="Explicit AI source-ledger proposal JSON; original result stays unchanged"),
-):
-    """Freeze source review (no API); retractions get report-template-DECISION_ID.json."""
-    from analyzer.ocr.review import prepare_review
-    from analyzer.ocr.workers import load_result
-    import json
-
-    print(prepare_review(load_result(result_path), data_dir,
-                         supersedes_admission_decision_id=supersedes_admission_decision,
-                         source_proposal=json.loads(source_proposal.read_text()) if source_proposal else None))
-
-
-@app.command()
-def ocr_review_record(
-    result_path: Path = typer.Argument(..., help="The unchanged immutable result JSON"),
-    report: Path = typer.Argument(..., help="Completed grounded checklist; retain its supersedes_admission_decision_id"),
-    verdict: str = typer.Option(..., help="pass or fail; silver findings may only fail"),
-    human_reviewed: bool = typer.Option(False, "--human-reviewed", help="Operator confirms actual all-pages, all-rows source review"),
-    ai_source_reviewed: bool = typer.Option(False, "--ai-source-reviewed", help="Locally attest two independent AI sessions actually checked frozen source pages; NOT human review"),
-    data_dir: str = typer.Option("data"),
-):
-    """Record a local review; this does not admit rows or release quality holds."""
-    import json
-    from analyzer.ocr.review import record_review
-    from analyzer.ocr.workers import load_result
-
-    entry = record_review(load_result(result_path), data_dir, json.loads(report.read_text()),
-                          verdict=verdict, human_reviewed=human_reviewed, ai_source_reviewed=ai_source_reviewed)
-    print(json.dumps(entry, sort_keys=True))
-
-
-@app.command()
 def pipeline(
     data_dir: str = typer.Option("data", help="Data directory"),
     year: list[int] | None = typer.Option(None, "--year", help="Official archive year; repeatable"),
@@ -783,7 +746,7 @@ def pipeline(
     gemini_workers: int = typer.Option(0, min=0, help="Explicit billable Gemini slots; zero disables Gemini"),
     glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
     refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
-    replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored GLM/Gemini results of documents without canonical rows; no workers, no dispatch, one snapshot"),
+    replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored API/manual results of documents without canonical rows; no workers, no dispatch, one snapshot"),
 ):
     """Run the durable document coordinator, or inspect its published status."""
     import json

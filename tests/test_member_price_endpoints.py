@@ -1,10 +1,12 @@
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import UTC, date, datetime
 
 import duckdb
 import pandas as pd
 import pytest
 
-from analyzer import member_score_data
+from analyzer import member_score, member_score_data
 from analyzer.excess_return import (
     ReturnStatus,
     StartRule,
@@ -339,6 +341,157 @@ def test_current_cor_generation_is_excluded_before_fast_global_return():
     assert result.loc[0, "q1_exclusion_reason"] == "legacy_COR_issuer_history_unavailable"
     assert pd.isna(result.loc[0, "q1_entry_close"])
     assert pd.isna(result.loc[0, "q1_exit_close"])
+
+
+def _union_add_returns_oracle(monkeypatch, episodes, closes, selections):
+    """Run add_returns with the old per-row dict union as its test oracle."""
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            member_score, "ChainMap", lambda overrides, base: base | overrides
+        )
+        return add_returns(episodes, closes, selections)
+
+
+def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_inputs(
+    monkeypatch,
+):
+    class NoIterationMapping(Mapping):
+        def __init__(self, values):
+            self.values = values
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+        def __iter__(self):
+            raise AssertionError("add_returns must not iterate/copy the closes mapping")
+
+        def __len__(self):
+            return len(self.values)
+
+    episodes = pd.DataFrame(
+        {
+            "person_id": ["p1", "p2", "p3", "p4", "p5", "p6"],
+            "ticker": ["AAA", "BBB", "CCC", "DDD", "EEE", "COR"],
+            "transaction_date": pd.to_datetime(
+                [
+                    "2024-01-02",
+                    "2024-01-03",
+                    "2024-01-04",
+                    "2024-01-05",
+                    "2024-01-08",
+                    "2021-08-04",
+                ]
+            ),
+            "disclosure_date": pd.to_datetime(
+                [
+                    "2024-01-10",
+                    "2024-01-11",
+                    "2024-01-12",
+                    "2024-01-13",
+                    "2024-01-16",
+                    "2021-08-10",
+                ]
+            ),
+            "n_filings": [1, 2, 1, 3, 1, 1],
+        }
+    )
+
+    def close(value, generation="g1", status="comparable"):
+        return float(value), generation, status, _PRICE_BASIS
+
+    closes = {}
+    windows = {}
+    for index, row in episodes.iloc[:5].iterrows():
+        entry, exit_date = return_window(row["transaction_date"], StartRule.ON_OR_AFTER)
+        windows[index] = entry, exit_date
+        closes[(row["ticker"], entry.value)] = close(100 + index)
+        closes[(row["ticker"], exit_date.value)] = close(110 + index)
+        closes[("SPY", entry.value)] = close(400)
+        closes[("SPY", exit_date.value)] = close(420)
+
+    terminal_date = pd.Timestamp("2024-02-14")
+    closes[("SPY", terminal_date.value)] = close(405)
+    selections = {
+        0: {
+            "endpoint_closes": {
+                ("AAA", windows[0][0].value): close(90),
+                ("AAA", windows[0][1].value): close(130),
+            },
+            "window_status": "certified",
+        },
+        1: {
+            "entry_date": windows[1][0],
+            "exit_date": terminal_date,
+            "endpoint_closes": {
+                ("BBB", windows[1][0].value): close(95),
+                ("BBB", terminal_date.value): close(125),
+            },
+            "terminal": True,
+            "terminal_status": "accepted",
+            "window_status": "certified",
+            "terminal_kind": "acquisition",
+            "terminal_event_date": pd.Timestamp("2024-02-15"),
+            "terminal_evidence_available_date": pd.Timestamp("2024-02-16"),
+            "terminal_source": "issuer-test",
+            "terminal_reference": "release-1",
+        },
+        2: {
+            "endpoint_closes": {
+                ("CCC", windows[2][0].value): close(101),
+                ("CCC", windows[2][1].value): close(115),
+            },
+            "window_status": "certified",
+        },
+        3: {
+            "endpoint_closes": {
+                ("DDD", windows[3][0].value): close(100, "g2"),
+                ("DDD", windows[3][1].value): close(115, "g3"),
+            },
+            "window_status": "certified",
+        },
+        5: {
+            "window_status": "historical_issuer_unavailable",
+            "terminal_status": "historical_issuer_unavailable",
+        },
+    }
+    # Exercise the missing-benchmark path for CCC while leaving its stock closes available.
+    closes.pop(("SPY", windows[2][1].value))
+
+    episodes_before = episodes.copy(deep=True)
+    closes_before = closes.copy()
+    selections_before = deepcopy(selections)
+    guarded_closes = NoIterationMapping(closes)
+    guarded_selections = {
+        index: {
+            **selection,
+            **(
+                {"endpoint_closes": NoIterationMapping(selection["endpoint_closes"])}
+                if selection.get("endpoint_closes")
+                else {}
+            ),
+        }
+        for index, selection in selections.items()
+    }
+
+    actual = add_returns(episodes, guarded_closes, guarded_selections)
+
+    assert episodes.equals(episodes_before)
+    assert closes == closes_before
+    assert selections == selections_before
+    expected = _union_add_returns_oracle(monkeypatch, episodes, closes, selections)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert actual["q1_status"].tolist() == [
+        "ok",
+        "ok",
+        "missing_price",
+        "noncomparable",
+        "ok",
+        "noncomparable",
+    ]
+    assert actual.loc[0, "q1_entry_close"] == 90.0
+    assert actual.loc[0, "q1_exit_close"] == 130.0
+    assert actual.loc[1, "q1_exit"] == terminal_date
+    assert actual.loc[1, "q1_outcome_available_date"] == pd.Timestamp("2024-02-16")
 
 
 def test_q2_after_disclosure_start_rule_is_unchanged():

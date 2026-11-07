@@ -41,6 +41,8 @@ edge is 0: members cannot be told apart and the table is not a ranking.
 from __future__ import annotations
 
 import math
+from collections import ChainMap
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -126,7 +128,7 @@ def return_keys(episodes: pd.DataFrame) -> set[tuple[str, pd.Timestamp]]:
 
 def add_returns(
     episodes: pd.DataFrame,
-    closes: dict,
+    closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     selections: dict | None = None,
 ) -> pd.DataFrame:
     """Add Q1 and selected-window metadata to each episode.
@@ -155,7 +157,7 @@ def add_returns(
         exit_date = pd.Timestamp(selection.get("exit_date", scheduled_exit)).normalize()
         row_closes = closes
         if selection.get("endpoint_closes"):
-            row_closes = closes | selection["endpoint_closes"]
+            row_closes = ChainMap(selection["endpoint_closes"], closes)
         exclusion = historical_price_exclusion(row["ticker"], row["transaction_date"])
         result = (
             (math.nan, ReturnStatus.NONCOMPARABLE)

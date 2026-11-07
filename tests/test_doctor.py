@@ -63,6 +63,9 @@ class DoctorIntegrationTest(TestCase):
         stamp = datetime.now(timezone.utc).timestamp() - heartbeat_age_s
         os.utime(heartbeat, (stamp, stamp))
         env["DOCTOR_HEARTBEAT"] = str(heartbeat)
+        staging_root = alerts / "glm-backlog"
+        staging_root.mkdir()
+        env["DOCTOR_STAGING_ROOT"] = str(staging_root)
         _install_crontab_fixture(alerts, env)
         result = subprocess.run(
             [sys.executable, str(REPO / "scripts" / "doctor.py")],
@@ -103,6 +106,9 @@ class DoctorIntegrationTest(TestCase):
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
         env["DOCTOR_HEARTBEAT"] = str(tmp / "absent-heartbeat")
+        staging_root = tmp / "glm-backlog"
+        staging_root.mkdir()
+        env["DOCTOR_STAGING_ROOT"] = str(staging_root)
         _install_crontab_fixture(tmp, env)
         result = subprocess.run(
             [sys.executable, str(REPO / "scripts" / "doctor.py")],
@@ -115,3 +121,31 @@ class DoctorIntegrationTest(TestCase):
         )
         self.assertEqual(1, result.returncode)
         self.assertIn("has never fired", result.stdout + result.stderr)
+
+    def test_staged_success_needs_no_retired_audit_metadata(self):
+        import json
+
+        from scripts.doctor import _ocr_staging_check
+
+        staging = Path(tempfile.mkdtemp(prefix="doctor-staging-"))
+        record = staging / "2026" / "20001.json"
+        record.parent.mkdir()
+        now = datetime.now(timezone.utc).timestamp()
+        record.write_text(
+            json.dumps(
+                {
+                    "doc_id": "20001",
+                    "parse_status": "success",
+                    "parsed_at_utc": datetime.fromtimestamp(
+                        now - 30 * 86_400, timezone.utc
+                    ).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        result = _ocr_staging_check(staging, now=now)
+
+        self.assertTrue(result.ok, result.detail)
+        self.assertIn("1 success / 0 no_txs / 0 error", result.detail)
+        self.assertNotIn("audit", result.detail)

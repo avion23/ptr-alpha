@@ -34,14 +34,11 @@ from analyzer.persistence.ownership import (  # noqa: E402
     publication_state,
     resolve_read_path,
 )
-from scripts.audit_sample import doc_fail_severity, verdict_of  # noqa: E402
 
 CANONICAL = Path(os.environ.get("DOCTOR_CANONICAL", str(REPO / "data" / "congress.duckdb")))
 RECEIPTS = REPO / "data" / "recommendations" / "receipts.log"
 PRICES_CRON = REPO / "data" / "logs" / "prices-cron"
-# Active GLM staging root (data/staging/glm-backlog). The retired Gemini
-# staging DBs (data/.staging/rescrape) are gone; that scan was dropped with
-# them (review finding 12).
+# Active GLM staging root (data/staging/glm-backlog).
 STAGING_ROOT = Path(
     os.environ.get("DOCTOR_STAGING_ROOT", str(REPO / "data" / "staging" / "glm-backlog"))
 )
@@ -55,12 +52,8 @@ MAX_PRICE_LAG_SESSIONS = 8
 ARTIFACT_MAX_AGE_DAYS = 10
 # Daily doctor cadence plus slack before "the monitor itself is dead".
 HEARTBEAT_MAX_AGE_HOURS = 36
-# Staging error records must be retried nightly; one week of an unchanged
-# error record means the retry path is starved (finding 12).
+# A staged error that remains unresolved for a week is stale.
 OCR_ERROR_MAX_AGE_DAYS = 7
-# Staged successes await the pixel audit; two weeks at audit:null means the
-# sampler/auditor is not running (finding 12).
-OCR_AUDIT_MAX_AGE_DAYS = 14
 
 def check(
     canonical,
@@ -73,7 +66,7 @@ def check(
         *monitoring_checks(canonical, receipts_path=RECEIPTS, staging_root=staging_root),
         # 5. No unconsumed cron artifacts older than the grace window.
         _stale_artifacts(),
-        # 6. GLM staging observability: counts + retry/audit starvation.
+        # 6. GLM staging observability: counts, stale errors, and promotion journal.
         _ocr_staging_check(staging_root),
         # 9. Dead-man switch: the daily doctor cron must be beating. Catches a
         # broken/edited-away wrapper while doctor itself still runs.
@@ -141,7 +134,7 @@ def _heartbeat() -> FreshnessCheck:
 
 
 # --------------------------------------------------------------------------
-# GLM OCR staging observability (review finding 12)
+# GLM OCR staging observability
 # --------------------------------------------------------------------------
 
 
@@ -160,12 +153,8 @@ def _ocr_staging_check(
 ) -> FreshnessCheck:
     """Scan data/staging/glm-backlog/<year>/*.json.
 
-    Reports disposition counts (success / no_txs / error / audit pass /
-    critical-fail / cosmetic-fail / unaudited / promoted-consumed-absent) and
-    FAILs on the two starvation modes an exit-0 stage run can hide: error
-    records that no nightly retry has touched for a week, and staged successes
-    still audit:null after two weeks (the pixel-audit sampler is not running).
-    Unreadable records are an evidence gap and fail loudly with the file named.
+    Reports disposition counts and promoted-consumed-absent. Unreadable records
+    and stale parse errors fail loudly with the file named.
     """
     name = "staging.ocr.backlog"
     if not staging_root.exists():
@@ -176,29 +165,8 @@ def _ocr_staging_check(
         )
     now = now if now is not None else time.time()
     counts = {"success": 0, "no_txs": 0, "error": 0, "other": 0}
-    audit_pass = audit_critical_fail = audit_cosmetic_fail = audit_none = 0
-    asset_review_unaudited = 0
     starved_errors: list[str] = []
-    audit_starved: list[str] = []
     unreadable: list[str] = []
-
-    # Match audit_sample.report's sticky, per-document worst-fail semantics.
-    # Its helper is the source of truth for severity and legacy handling.
-    audit_entries_by_doc: dict[str, list[dict]] = {}
-    try:
-        results = json.loads(
-            (staging_root / "audit-results.json").read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        results = []
-    if isinstance(results, list):
-        for entry in results:
-            if (
-                isinstance(entry, dict)
-                and "doc_id" in entry
-                and verdict_of(entry) in ("pass", "fail")
-            ):
-                audit_entries_by_doc.setdefault(str(entry["doc_id"]), []).append(entry)
 
     for path in sorted(staging_root.glob("[0-9][0-9][0-9][0-9]/*.json")):
         try:
@@ -211,52 +179,10 @@ def _ocr_staging_check(
             continue
         status = record.get("parse_status")
         counts[status if status in ("success", "no_txs", "error") else "other"] += 1
-        audit = record.get("audit")
-        doc_id = record.get("doc_id")
-        audit_entries = (
-            audit_entries_by_doc.get(str(doc_id), []) if doc_id is not None else []
-        )
-        fail_entries = [
-            entry for entry in audit_entries if verdict_of(entry) == "fail"
-        ]
-        if (
-            status == "success"
-            and record.get("asset_review") is True
-            and audit not in ("pass", "fail")
-            and not audit_entries
-        ):
-            asset_review_unaudited += 1
-        if fail_entries:
-            severity, _ = doc_fail_severity(fail_entries)
-            if severity == "cosmetic":
-                audit_cosmetic_fail += 1
-            else:
-                audit_critical_fail += 1
-        elif audit == "fail":
-            # Staging is stamped before the results history is appended. If a
-            # process stopped between those writes, honor the staged verdict;
-            # absent/invalid severity remains critical like a legacy result.
-            severity, _ = doc_fail_severity(
-                [{"verdict": "fail", "severity": record.get("audit_severity")}]
-            )
-            if severity == "cosmetic":
-                audit_cosmetic_fail += 1
-            else:
-                audit_critical_fail += 1
-        elif audit == "pass" or any(
-            verdict_of(entry) == "pass" for entry in audit_entries
-        ):
-            audit_pass += 1
-        else:
-            audit_none += 1
         stamp = _parse_stamp(record.get("parsed_at_utc"))
         age_days = None if stamp is None else (now - stamp) / 86_400
         if status == "error" and (age_days is None or age_days > OCR_ERROR_MAX_AGE_DAYS):
             starved_errors.append(_rel(path))
-        if status == "success" and audit is None and (
-            age_days is None or age_days > OCR_AUDIT_MAX_AGE_DAYS
-        ):
-            audit_starved.append(_rel(path))
 
     consumed_absent, promoted_journal_error = _promoted_consumed_absent(staging_root)
 
@@ -264,18 +190,11 @@ def _ocr_staging_check(
         f"{counts['success']} success / {counts['no_txs']} no_txs / "
         f"{counts['error']} error"
         + (f" / {counts['other']} other" if counts["other"] else "")
-        + f"; audit pass/critical-fail/cosmetic-fail/unaudited "
-        f"{audit_pass}/{audit_critical_fail}/{audit_cosmetic_fail}/{audit_none}"
-        + "; cosmetic fails are tracked, not blocking"
         + (
             f"; promoted-consumed-absent {consumed_absent}"
             if consumed_absent is not None
             else "; promoted-consumed-absent UNKNOWN"
         )
-    )
-    asset_review_info = (
-        f"\n    INFO: asset_review flagged, unaudited: {asset_review_unaudited} "
-        "(audit sampler draws these first)"
     )
     problems: list[str] = []
     if unreadable:
@@ -287,28 +206,20 @@ def _ocr_staging_check(
     if starved_errors:
         problems.append(
             f"{len(starved_errors)} error record(s) older than "
-            f"{OCR_ERROR_MAX_AGE_DAYS}d — nightly retry starved; delete the "
-            "record to re-stage it (select_candidates skips existing "
-            "records): " + ", ".join(starved_errors[:3])
-        )
-    if audit_starved:
-        problems.append(
-            f"{len(audit_starved)} staged success record(s) older than "
-            f"{OCR_AUDIT_MAX_AGE_DAYS}d still audit:null — pixel-audit "
-            "sampler not running (scripts/audit_sample.py sample / record): "
-            + ", ".join(audit_starved[:3])
+            f"{OCR_ERROR_MAX_AGE_DAYS}d — retry starved: "
+            + ", ".join(starved_errors[:3])
         )
     if promoted_journal_error is not None:
         details = [f"promoted journal evidence unavailable: {promoted_journal_error}"]
         details.extend(problems)
         return FreshnessCheck.unknown(
-            name, summary + "; " + "; ".join(details) + asset_review_info
+            name, summary + "; " + "; ".join(details)
         )
     if problems:
         return FreshnessCheck(
-            name, summary + "; " + "; ".join(problems) + asset_review_info, False
+            name, summary + "; " + "; ".join(problems), False
         )
-    return FreshnessCheck(name, summary + asset_review_info, True)
+    return FreshnessCheck(name, summary, True)
 
 
 def _promoted_consumed_absent(

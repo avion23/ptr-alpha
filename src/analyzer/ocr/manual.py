@@ -14,11 +14,13 @@ from analyzer.ocr.contracts import (
     WorkEnvelope,
 )
 
+# The original v1 hash included this value. It is part of immutable reading
+# identity, not the version of the admission rules used to replay that reading.
+_V1_IDENTITY_NORMALIZATION = "house-ocr-normalization-v6"
+
 
 def manual_extraction_recipe(model: str, reader_id: str, prompt_sha256: str) -> str:
     """Stable result identity; this labels a manual read, not a provider lane."""
-    from analyzer.ocr.normalization import NORMALIZATION_RECIPE
-
     for name, value in (("model", model), ("reader_id", reader_id)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} must be nonempty")
@@ -30,7 +32,7 @@ def manual_extraction_recipe(model: str, reader_id: str, prompt_sha256: str) -> 
         {
             "contract": "manual-schema4-v1",
             "model": model,
-            "normalization_recipe": NORMALIZATION_RECIPE,
+            "normalization_recipe": _V1_IDENTITY_NORMALIZATION,
             "reader_id": reader_id,
             "prompt_sha256": prompt_sha256,
         },

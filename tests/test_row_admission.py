@@ -279,6 +279,8 @@ def cell_findings(typed, cells):
     ({"amount_raw": "$50,001-$100,000"}, {"Amount": {"C $50,001-$100,000": "X", "D $100,001-$250,000": ""}}),
     ({"amount_raw": "$100,001-$250,000"}, {"Amount": "X under $100,001-$250,000"}),
     ({"amount_raw": "$1,001-$15,000"}, {"Amount": "A ($1,001-$15,000) X"}),
+    ({"amount_raw": "$15,001-$50,000"}, {"A ($1,001; $15,000)": "", "B ($15,001; $50,000)": "✓", "J (>$50,000,000)": ""}),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "A ($15,001-$50,000) X"}),
     ({"type": "Purchase"}, {"Type": "PURCHASE: X"}),
     ({"date": "02/26/25"}, {"Date": {"Date": "02/26/2025"}}),
 ])
@@ -287,7 +289,7 @@ def test_annotated_cells_that_agree_with_the_typed_value_produce_no_finding(type
 
 
 @pytest.mark.parametrize("typed,cells,reason", [
-    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($50,001-$100,000)"}, "source_unreadable_or_ambiguous"),
+    ({"amount_raw": "$15,001-$50,000"}, {"Amount": "B ($50,001-$100,000)"}, "typed_source_mismatch"),
     ({"amount_raw": "$15,001-$50,000"}, {"Amount": "C $50,001-$100,000: X"}, "typed_source_mismatch"),
     ({"amount_raw": "$15,001-$50,000"}, {"Amount": "$15,001-$50,000 or $50,001-$100,000"}, "source_unreadable_or_ambiguous"),
     ({"type": "Purchase"}, {"Type": "SALE: X"}, "typed_source_mismatch"),

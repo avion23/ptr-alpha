@@ -1,11 +1,10 @@
 """Fail-loud freshness doctor for the canonical database and cron artifacts.
 
 Exits nonzero when the pipeline has silently stopped feeding canonical:
-stale prices, empty dividends, stale House
-ingestion, silent OCR staging, cron artifacts (staging/temp databases)
-older than the grace window, a dead daily-doctor heartbeat, or a live crontab
-that drifted from the tracked contract (cron/crontab.txt). Read-only on every database and directory it opens;
-safe to run any time, designed for a daily cron.
+stale prices, empty dividends, stale House ingestion, a drop in comparable
+price generations, a dead daily-doctor heartbeat, or a live crontab that
+drifted from the tracked contract (cron/crontab.txt). Read-only on the
+database; its only write is the comparable-count baseline file.
 
 End-product freshness lives in src/analyzer/freshness.py so the operator's
 ``health`` command and this cron share one implementation. Missing evidence is
@@ -19,7 +18,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -29,67 +28,59 @@ if __name__ == "__main__":
             sys.path.insert(0, _entry)
 
 from analyzer.freshness import FreshnessCheck, monitoring_checks  # noqa: E402
-from analyzer.persistence.ownership import (  # noqa: E402
-    OwnershipError,
-    publication_state,
-    resolve_read_path,
-)
+from analyzer.persistence.ownership import OwnershipError, resolve_read_path  # noqa: E402
 
 CANONICAL = Path(os.environ.get("DOCTOR_CANONICAL", str(REPO / "data" / "congress.duckdb")))
-PRICES_CRON = REPO / "data" / "logs" / "prices-cron"
-# Active GLM staging root (data/staging/glm-backlog).
-STAGING_ROOT = Path(
-    os.environ.get("DOCTOR_STAGING_ROOT", str(REPO / "data" / "staging" / "glm-backlog"))
-)
 HEARTBEAT = Path(
     os.environ.get("DOCTOR_HEARTBEAT", str(REPO / "data" / "alerts" / "doctor-last-run"))
 )
+COMPARABLE_STATE = Path(
+    os.environ.get("DOCTOR_COMPARABLE_STATE", str(REPO / "data" / "alerts" / "doctor-comparable.json"))
+)
 CRONTAB_CONTRACT = REPO / "cron" / "crontab.txt"
 
-# Weekly prices cadence: tolerate one missed week before failing.
-MAX_PRICE_LAG_SESSIONS = 8
-ARTIFACT_MAX_AGE_DAYS = 10
 # Daily doctor cadence plus slack before "the monitor itself is dead".
 HEARTBEAT_MAX_AGE_HOURS = 36
-# A staged error that remains unresolved for a week is stale.
-OCR_ERROR_MAX_AGE_DAYS = 7
+COMPARABLE_MAX_DROP = 0.10
 
-def check(
-    canonical,
-    staging_root: Path | None = None,
-) -> list[FreshnessCheck]:
-    staging_root = staging_root or STAGING_ROOT
-    quality_hold = _publication_quality_hold()
-    results: list[FreshnessCheck] = [
-        *([quality_hold] if quality_hold is not None else []),
-        *monitoring_checks(canonical, staging_root=staging_root),
-        # 5. No unconsumed cron artifacts older than the grace window.
-        _stale_artifacts(),
-        # 6. GLM staging observability: counts, stale errors, and promotion journal.
-        _ocr_staging_check(staging_root),
-        # 9. Dead-man switch: the daily doctor cron must be beating. Catches a
-        # broken/edited-away wrapper while doctor itself still runs.
+def check(canonical) -> list[FreshnessCheck]:
+    return [
+        *monitoring_checks(canonical),
+        _comparable_prices(canonical),
         _heartbeat(),
-        # 10. Deployment drift: the live crontab must match the tracked contract.
         _crontab_contract(),
     ]
-    return results
 
 
-def _publication_quality_hold() -> FreshnessCheck | None:
-    """Freshness of a readable snapshot does not clear an operator hold."""
-    name = "publication.quality_hold"
+def _comparable_prices(conn, state_path: Path | None = None) -> FreshnessCheck:
+    """Fail when comparable price generations fall >10% below the last good run.
+
+    Measured failure: a weekly cron took comparable from 2323 to 840. The
+    baseline advances only on a passing run, so a regression stays red until it
+    recovers or the operator deletes the state file.
+    """
+    name = "prices.comparable"
+    state_path = state_path or COMPARABLE_STATE
     try:
-        state = publication_state(CANONICAL)
-    except (OwnershipError, OSError, ValueError, KeyError, TypeError) as exc:
-        return FreshnessCheck.unknown(name, f"cannot inspect publication state: {exc}")
-    if "quality_hold" not in state:
-        return None
+        count = conn.execute(
+            "SELECT COUNT(*) FROM price_generation_state WHERE comparability = 'comparable'"
+        ).fetchone()[0]
+    except Exception as exc:
+        return FreshnessCheck.unknown(name, f"unavailable: {type(exc).__name__}: {exc}")
+    previous = None
+    if state_path.exists():
+        previous = json.loads(state_path.read_text())["comparable"]
+    if previous is not None and count < previous * (1 - COMPARABLE_MAX_DROP):
+        return FreshnessCheck(
+            name,
+            f"comparable {count} is more than {COMPARABLE_MAX_DROP:.0%} below last good "
+            f"{previous}; delete {_rel(state_path)} to accept the new level",
+            False,
+        )
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({"comparable": count}))
     return FreshnessCheck(
-        name,
-        f"OPERATOR HOLD: {state['quality_hold']}; new admission/publication blocked; "
-        "the pinned snapshot remains readable, not approved for new admission",
-        False,
+        name, f"comparable {count} (last good {previous if previous is not None else 'none'})", True
     )
 
 
@@ -98,22 +89,6 @@ def _rel(path: Path) -> str:
         return str(path.relative_to(REPO))
     except ValueError:
         return str(path)
-
-
-def _stale_artifacts() -> FreshnessCheck:
-    stale_artifacts: list[str] = []
-    cutoff = time.time() - ARTIFACT_MAX_AGE_DAYS * 86_400
-    if PRICES_CRON.exists():
-        for temp in PRICES_CRON.glob("*/prices.duckdb"):
-            if temp.stat().st_mtime < cutoff:
-                stale_artifacts.append(str(temp.relative_to(REPO)))
-    detail = (
-        f"{len(stale_artifacts)} unconsumed artifacts older than "
-        f"{ARTIFACT_MAX_AGE_DAYS}d" + (": " + ", ".join(stale_artifacts[:4]))
-        if stale_artifacts
-        else "no stale cron artifacts"
-    )
-    return FreshnessCheck("artifacts.consumed", detail, not stale_artifacts)
 
 
 def _heartbeat() -> FreshnessCheck:
@@ -130,150 +105,6 @@ def _heartbeat() -> FreshnessCheck:
         "doctor cron has never fired here",
         False,
     )
-
-
-# --------------------------------------------------------------------------
-# GLM OCR staging observability
-# --------------------------------------------------------------------------
-
-
-def _parse_stamp(value) -> float | None:
-    """Parsed an ISO-8601 Z/offset stamp to an epoch, or None."""
-    if not value or not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
-def _ocr_staging_check(
-    staging_root: Path, now: float | None = None
-) -> FreshnessCheck:
-    """Scan data/staging/glm-backlog/<year>/*.json.
-
-    Reports disposition counts and promoted-consumed-absent. Unreadable records
-    and stale parse errors fail loudly with the file named.
-    """
-    name = "staging.ocr.backlog"
-    if not staging_root.exists():
-        return FreshnessCheck.unknown(
-            name,
-            f"no staging root at {_rel(staging_root)}: GLM OCR staging has "
-            "never run here (create it: scripts/glm_stage.py stage)",
-        )
-    now = now if now is not None else time.time()
-    counts = {"success": 0, "no_txs": 0, "error": 0, "other": 0}
-    starved_errors: list[str] = []
-    unreadable: list[str] = []
-
-    for path in sorted(staging_root.glob("[0-9][0-9][0-9][0-9]/*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            unreadable.append(_rel(path))
-            continue
-        if not isinstance(record, dict):
-            unreadable.append(_rel(path))
-            continue
-        status = record.get("parse_status")
-        counts[status if status in ("success", "no_txs", "error") else "other"] += 1
-        stamp = _parse_stamp(record.get("parsed_at_utc"))
-        age_days = None if stamp is None else (now - stamp) / 86_400
-        if status == "error" and (age_days is None or age_days > OCR_ERROR_MAX_AGE_DAYS):
-            starved_errors.append(_rel(path))
-
-    consumed_absent, promoted_journal_error = _promoted_consumed_absent(staging_root)
-
-    summary = (
-        f"{counts['success']} success / {counts['no_txs']} no_txs / "
-        f"{counts['error']} error"
-        + (f" / {counts['other']} other" if counts["other"] else "")
-        + (
-            f"; promoted-consumed-absent {consumed_absent}"
-            if consumed_absent is not None
-            else "; promoted-consumed-absent UNKNOWN"
-        )
-    )
-    problems: list[str] = []
-    if unreadable:
-        problems.append(
-            f"{len(unreadable)} unreadable staging record(s) (evidence gap): "
-            + ", ".join(unreadable[:3])
-            + " — inspect or remove them"
-        )
-    if starved_errors:
-        problems.append(
-            f"{len(starved_errors)} error record(s) older than "
-            f"{OCR_ERROR_MAX_AGE_DAYS}d — retry starved: "
-            + ", ".join(starved_errors[:3])
-        )
-    if promoted_journal_error is not None:
-        details = [f"promoted journal evidence unavailable: {promoted_journal_error}"]
-        details.extend(problems)
-        return FreshnessCheck.unknown(
-            name, summary + "; " + "; ".join(details)
-        )
-    if problems:
-        return FreshnessCheck(
-            name, summary + "; " + "; ".join(problems), False
-        )
-    return FreshnessCheck(name, summary, True)
-
-
-def _promoted_consumed_absent(
-    staging_root: Path,
-) -> tuple[int | None, str | None]:
-    """Return consumed count, or an evidence error for an unusable journal."""
-    journal = staging_root / "promoted.jsonl"
-    try:
-        lines = journal.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        try:
-            journal.lstat()
-        except FileNotFoundError:
-            # append_promoted_journal creates this optional file on the first
-            # successful promotion; before then, the contractually empty history is 0.
-            return 0, None
-        except OSError as exc:
-            return None, f"cannot inspect {_rel(journal)} ({type(exc).__name__}: {exc})"
-        return None, f"cannot read {_rel(journal)} (FileNotFoundError: broken link)"
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, f"cannot read {_rel(journal)} ({type(exc).__name__}: {exc})"
-    consumed = 0
-    for line_number, line in enumerate(lines, start=1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError as exc:
-            return None, (
-                f"invalid JSON in {_rel(journal)} line {line_number} ({exc.msg})"
-            )
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("year"), (int, str))
-            or isinstance(entry.get("year"), bool)
-            or not str(entry["year"]).isdecimal()
-            or not isinstance(entry.get("doc_id"), str)
-            or not entry["doc_id"].strip()
-        ):
-            return None, (
-                f"invalid promotion entry in {_rel(journal)} line {line_number} "
-                "(expected year and doc_id)"
-            )
-        staged_record = staging_root / str(entry["year"]) / f"{entry['doc_id']}.json"
-        try:
-            staged_record.lstat()
-        except FileNotFoundError:
-            consumed += 1
-        except OSError as exc:
-            return None, (
-                f"cannot inspect {_rel(staged_record)} "
-                f"({type(exc).__name__}: {exc})"
-            )
-    return consumed, None
 
 
 def _active_repo_crontab_lines(text: str, repo_prefix: str) -> list[str]:

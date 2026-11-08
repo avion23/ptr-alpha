@@ -135,10 +135,7 @@ def end_to_end_freshness(app_ctx: AppContext, data_dir: str) -> list[FreshnessCh
                 "end_to_end", f"unavailable: {type(exc).__name__}: {exc}"
             )
         ]
-    return monitoring_checks(
-        conn,
-        staging_root=Path(data_dir) / "staging" / "glm-backlog",
-    )
+    return monitoring_checks(conn)
 
 
 def _print_end_to_end_freshness(freshness: list[FreshnessCheck]) -> None:
@@ -162,7 +159,7 @@ def health(
         False,
         "--strict-freshness",
         help="Fail (exit 1) when canonical end products (prices/dividends/"
-        "house-ingestion/ocr-staging) are stale or unknown, not just "
+        "house-ingestion) are stale or unknown, not just "
         "when a chamber is out of window",
     ),
     data_dir: str = typer.Option("data", help="Data directory"),

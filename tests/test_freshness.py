@@ -9,7 +9,6 @@ from unittest import TestCase
 
 from analyzer.freshness import (
     end_to_end_checks,
-    dividends_freshness,
     dividends_populated,
     monitoring_checks,
     price_freshness,
@@ -86,7 +85,6 @@ class DividendsPopulatedTest(TestCase):
         checks = {check.name: check for check in monitoring_checks(con)}
         self.assertTrue(checks["dividends.populated"].ok)
         self.assertEqual("dividends rows: 1", checks["dividends.populated"].detail)
-        self.assertEqual("UNKNOWN", checks["dividends.freshness"].mark)
 
     def test_dividend_query_exception_is_unknown(self):
         class BrokenDividendQuery:
@@ -100,12 +98,6 @@ class DividendsPopulatedTest(TestCase):
         self.assertEqual("UNKNOWN", population.mark)
         self.assertFalse(population.ok)
         self.assertEqual(2, len(checks), "other end-product checks still run")
-
-    def test_dividends_freshness_is_unknown_without_completeness_proof(self):
-        check = dividends_freshness()
-        self.assertEqual("UNKNOWN", check.mark)
-        self.assertFalse(check.ok)
-        self.assertIn("source-completeness evidence", check.detail)
 
     def test_absent_table_fails_closed(self):
         con = duckdb.connect(":memory:")

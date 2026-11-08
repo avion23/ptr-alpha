@@ -189,7 +189,7 @@ def _exhaustive_window_oracle(
     for pair in pairs:
         if pair_calls is not None:
             pair_calls.append(pair)
-        certification = price_source.certify_adjusted_price_generations(
+        certification = price_source.certify_generations_jointly(
             {generation: frames[generation] for generation in pair}, actions
         )
         pair_results.append((pair, certification))

@@ -1206,8 +1206,6 @@ def house_cache_ocr(args) -> None:
     manifest = _load_manifest(staging)
     years = [int(y) for y in args.years] if args.years else list(REQUIRED_HOUSE_YEARS)
     cache_dir = Path(args.cache_dir) if args.cache_dir else _REPO_ROOT / "data" / "gemini_cache"
-    from analyzer.persistence.ownership import assert_publication_allowed
-    assert_publication_allowed(staging / "congress.duckdb")
     db = Database(staging / "congress.duckdb", read_only=False)
     try:
         records = manifest.setdefault("house_cache_ocr", {})

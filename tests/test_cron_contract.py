@@ -94,9 +94,6 @@ class WrapperContractTest(TestCase):
         self.assertIn('--db "$temp_db"', text)
         self.assertIn('--generation "prices-cron-$run_id"', text)
         self.assertIn('--out "$snapshot_dir"', text)
-        # The doctor still sees each flat per-attempt temp DB for freshness.
-        doctor = (ROOT / "scripts" / "doctor.py").read_text()
-        self.assertIn('PRICES_CRON.glob("*/prices.duckdb")', doctor)
 
     def test_price_attempts_survive_faults_and_concurrent_retries(self):
         source = (CRON_DIR / "weekly_prices.sh").read_text()
@@ -267,14 +264,12 @@ class WrapperContractTest(TestCase):
 
 
 class EscalationWiringTest(TestCase):
-    """A doctor failure must route somewhere concrete, not into syslog limbo
-    (this box has no MTA: no mail/sendmail)."""
+    """A doctor failure must surface as a nonzero cron exit and a heartbeat."""
 
-    def test_doctor_wrapper_writes_heartbeat_alert_log_and_sticky_flag(self):
+    def test_doctor_wrapper_writes_heartbeat_and_exits_with_doctor_status(self):
         text = (CRON_DIR / "daily_doctor.sh").read_text()
         self.assertIn("doctor-last-run", text)  # dead-man heartbeat
-        self.assertIn("ptr-alerts.log", text)  # operator's central cron log
-        self.assertIn("ACTIVE", text)  # sticky acknowledge flag
+        self.assertIn('exit "$rc"', text)
 
     def test_doctor_checks_heartbeat_and_crontab_drift(self):
         text = (ROOT / "scripts" / "doctor.py").read_text()

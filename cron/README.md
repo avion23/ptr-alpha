@@ -24,16 +24,10 @@ Made checkable by four mechanisms, none of which rely on vigilance:
    idempotently (managed BEGIN/END block, rest of the crontab untouched),
    and the doctor's `crontab.contract` check fails within a day if the
    live crontab drifts from the file.
-4. **Failures route somewhere concrete.** This box has no MTA (no
-   mail/sendmail), so exit codes alone would vanish into syslog. On
-   doctor failure the wrapper (a) exits nonzero, (b) appends the failure
-   summary to `$HOME/logs/ptr-alerts.log` beside the operator's
-   other cron logs, and (c) re-creates the sticky flag
-   `data/alerts/ACTIVE` (delete it to acknowledge; a later PASS clears it
-   automatically). A heartbeat file (`data/alerts/doctor-last-run`,
-   written by the wrapper before each run) makes a dead doctor cron fail
-   the `doctor.alive` check — and if the doctor cron itself dies, the
-   only remaining detector is external; see "Residual limits".
+4. **Failures are loud.** The doctor wrapper logs to
+   `data/logs/doctor-cron/<date>/run.log` and exits nonzero on any failing
+   check. A heartbeat file (`data/alerts/doctor-last-run`, written before each
+   run) makes a dead doctor cron fail the `doctor.alive` check.
 
 ## Files
 
@@ -56,9 +50,7 @@ not an independently scheduled writer loop.
 
 Row admission does not depend on a sampler, document verdict, paired readers,
 or promotion approval. Do not add publication holds or scheduled transcription
-jobs. A legacy `quality_hold` pointer is still understood by the existing
-publication guard; do not silently bypass one if encountered. Model names and
-valid JSON alone are not source-fidelity evidence.
+jobs. Model names and valid JSON alone are not source-fidelity evidence.
 
 The dedicated nightly transcription job was removed. The existing acquisition
 wrapper still passes `--gemini-ocr` to refresh; that is a remaining configured
@@ -79,7 +71,7 @@ Changes to the remaining cron entries are tracked in worklog row `cron_remaining
   cleanup command is provided. Any future GC requires explicit operator
   authorization and must preserve original attempt/evidence and avoid active
   attempts or artifact-bound generations.
-- `cron/daily_doctor.sh` — daily 05:00 UTC: doctor + escalation wiring.
+- `cron/daily_doctor.sh` — daily 05:00 UTC: doctor, log and heartbeat.
 
 Historical wrappers remain under `data/logs/*` (gitignored, retired).
 
@@ -89,5 +81,3 @@ Historical wrappers remain under `data/logs/*` (gitignored, retired).
   cannot run (doctor gone), nothing in-repo detects it. An external
   uptime pinger on `data/alerts/doctor-last-run` freshness would close
   that last gap and is deliberately out of scope here.
-- `data/alerts/ACTIVE` requires a human (or a future tool) to read it;
-  the flag exists so any repo-side command can surface it cheaply.

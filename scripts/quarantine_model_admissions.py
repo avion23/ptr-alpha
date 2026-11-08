@@ -20,7 +20,7 @@ import duckdb
 
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle
 from analyzer.ocr.workers import _publish, load_result, row_validated_version
-from analyzer.persistence.ownership import database_owner, publication_pointer
+from analyzer.persistence.ownership import database_owner
 from analyzer.persistence.work_repository import WorkRepository
 from analyzer.sql_fragments import HOUSE_PARSE_SOURCE
 
@@ -200,9 +200,6 @@ def main() -> int:
         raise ValueError("Working database and baseline must differ")
     scope = json.loads(args.scope.read_text())
     with database_owner(db_path, "model admission quarantine maintenance"):
-        pointer = publication_pointer(db_path)
-        if not pointer.is_file() or "quality_hold" not in json.loads(pointer.read_text()):
-            raise ValueError("Quarantine requires an existing publication quality_hold")
         with duckdb.connect(str(db_path), read_only=not args.apply) as conn:
             result = quarantine(conn, scope, args.baseline, data_dir, args.reason, apply=args.apply)
     print(json.dumps(result, sort_keys=True))

@@ -14,9 +14,7 @@ from analyzer.models import TransactionType
 from analyzer.parsing.cells import extract_instrument_type
 from analyzer.ticker_resolver import TickerResolver
 
-CONSENSUS_SCORER_PROVENANCE = "identity_free_distinct_buyer_count_v2"
 CONSENSUS_LOOKBACK_DAYS = 28
-CONSENSUS_MIN_BUYERS = 3
 
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
 _TICKER_RESOLVER = TickerResolver()
@@ -79,16 +77,6 @@ def purchase_below_ptr_floor_reason(source, transaction_type, amount_midpoint):
     return None
 
 
-def _legacy_scoring_rows(rows: pd.DataFrame) -> pd.DataFrame:
-    """Legacy consensus scores congressional buyers only.
-
-    Officer and manager rows are visible in display tables and scored by
-    the v2 setups path, but the legacy buyer-count score has no skill
-    model for them: three managers must never score 3.0 here.
-    """
-    if rows.empty or "source" not in rows.columns:
-        return rows
-    return rows.loc[rows["source"].isin(_LEGACY_SCORING_SOURCES)].copy()
 _LEGACY_UNSUPPORTED_ASSET_RE = re.compile(
     r"\b(?:mutual fund|index fund|exchange-traded fund|money market|treasury|"
     r"government securit|corporate bond|municipal bond|real estate|cryptocurrency|"
@@ -118,64 +106,8 @@ _OPTION_BRACKET_RE = re.compile(r"\[op\]", re.IGNORECASE)
 _STOCK_BRACKET_RE = re.compile(r"\[st\]", re.IGNORECASE)
 
 
-@df_memoize(copy=False)
-def score_ticker_by_buyers(
-    ticker: str,
-    transactions_df: pd.DataFrame,
-    min_buyers: int = CONSENSUS_MIN_BUYERS,
-    *,
-    as_of_date: pd.Timestamp,
-) -> pd.DataFrame:
-    """Return the identity-free distinct-buyer production score."""
-    as_of = pd.Timestamp(as_of_date)
-    if pd.isna(as_of):
-        raise AnalysisError("consensus as_of_date must be a valid timestamp")
-
-    normalized_ticker = _validate_ticker(ticker)
-    ticker_trades = get_consensus_ticker_purchases(normalized_ticker, transactions_df)
-    if ticker_trades.empty:
-        return _empty_ticker_result(normalized_ticker)
-
-    disclosure_dates = pd.to_datetime(ticker_trades["disclosure_date"], errors="coerce")
-    ticker_trades = ticker_trades[
-        disclosure_dates.notna() & (disclosure_dates <= as_of)
-    ].copy()
-    ticker_trades = _legacy_scoring_rows(ticker_trades)
-    if ticker_trades.empty:
-        return _empty_ticker_result(normalized_ticker)
-
-    ticker_trades = ticker_trades[ticker_trades["_member_canonical"].ne("")].copy()
-    if ticker_trades.empty:
-        return _empty_ticker_result(normalized_ticker)
-
-    buyers = sorted(ticker_trades["_member_canonical"].unique())
-    if len(buyers) < min_buyers:
-        return _below_threshold_result(normalized_ticker, len(buyers), min_buyers)
-
-    return _consensus_result(
-        normalized_ticker,
-        buyers,
-        ticker_trades,
-    )
 
 
-def _validate_ticker(ticker: str) -> str:
-    normalized = _normalize_ticker_text(ticker)
-    if normalized is None or not _VALID_TICKER_RE.fullmatch(normalized):
-        raise AnalysisError(f"Invalid equity ticker for scoring: {ticker!r}")
-    if normalized in _NON_EQUITY_TICKERS:
-        raise AnalysisError(f"Non-equity ticker cannot be scored: {ticker!r}")
-
-    resolution = _TICKER_RESOLVER.resolve(normalized)
-    # Ordinary source symbols (for example AAPL) are intentionally returned
-    # as ``unverified`` by the resolver because it has no exchange-wide symbol
-    # registry. Syntax-valid pass-through symbols remain usable; only its
-    # explicit invalid/quarantine states are rejected here.
-    if resolution.status in _REJECTED_TICKER_STATUSES:
-        raise AnalysisError(
-            f"Ticker {ticker!r} is not an eligible equity symbol: {resolution.notes}"
-        )
-    return normalized
 
 
 def _normalize_ticker_text(value) -> str | None:
@@ -193,43 +125,8 @@ def _normalize_ticker_text(value) -> str | None:
     return normalized
 
 
-def _ticker_family_symbols(ticker: str) -> set[str]:
-    """Return resolver-normalized symbols that identify the same equity."""
-    resolution = _TICKER_RESOLVER.resolve(ticker)
-    symbols = {resolution.price_symbol}
-
-    for alias, (renamed, _) in _TICKER_RESOLVER.RENAME_MAP.items():
-        if ticker in {alias, renamed} or resolution.price_symbol in {alias, renamed}:
-            symbols.update({alias, renamed})
-
-    for mapping in (
-        _TICKER_RESOLVER.CLASS_SHARE_MAP,
-        _TICKER_RESOLVER.PSEUDO_TICKER_MAP,
-    ):
-        for alias, mapped in mapping.items():
-            if ticker in {alias, mapped} or resolution.price_symbol == mapped:
-                symbols.update({alias, mapped})
-    return symbols
 
 
-def get_consensus_ticker_purchases(
-    ticker: str, transactions_df: pd.DataFrame
-) -> pd.DataFrame:
-    """Select purchases for a resolver-normalized equity identity.
-
-    Consensus is live-facing and must not let source aliases, malformed rows,
-    or non-equity provenance turn into buyer counts. Historical modes retain
-    their existing exact-ticker lookup because their member effects are only
-    descriptive.
-    """
-    purchases = prepare_consensus_purchases(transactions_df)
-    if purchases.empty:
-        return purchases
-
-    family_symbols = _ticker_family_symbols(ticker)
-    return purchases.loc[purchases["_resolved_symbol"].isin(list(family_symbols))].drop(
-        columns=["_resolved_symbol"]
-    )
 
 
 def prepare_consensus_purchases(
@@ -389,97 +286,10 @@ def prepare_consensus_purchases(
     return usable.drop(columns="_exclusion_reason").copy()
 
 
-def resolve_consensus_ticker(ticker: str, as_of_date: pd.Timestamp) -> str:
-    """Return the tradable symbol for one equity identity at decision time."""
-    normalized = _validate_ticker(ticker)
-    decision_date = _transaction_date(as_of_date)
-    if decision_date is None:
-        raise AnalysisError("Consensus ticker resolution requires a valid as-of date")
-
-    family_symbols = _ticker_family_symbols(normalized)
-    # Rename aliases are the only families whose tradable symbol changes over
-    # time. Resolve the old alias at decision time so pre-rename replays trade
-    # the old symbol and later/delayed filings trade the renamed symbol.
-    for alias in _TICKER_RESOLVER.RENAME_MAP:
-        if alias in family_symbols:
-            resolution = _TICKER_RESOLVER.resolve(alias, decision_date)
-            if resolution.status in _REJECTED_TICKER_STATUSES or resolution.status in {
-                "date_required",
-                "pre_listing",
-            }:
-                raise AnalysisError(
-                    f"Ticker {ticker!r} is not tradable at {decision_date}: "
-                    f"{resolution.notes}"
-                )
-            return resolution.price_symbol
-
-    resolution = _TICKER_RESOLVER.resolve(normalized, decision_date)
-    if resolution.status in _REJECTED_TICKER_STATUSES or resolution.status in {
-        "date_required",
-        "pre_listing",
-    }:
-        raise AnalysisError(
-            f"Ticker {ticker!r} is not tradable at {decision_date}: {resolution.notes}"
-        )
-    return resolution.price_symbol
 
 
-def get_consensus_candidate_tickers(
-    transactions_df: pd.DataFrame,
-    min_buyers: int = 1,
-    *,
-    as_of_date: pd.Timestamp,
-) -> list[str]:
-    """Return decision-time symbols with eligible purchases for scoring."""
-    purchases = _legacy_scoring_rows(prepare_consensus_purchases(transactions_df))
-    if purchases.empty:
-        return []
-
-    families: dict[frozenset[str], pd.DataFrame] = {}
-    for resolved_symbol in purchases["_resolved_symbol"].dropna().astype(str).unique():
-        family = frozenset(_ticker_family_symbols(resolved_symbol))
-        if family not in families:
-            families[family] = purchases[
-                purchases["_resolved_symbol"].isin(family)
-            ]
-
-    candidates: set[str] = set()
-    for family, family_rows in families.items():
-        member_keys = family_rows.loc[
-            family_rows["_member_canonical"].ne(""), "_member_canonical"
-        ]
-        if member_keys.nunique() < min_buyers:
-            continue
-        try:
-            seed = next(
-                alias for alias in _TICKER_RESOLVER.RENAME_MAP if alias in family
-            )
-        except StopIteration:
-            seed = sorted(family)[0]
-        try:
-            candidates.add(resolve_consensus_ticker(seed, as_of_date))
-        except AnalysisError:
-            continue
-    return sorted(candidates)
 
 
-def get_consensus_price_tickers(transactions_df: pd.DataFrame) -> list[str]:
-    """Return the price symbols needed to evaluate eligible purchases.
-
-    Class-share and pseudo-ticker spellings collapse to their resolved price
-    symbol. Rename aliases retain both temporal symbols because a disclosure
-    can arrive after the rename for a transaction executed before it.
-    """
-    purchases = prepare_consensus_purchases(transactions_df)
-    if purchases.empty:
-        return []
-    symbols = set(purchases["_resolved_symbol"].dropna().astype(str))
-    for symbol in tuple(symbols):
-        family = _ticker_family_symbols(symbol)
-        for alias, (renamed, _) in _TICKER_RESOLVER.RENAME_MAP.items():
-            if alias in family:
-                symbols.update({alias, renamed})
-    return sorted(symbols)
 
 
 def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
@@ -500,8 +310,6 @@ def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
     return resolution.price_symbol, None
 
 
-def _resolved_ticker_symbol(value, trade_date=None) -> str | None:
-    return _ticker_resolution(value, trade_date)[0]
 
 
 def _transaction_date(value):
@@ -600,28 +408,10 @@ def equity_rejection_reason(
     return None
 
 
-def equity_transaction_fields(*fields) -> bool:
-    """Scalar core of `_equity_transaction_row`."""
-    return equity_rejection_reason(*fields) is None
 
 
-def _equity_transaction_row(row: pd.Series) -> bool:
-    return equity_transaction_fields(
-        row.get("ticker_origin"),
-        row.get("source"),
-        row.get("raw_asset_class"),
-        row.get("asset_description"),
-        row.get("raw_asset_description"),
-        row.get("instrument_type"),
-    )
 
 
-def _filter_equity_rows(rows: pd.DataFrame) -> pd.DataFrame:
-    """Keep rows accepted by the consensus equity/provenance boundary."""
-    if rows.empty:
-        return rows
-    mask = rows.apply(_equity_transaction_row, axis=1)
-    return rows.loc[mask].copy()
 
 
 def _canonical_member_or_blank(value) -> str:
@@ -630,52 +420,7 @@ def _canonical_member_or_blank(value) -> str:
     return member_identity_key(value)
 
 
-def _empty_ticker_result(ticker: str) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "ticker": [ticker],
-            "num_buyers": [0],
-            "signal_score": [0.0],
-            "scorer_provenance": [CONSENSUS_SCORER_PROVENANCE],
-        }
-    )
 
 
-def _below_threshold_result(
-    ticker: str, min_trades: int, min_buyers: int
-) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "ticker": [ticker],
-            "num_buyers": [min_trades],
-            "signal_score": [0.0],
-            "scorer_provenance": [CONSENSUS_SCORER_PROVENANCE],
-            "note": [f"Below minimum buyer threshold ({min_buyers})"],
-        }
-    )
 
 
-def _consensus_result(
-    ticker: str,
-    buyers: list[str],
-    ticker_trades: pd.DataFrame,
-) -> pd.DataFrame:
-    """Build the identity-free distinct-buyer production result."""
-    transaction_dates = pd.to_datetime(ticker_trades["transaction_date"], errors="coerce")
-    row_disclosures = pd.to_datetime(ticker_trades["disclosure_date"], errors="coerce")
-    disclosure_lag_days = (row_disclosures - transaction_dates).dt.days
-
-    score = float(len(buyers))
-    return pd.DataFrame(
-        {
-            "ticker": [ticker],
-            "num_buyers": [len(buyers)],
-            "buyers": [", ".join(buyers[:3])],
-            "signal_score": [score],
-            "scorer_provenance": [CONSENSUS_SCORER_PROVENANCE],
-            "max_trade_to_disclosure_days": [int(disclosure_lag_days.max())],
-            "median_trade_to_disclosure_days": [float(disclosure_lag_days.median())],
-            "oldest_transaction_date": [transaction_dates.min().date()],
-            "latest_disclosure_date": [row_disclosures.max().date()],
-        }
-    )

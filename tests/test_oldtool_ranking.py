@@ -219,7 +219,7 @@ def test_ticker_history_fallback_is_explicit_and_variant_thresholds_differ():
 def test_candidate_window_boundaries_remain_revision_specific():
     purchases = _purchases(
         [
-            ("A", "ABC", "2026-08-03", 10_000, "SP"),
+            ("A", "ABC", "2026-06-02", 10_000, "SP"),
             ("B", "ABC", "2026-08-30", 10_000, "SP"),
             ("C", "ABC", "2026-08-31", 10_000, "SP"),
         ]

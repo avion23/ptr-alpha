@@ -45,7 +45,7 @@ PROGRESS_PATH = str(DATA_DIR / "ocr_progress_gemini_manual.json")
 COOLDOWN = 3  # seconds between requests (Lite model allows rapid fire)
 # Authoritative unresolved-work manifest (FP review finding 8):
 # ``get_ocr_work_items`` is the single source of truth for what still needs
-# an OCR reading; --export-work-manifest freezes that selection to a JSON
+# an OCR reading; export_work_manifest freezes that selection to a JSON
 # file the staging drain (glm_stage stage --from-manifest) consumes, so the
 # pixel pipeline drains the real queue instead of re-scanning PDF dirs.
 WORK_MANIFEST_SCHEMA = "glm-work-manifest-v1"

@@ -27,16 +27,10 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
 | `src/analyzer/persistence/` | DuckDB database facade and repositories for canonical views, generations, provenance, prices, and parse reports |
 | `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
-| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and the retained distinct-buyer analysis path |
-| `src/analyzer/setups.py`, `actors.py`, `positions.py` | Separate actor-weighted setup ranking with holdings, event, and price gates |
-| `src/analyzer/decision_snapshot.py` | Content-addressed decision receipts and append-only publication ledger |
-| `src/analyzer/member_ranking/` | Retained descriptive member rankings and historical diagnostic scorers |
-| `src/analyzer/signals/` | Historical forward-return label construction and signal reports |
-| `src/analyzer/backtest/` | Point-in-time recommendation replay and fixed-horizon evaluation |
-| `src/analyzer/portfolio/` | `equal_slot.py`: integer-share, exact-session CLI evaluation; `simulation.py`: independent fractional weighted-target Kelly research (not deployment policy) |
-| `src/analyzer/capitol_trades.py` | Capitol Trades reconciliation input; not an official canonical source |
+| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and distinct-buyer counting |
+| `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
 | `scripts/` | Audits, reparsing, OCR, staging, reconciliation, refresh, and operational tools |
-| `tests/` | Unit, integration, parser, database, replay, and CLI checks |
+| `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |
 
 ## Data model
@@ -52,12 +46,11 @@ The canonical DuckDB contains several kinds of data:
 | Parser telemetry | parser version, attempted engines, raw extracted row count, persisted row count, errors |
 | Senate source reports | parsed/paper-only/unavailable/failed reports and row accounting |
 | Market data | daily adjusted close by ticker/date |
-| Derived research data | forward returns, SPY alpha, member rankings, backtests, portfolio results, validation artifacts |
 | OCR cache | optional validated Gemini OCR responses for unresolved House PDFs |
 
 `canonical_transactions` exposes accepted rows from the active House generation plus canonical non-House sources. Normal reads exclude rows whose transaction date is after their disclosure date because those are usually OCR/date-order errors.
 
-Capitol Trades is useful for **reconciliation**, but `fetch-capitol` does not write canonical transactions. Official House and Senate sources remain authoritative and are stored together in the selected canonical DuckDB; `source` and `chamber` keep their refresh boundaries separate. Read-only analysis does not union sibling legacy databases automatically, so an older `data/senate/congress.duckdb` must be refreshed/ingested into the selected `--data-dir` before that selected database can be treated as unified.
+Official House and Senate sources remain authoritative and are stored together in the selected canonical DuckDB; `source` and `chamber` keep their refresh boundaries separate. Read-only analysis does not union sibling legacy databases automatically, so an older `data/senate/congress.duckdb` must be refreshed/ingested into the selected `--data-dir` before that selected database can be treated as unified.
 
 ## Member score and stock recommendation
 
@@ -79,9 +72,9 @@ Legacy ranking labels start at the first close **on or after disclosure**. That 
 
 All three recommendation rules display committee jurisdiction for their already-selected buyers. `within` means at least one buyer has a supported match; `outside` requires every buyer to be known outside the frozen crosswalk; otherwise the flag is `unknown`. Repeated purchases do not multiply buyer counts. The flag does not change rankings. Classification uses exact SIC-4 study ranges and transaction-quarter committee assignments; SIC is current, not point-in-time, and missing or ambiguous inputs remain unknown.
 
-### Retained legacy analysis
+### Old-list reconstruction
 
-`analyze --mode ranks` and `analyze --mode tickers` remain available as separate legacy analyses; neither is an alias for `member-score` or `recommend`. The July and August old-list rules are now separately selectable through `recommend --rule`; their historical variants remain distinct.
+The July and August old-list rules are selectable through `recommend --rule`; their historical variants remain distinct.
 
 The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. These historical point estimates do not establish a repeatable edge or verified follower profitability; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
 
@@ -106,11 +99,9 @@ Q1 is used to estimate and test member informedness. Q2 is a separate measure of
 
 An explicitly evidenced terminal event may use the security's actual final trading session, with SPY on that same session. Such an outcome is usable only after both its exit and the evidence's public availability date; stale price tails alone are not terminal evidence. This path is programmatic only until a caller supplies that evidence.
 
-The existing `backtest` command is a separate public-time evaluation of the retained consensus recommendation path. It enters on the next NYSE session and evaluates the requested `--horizon`; do not interpret it as a test of the member-score model.
-
 ### What is mathematically solid
 
-- Q2 and public-time backtests start no earlier than public disclosure;
+- Q2 starts no earlier than public disclosure;
 - next-session entry avoids same-day hindsight execution for public-time returns;
 - stock and SPY use the same executable endpoints;
 - incomplete forward windows remain censored/missing;
@@ -120,7 +111,6 @@ The existing `backtest` command is a separate public-time evaluation of the reta
 ### What remains heuristic research
 
 - the normal-normal member hierarchy, winsorisation, and stock-signal assumptions;
-- portfolio rebalance cadence, holding period, maximum position count, and any explicitly declared slippage assumption;
 - validation sensitivity results and the legacy July/August rule variants, which use different training windows and legacy disclosure-start labels.
 
 These are modeling assumptions and research choices, not laws of the data-generating process.
@@ -165,24 +155,17 @@ Common commands:
 | `ptr-alpha refresh --year 2026` | Official House fetch + parse refresh |
 | `ptr-alpha fill-tickers --model-dir MODEL --reference-snapshot SNAPSHOT --manifest NEW.json --data-dir data` | Apply missing ticker fills from the accepted frozen v2 resolver and publish one snapshot; writes a new source-bound manifest |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
-| `ptr-alpha fetch-capitol --all --output capitol.json --generation run-id` | Write Capitol Trades reconciliation artifact only |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule summed-edge --top 25` | Default: rank active stocks by summed member posterior edge |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule; legacy top 20 cap |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule; legacy top 20 cap |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
 | `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Signed purchase/sale committee-jurisdiction contrast; writes a result file |
-| `ptr-alpha follow-member --member "Nancy Pelosi" --as-of 2026-11-01` | Reconstruct open positions and compare cost basis with current prices |
-| `ptr-alpha analyze --year 2026 --mode tickers` | Retained distinct-buyer ticker analysis; not the Bayesian `recommend` signal |
-| `ptr-alpha setups --as-of 2026-10-23` | Separate weighted setups; records a decision receipt by default |
-| `ptr-alpha analyze --year 2026 --ticker SPCX` | Analyze one ticker with the retained analysis path |
-| `ptr-alpha analyze --year 2025 --mode ranks` | Retained descriptive member rankings |
-| `ptr-alpha analyze --year 2025 --mode signals` | Historical purchase outcomes ranked by endpoint SPY alpha |
-| `ptr-alpha backtest --start 2024-01-01 --end 2025-12-31` | Fixed-horizon public-time replay |
-| `ptr-alpha portfolio --start 2024-01-01 --end 2025-12-31` | Shared-cash equal-slot portfolio simulation; optional slippage is declared in basis points |
+| `ptr-alpha pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |
+| `ptr-alpha health` | Candidate-window coverage and end-product freshness |
 | `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`member-score`, `recommend`, `member-score-eval`, `jurisdiction-eval`, `follow-member`, `analyze`, `backtest`, `portfolio`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval`, `jurisdiction-eval`, `health`, and `snapshot` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication
@@ -209,14 +192,6 @@ it no longer starts a competing database writer. Its supported arguments are
 `--data-dir`, `--years`, and `--workers` (Gemini slots). Unsupported legacy
 arguments fail rather than silently broadening work or forcing partial results.
 
-`setups` also reads the canonical database without changing it, but publishes
-receipts under `data/recommendations/` unless `--no-receipt` is specified.
-Its weighted `score` is not the consensus `signal_score` or a return forecast.
-Its `has_fresh_evidence` flag means accepted evidence within **90 calendar
-days**, not the consensus window of 28 days; use `min_disclosure_lag_days`
-for a different reporting window. These output filters do not recompute the
-score using only evidence inside that window.
-
 ## Data quality and validation status
 
 Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results-so-far) and `worklog.csv`. Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
@@ -226,7 +201,6 @@ Current numbers and the latest validity measurements are in [`docs/core-algorith
 - [`docs/core-algorithm.md`](docs/core-algorithm.md): member posterior, stock signal, and walk-forward validity checks.
 - [`docs/house-data-parsing.md`](docs/house-data-parsing.md): current House parser and persistence behavior.
 - [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md): current ingestion risk register.
-- [`docs/decision-receipts.md`](docs/decision-receipts.md): receipts written by `analyze` and `setups`.
 
 ## Tests
 

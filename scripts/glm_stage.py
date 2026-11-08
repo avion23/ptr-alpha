@@ -65,7 +65,7 @@ GOOGLE_503_CONSECUTIVE_STOP_THRESHOLD = 5
 # Five failed docs tolerate short bursts while stopping before likely daily
 # exhaustion can write transient error records across the rest of a manifest.
 MAX_WORKERS = 2  # Z.AI subscription allows 2 concurrent vision streams
-CLI_COOLDOWN = 3.0  # seconds between endpoint requests (mirrors ocr_zero_rows)
+CLI_COOLDOWN = 3.0  # seconds between endpoint requests (mirrors the ingestion cooldown)
 WORK_MANIFEST_SCHEMA = "glm-work-manifest-v1"
 
 
@@ -741,7 +741,7 @@ def select_candidates(
 
 
 def load_work_manifest_items(path: str | Path) -> tuple[list[dict], str | None]:
-    """(items, error) from an ``ocr_zero_rows --export-work-manifest`` file.
+    """(items, error) from an ``export_work_manifest`` file.
 
     Fail-closed: an absent, unreadable, malformed, or foreign-schema
     manifest is an error, never an empty queue (draining nothing must be a
@@ -759,7 +759,7 @@ def load_work_manifest_items(path: str | Path) -> tuple[list[dict], str | None]:
     ):
         return [], (
             f"{manifest_path} is not a {WORK_MANIFEST_SCHEMA} work manifest "
-            "(regenerate it: ocr_zero_rows.py --export-work-manifest)"
+            "(regenerate it with analyzer.ocr.ingestion.export_work_manifest)"
         )
     for index, item in enumerate(payload["items"]):
         if not isinstance(item, dict) or "doc_id" not in item or "year" not in item:
@@ -917,7 +917,7 @@ def stage_batch(
     lock also protects direct invocations and serializes archive-plus-live
     replacement without holding a lock during inference.
 
-    ``manifest`` (``ocr_zero_rows.export_work_manifest`` items) replaces
+    ``manifest`` (``export_work_manifest`` items) replaces
     the PDF-directory scan with the authoritative unresolved selection
     (finding 8): see ``select_candidates_from_manifest``. A doc whose live
     record is an error record is re-staged; the superseded record is

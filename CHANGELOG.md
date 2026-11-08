@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Removed (2026-11-08, owner decision: keep only the core chain)
+
+- CLI commands `analyze`, `backtest`, `portfolio`, `fetch-form4`, `follow-member`,
+  `setups`, `fetch-13f`, `fetch-capitol`, and the `refresh --skip-capitol` option;
+  `cron/daily_setups.sh`.
+- Modules `setups`, `actors`, `positions`, `decision_snapshot`, `replay`, `analysis`,
+  `pipeline`, `capitol_trades`, `form4`, `form13f`, `sec`, `manager_watchlist`,
+  `options`, `sector_data`, and packages `signals`, `backtest`, `portfolio`,
+  `member_ranking.bayes`/`ranking`, `ocr.runner`/`year_cli`.
+  `source_freshness_metrics` moved to `freshness`.
+- Doctor/`health` checks `form4.freshness` and `receipts.freshness`.
+
 ### Breaking changes
 
 - `score_ticker_by_buyers` now defaults to consensus scoring, requires an explicit

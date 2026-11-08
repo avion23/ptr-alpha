@@ -56,10 +56,8 @@ Non-200 response bodies are retained (bounded to 300 chars) inside the
 exception so error classification survives logging.
 
 Wiring is opt-in only: ``DUAL_READ=1`` (plus engine-B configuration) in the
-OCR workers — ``scripts/ocr_zero_rows.main`` (the nightly backlog cron, whose
-wrapper sources the operator's engine-B env when present) and
-``run_gemini_ocr_for_year`` (``refresh --gemini-ocr``). Unset (the default)
-keeps every path single-engine.
+OCR workers (the ``pipeline`` run, and ``refresh --gemini-ocr``). Unset (the
+default) keeps every path single-engine.
 """
 
 from __future__ import annotations

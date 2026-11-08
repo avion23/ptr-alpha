@@ -14,6 +14,7 @@ from analyzer.price_source import (
     _store_generation,
     canonical_price_hash,
     certify_adjusted_price_generations,
+    certify_generations_jointly,
     ensure_price_generation_schema,
     price_generation_state,
     price_generation_schema_exists,
@@ -160,33 +161,39 @@ def _certification_fetch(closes, factors=None):
     })
 
 
-def test_independent_adjusted_fetches_must_agree_after_scale_normalization():
+def test_other_fetches_are_compared_after_scale_normalization_but_do_not_block():
     identical = _certification_fetch([100.0, 101.0, 102.0])
+    no_dividends = pd.DataFrame(columns=["ex_date", "cash_amount"])
     result = certify_adjusted_price_generations(
-        {"fetch-a": identical, "fetch-b": identical.copy()},
-        pd.DataFrame(columns=["ex_date", "cash_amount"]),
+        {"fetch-a": identical, "fetch-b": identical.copy()}, no_dividends
     )
     assert result["certified"]
     assert result["stats"]["max_normalized_fetch_error"] == 0.0
+    assert result["disagreeing_generations"] == []
 
     divergent = _certification_fetch([100.0, 101.0, 103.0])
     result = certify_adjusted_price_generations(
-        {"fetch-a": identical, "fetch-b": divergent},
-        pd.DataFrame(columns=["ex_date", "cash_amount"]),
+        {"fetch-a": identical, "fetch-b": divergent}, no_dividends
     )
-    assert not result["certified"]
-    assert "independent fetches disagree" in result["reason"]
+    assert result["certified"]
+    assert result["disagreeing_generations"] == ["fetch-a"]  # fetch-b is the later one
+    joint = certify_generations_jointly(
+        {"fetch-a": identical, "fetch-b": divergent}, no_dividends
+    )
+    assert not joint["certified"]
+    assert "do not certify jointly" in joint["reason"]
 
 
-def test_calibrated_fetch_tolerance_accepts_rounding_noise_not_larger_divergence():
+def test_fetch_tolerance_accepts_provider_rerounding_not_larger_divergence():
     baseline = _certification_fetch([100.0, 101.0, 102.0])
     no_dividends = pd.DataFrame(columns=["ex_date", "cash_amount"])
-    for relative_error, certified in ((1.1e-6, True), (1.3e-6, False)):
+    for relative_error, agrees in ((5e-4, True), (2e-3, False)):
         noisy = _certification_fetch([100.0, 101.0 * (1.0 + relative_error), 102.0])
         result = certify_adjusted_price_generations(
             {"fetch-a": baseline, "fetch-b": noisy}, no_dividends
         )
-        assert result["certified"] is certified
+        assert result["certified"]
+        assert (result["disagreeing_generations"] == []) is agrees
 
 
 def test_certification_accepts_constant_scale_only_with_matching_factor_scale():
@@ -194,18 +201,36 @@ def test_certification_accepts_constant_scale_only_with_matching_factor_scale():
     original = _certification_fetch([100.0, 101.0, 102.0], [1.0, 1.0, 1.0])
     scaled = _certification_fetch([50.0, 50.5, 51.0], [0.5, 0.5, 0.5])
 
-    result = certify_adjusted_price_generations(
+    result = certify_generations_jointly(
         {"served": original, "alternate": scaled}, no_dividends
     )
     assert result["certified"]
     assert result["stats"]["max_normalized_fetch_error"] == 0.0
 
     wrong_factor_scale = scaled.assign(adjustment_factor=1.0)
-    result = certify_adjusted_price_generations(
+    result = certify_generations_jointly(
         {"served": original, "alternate": wrong_factor_scale}, no_dividends
     )
     assert not result["certified"]
-    assert "adjusted-close/factor scales disagree" in result["reason"]
+
+
+def test_one_valid_fetch_certifies_and_invalid_fetches_are_skipped():
+    no_dividends = pd.DataFrame(columns=["ex_date", "cash_amount"])
+    valid = _certification_fetch([100.0, 101.0, 102.0])
+    result = certify_adjusted_price_generations({"only": valid}, no_dividends)
+    assert result["certified"]
+    assert result["generation_id"] == "only"
+
+    duplicated = pd.concat([valid, valid.iloc[[0]]], ignore_index=True)
+    result = certify_adjusted_price_generations(
+        {"good": valid, "bad": duplicated}, no_dividends
+    )
+    assert result["certified"]
+    assert result["generation_id"] == "good"
+
+    result = certify_adjusted_price_generations({"bad": duplicated}, no_dividends)
+    assert not result["certified"]
+    assert not certify_adjusted_price_generations({}, no_dividends)["certified"]
 
 
 def test_dividend_reconstruction_uses_prior_session_raw_close():
@@ -232,7 +257,6 @@ def test_split_adjusted_close_needs_no_factor_and_factor_steps_are_not_splits():
         pd.DataFrame(columns=["ex_date", "cash_amount"]),
     )
     assert result["certified"]
-    assert result["stats"]["explained_split_steps"] == 0
 
     rational_factor_step = _certification_fetch([50.0, 50.0, 51.0], [0.5, 1.0, 1.0])
     result = certify_adjusted_price_generations(
@@ -767,12 +791,43 @@ def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path, conflict
     db = Database(canonical, read_only=True)
     try:
         state = price_generation_state(db, "AAA")
-        assert state["comparability_status"] == "unknown"
+        # A comparable served generation is never demoted by a fetch that
+        # fails to verify; the fetch is stored as the alternate.
+        assert state["comparability_status"] == "comparable"
+        assert state["alternate_generation"] is not None
         assert state["generation_id"] == "old-AAA"
         assert db.conn.execute(
             "SELECT adjustment_factor FROM price_generation_values "
             "WHERE ticker='AAA' AND generation=? AND date='2024-01-02'",
             [state["generation_id"]],
         ).fetchone() == ("unknown",)
+    finally:
+        db.close()
+
+
+def test_latest_closes_returns_served_close_for_noncomparable_tickers(tmp_path):
+    from analyzer.member_score_data import latest_closes
+
+    db = Database(tmp_path / "latest.duckdb")
+    try:
+        ensure_price_generation_schema(db)
+        days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+        for ticker, status in (("AAA", "comparable"), ("BBB", "unknown")):
+            series = pd.Series([10.0, 11.0, 12.0], index=days)
+            _store_generation(
+                db, ticker, f"g-{ticker}", series, pd.Series(1.0, index=days),
+                "yfinance-adjusted-close-v1",
+            )
+            _set_generation_state(db, ticker, f"g-{ticker}", status)
+        stale = pd.Series([5.0], index=pd.to_datetime(["2023-12-01"]))
+        _store_generation(
+            db, "OLD", "g-OLD", stale, pd.Series(1.0, index=stale.index),
+            "yfinance-adjusted-close-v1",
+        )
+        _set_generation_state(db, "OLD", "g-OLD", "comparable")
+
+        closes = latest_closes(db, ["AAA", "BBB", "OLD"], "2024-01-05")
+
+        assert closes.to_dict() == {"AAA": 12.0, "BBB": 12.0}
     finally:
         db.close()

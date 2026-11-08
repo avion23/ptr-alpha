@@ -26,6 +26,7 @@ DEFAULT_DATABASE = Path("/home/ubuntu/insider-trading/data/congress.duckdb")
 REQUIRED_BACKUP = Path(
     "/home/ubuntu/insider-trading/data/backups/congress-pre-cert-20261025.duckdb"
 )
+_READ_BATCH = 100
 DEFAULT_CHANGE_LOG = Path("/tmp/opencode/reco-20261025/fix-w1/state-changes.json")
 
 
@@ -60,31 +61,38 @@ def _read_certifications(connection):
     }
 
     results = {}
-    for ticker, generation_ids in by_ticker.items():
-        rows = connection.execute(
-            "SELECT generation,date,close,adjustment_factor "
-            "FROM price_generation_values WHERE ticker=? AND basis=? "
-            "ORDER BY generation,date",
-            [ticker, _PRICE_BASIS],
+    tickers = sorted(by_ticker)
+    for start in range(0, len(tickers), _READ_BATCH):
+        batch = tickers[start:start + _READ_BATCH]
+        batch_rows = connection.execute(
+            "SELECT ticker,generation,date,close,adjustment_factor "
+            "FROM price_generation_values WHERE ticker = ANY(?) AND basis=? "
+            "ORDER BY ticker,generation,date",
+            [batch, _PRICE_BASIS],
         ).fetchdf()
-        generations = {
-            generation: frame[["date", "close", "adjustment_factor"]].reset_index(drop=True)
-            for generation, frame in rows.groupby("generation", sort=False)
+        batch_groups = {
+            key: frame for key, frame in batch_rows.groupby("ticker", sort=False)
         }
-        results[ticker] = {
-            "certification": certify_adjusted_price_generations(
-                generations,
-                dividends_by_ticker.get(
-                    ticker, pd.DataFrame(columns=["ex_date", "cash_amount"])
+        for ticker in batch:
+            rows = batch_groups.get(ticker, batch_rows.iloc[0:0])
+            generations = {
+                generation: frame[["date", "close", "adjustment_factor"]].reset_index(drop=True)
+                for generation, frame in rows.groupby("generation", sort=False)
+            }
+            results[ticker] = {
+                "certification": certify_adjusted_price_generations(
+                    generations,
+                    dividends_by_ticker.get(
+                        ticker, pd.DataFrame(columns=["ex_date", "cash_amount"])
+                    ),
                 ),
-            ),
-            "old_state": states.get(ticker, {
-                "generation_id": None,
-                "comparability_status": "unknown",
-                "alternate_generation": None,
-                "reason": "price comparability unknown: persisted state missing",
-            }),
-        }
+                "old_state": states.get(ticker, {
+                    "generation_id": None,
+                    "comparability_status": "unknown",
+                    "alternate_generation": None,
+                    "reason": "price comparability unknown: persisted state missing",
+                }),
+            }
     return results
 
 
@@ -211,8 +219,6 @@ def main():
             category = "adjustment-factor fetch divergence"
         elif message.startswith("independent fetches "):
             category = "insufficient shared dates"
-        elif message.startswith("only 1 independent"):
-            category = "single adjusted fetch"
         elif message.startswith("raw split-like jump"):
             category = "unexplained raw split-like jump"
         elif message.startswith("unexplained adjustment-factor step"):

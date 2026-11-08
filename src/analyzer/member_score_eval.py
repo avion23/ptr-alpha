@@ -1,22 +1,26 @@
 """Validity checks: do member scores carry forward? Measurements, not gates.
 
-Both checks regress an outcome on a score known before the outcome window opens,
-month by month, then average the monthly slopes (Fama-MacBeth) with a
+Checks 1 and 2 regress an outcome on a score known before the outcome window
+opens, month by month, then average the monthly slopes (Fama-MacBeth) with a
 Newey-West (lag 3) standard error. Months with tau^2 == 0 have no score spread
 and are skipped and counted.
 
-1. Member persistence: each new unit (person, ticker, calendar quarter of
-   transaction) is scored as of its own first TRANSACTION date, from units whose
-   disclosure date and Q1 exit are both before that date, so no earlier window
-   overlaps the outcome. Outcome: the unit's mean Q1, winsorised at the limits
-   of the month. (i) slope on the within-month z-score of the posterior mean
-   (pp per SD); (ii) calibration slope on (m_i - mu) (pp per pp, 1 if scores mean
-   what they say). Members need >= 10 matured units.
+1. Member persistence: each new unit (person, ticker, block of episodes less
+   than 90 days after the block start) is scored as of its own first TRANSACTION
+   date, from units whose disclosure date and Q1 exit are both before that date,
+   so no earlier window overlaps the outcome. Outcome: the unit's mean Q1,
+   winsorised at the limits of the month. Slope on the within-month z-score of
+   the posterior mean (pp per SD). Members need >= 10 matured units.
 2. Stock adding-up: per calendar month of transaction, edge = sum over the
    month's distinct buyers of a stock of (m_i - mu), posteriors as of the month
    start; outcome = mean winsorised Q1 of that month's purchases of the stock.
    Slope in pp per pp (1 under the model; below 1 and falling with buyer count
    is what herding looks like).
+3. Split-half persistence: each member with >= 5 units in each half has its
+   units (all priced units, winsorised at the limits of all units) split by time
+   into the first n // 2 and the rest; the cross-member correlation of the two
+   half means (Pearson, Spearman, Fisher-z 95% CI) is reported with the value the
+   fitted model implies, mean_i tau^2 / sqrt((tau^2 + sigma^2/n1)(tau^2 + sigma^2/n2)).
 """
 
 from __future__ import annotations
@@ -24,13 +28,18 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from scipy.stats import pearsonr, spearmanr
+
 from analyzer.member_score import (
     _UNIT_KEY,
+    assign_blocks,
+    estimate_hyperparameters,
     matured_units,
     member_posteriors,
     month_model,
     score_trades,
     stock_signal,
+    winsor_limits,
     winsorise,
 )
 from analyzer.excess_return import ReturnStatus
@@ -40,6 +49,7 @@ MIN_MONTH_OBS = 10
 NEWEY_WEST_LAG = 3
 Z_95 = 1.96
 MDE_MULTIPLIER = 2.8
+MIN_HALF_UNITS = 5
 
 
 def newey_west_se(values: np.ndarray, lag: int = NEWEY_WEST_LAG) -> float:
@@ -96,19 +106,19 @@ def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool) -> dict:
 
 
 def persistence_units(episodes: pd.DataFrame) -> pd.DataFrame:
-    """New units scored at their first transaction date, with month, x_z, x_raw and y.
+    """New units scored at their block's first transaction date.
 
     Columns: month (transaction month), between_member_variance_detected, x_score
     (posterior mean), x_excess (posterior mean - mu), y (unit mean Q1, winsorised).
     Only scored members with >= MIN_UNITS matured units are kept.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
-    priced = priced.assign(quarter=priced["transaction_date"].dt.to_period("Q"))
+    priced = priced.assign(block=assign_blocks(priced))
     outcome = priced.groupby(_UNIT_KEY)["q1"].mean().rename("y")
     first = priced.sort_values("transaction_date", kind="stable").groupby(_UNIT_KEY).head(1)
     scored = score_trades(episodes, first["transaction_date"])
     scored = scored.loc[(scored["score_status"] == "scored") & (scored["n_units"] >= MIN_UNITS)]
-    scored = scored.assign(quarter=scored["transaction_date"].dt.to_period("Q"))
+    scored = scored.assign(block=first["block"])
     scored = scored.join(outcome, on=_UNIT_KEY)
     return pd.DataFrame(
         {
@@ -151,3 +161,47 @@ def stock_months(episodes: pd.DataFrame) -> pd.DataFrame:
             )
         )
     return pd.concat(rows)
+
+
+def split_half(episodes: pd.DataFrame) -> dict:
+    """Do a member's earlier units predict the same member's later units?
+
+    Units are the blocks of all priced episodes, winsorised at the limits of all
+    units. A member with >= 2 * MIN_HALF_UNITS units contributes the mean of its
+    first n // 2 units (by block start, then ticker) and of the rest. Returns the
+    cross-member Pearson and Spearman correlations of the two means, each with a
+    Fisher-z 95% interval (SE 1 / sqrt(n - 3)), n members, and ``implied``: the
+    correlation the fitted model predicts, the mean over those members of
+    tau^2 / sqrt((tau^2 + sigma^2 / n1) (tau^2 + sigma^2 / n2)).
+    """
+    priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
+    blocks = priced.assign(block=assign_blocks(priced))
+    units = blocks.groupby(_UNIT_KEY, as_index=False).agg(y=("q1", "mean"), n_episodes=("q1", "size"))
+    units = winsorise(units, winsor_limits(units))
+    hyper = estimate_hyperparameters(units)
+    units = units.sort_values(["person_id", "block", "ticker"], kind="stable")
+    first, second, implied = [], [], []
+    for _, member in units.groupby("person_id"):
+        n = len(member)
+        if n < 2 * MIN_HALF_UNITS:
+            continue
+        n1, n2 = n // 2, n - n // 2
+        first.append(member["y"].iloc[:n1].mean())
+        second.append(member["y"].iloc[n1:].mean())
+        implied.append(
+            hyper["tau2"]
+            / np.sqrt((hyper["tau2"] + hyper["sigma2"] / n1) * (hyper["tau2"] + hyper["sigma2"] / n2))
+        )
+    members = len(first)
+    if members < 4:
+        raise ValueError(f"only {members} members with >= {MIN_HALF_UNITS} units in each half")
+    result = {"members": members, "implied": float(np.mean(implied)), "tau2": hyper["tau2"],
+              "sigma2": hyper["sigma2"]}
+    for name, function in (("pearson", pearsonr), ("spearman", spearmanr)):
+        r = float(function(first, second)[0])
+        half_width = Z_95 / np.sqrt(members - 3)
+        z = np.arctanh(r)
+        result[name] = r
+        result[f"{name}_ci_low"] = float(np.tanh(z - half_width))
+        result[f"{name}_ci_high"] = float(np.tanh(z + half_width))
+    return result

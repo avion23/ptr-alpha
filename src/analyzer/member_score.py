@@ -5,15 +5,20 @@ purchase, from the first session close on or after the TRANSACTION date to the
 last session close on or before transaction date + 90 calendar days. Q3
 portfolio return is out of scope; follower returns are not scored here.
 
-Population: Congress purchases only (sources house_pdf, gemini_ocr, senate_efd).
-Sales, options, exchanges, Form 4 and 13F rows are excluded. Eligibility and
+Population: Congress purchases (sources house_pdf, gemini_ocr, senate_efd);
+call-option purchases count as purchases of the underlying (episode flag
+``option``); puts, exchanges, Form 4 and 13F rows are excluded. Eligibility and
 ticker resolution come from ``prepare_consensus_purchases``; the person is the
 Bioguide id from ``MemberResolver``. An episode is (person, resolved ticker,
-transaction date); refilings keep the earliest disclosure date.
+transaction date); refilings keep the earliest disclosure date. Sales build
+episodes the same way; they never enter the member score, only the stock signal.
 
 Member model (normal-normal, empirical Bayes), observations y = mean Q1 of a
-person's matured episodes within (person, ticker, calendar quarter of
-transaction): y_ij ~ N(theta_i, sigma^2), theta_i ~ N(mu, tau^2). y is winsorised
+person's matured episodes within a block: (person, ticker) episodes sorted by
+transaction date, a block starts at its first episode and absorbs episodes less
+than 90 days after the block start (see ``assign_blocks``), so units of one
+member and stock never share Q1 days:
+y_ij ~ N(theta_i, sigma^2), theta_i ~ N(mu, tau^2). y is winsorised
 at the 1st and 99th percentile of the units matured before the decision time t.
 An episode is matured at t when its disclosure date < t and its Q1 exit < t.
 
@@ -28,12 +33,13 @@ so an average member adds nothing). s0^2 := sigma^2 (the model implies every
 member's outcome variance equals the stock prior variance). Assumptions: buyers
 are independent given alpha_k (herding overcounts), purchases are rare so
 non-purchases carry no evidence, and the linear tilt is valid while |sum| << s0.
-With A the stocks x members 0/1 matrix of active purchases (one entry per
-member-stock), m and v the member posterior mean and variance vectors:
-edge = A @ (m - mu), edge_var = A @ v, expected_excess = mu + edge,
-p_above_baseline = Phi(edge / sqrt(sigma^2 + edge_var)) is the probability that
-alpha_k exceeds the baseline a0 = mu. A purchase is active at as_of when its
-disclosure date <= as_of <= transaction date + 90 days. Members without a
+With A_buy and A_sell the stocks x members 0/1 matrices of active purchases and
+active sales (one entry per member-stock), m and v the member posterior mean and
+variance vectors: edge = (A_buy - A_sell) @ (m - mu), edge_var = (A_buy + A_sell) @ v,
+expected_excess = mu + edge, p_above_baseline = Phi(edge / sqrt(sigma^2 + edge_var))
+is the probability that alpha_k exceeds the baseline a0 = mu. A member who both
+bought and sold k nets to zero in the edge. A purchase or sale is active at as_of
+when its disclosure date <= as_of <= disclosure date + 90 days. Members without a
 posterior contribute 0 and are counted as unscored buyers. When tau^2 == 0 every
 edge is 0: members cannot be told apart and the table is not a ranking.
 """
@@ -60,7 +66,7 @@ from analyzer.price_index import historical_price_exclusion
 
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
-_UNIT_KEY = ["person_id", "ticker", "quarter"]
+_UNIT_KEY = ["person_id", "ticker", "block"]
 _EPISODE_KEY = ["person_id", "ticker", "transaction_date"]
 
 
@@ -71,7 +77,8 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
     MEMBER_SOURCES (resolved ticker in ``_resolved_symbol``). Rows without a
     person id are excluded and counted by the resolver's reason. Returns
     (episodes, exclusion counts); episodes have person_id, ticker,
-    transaction_date, disclosure_date (earliest) and n_filings.
+    transaction_date, disclosure_date (earliest), n_filings and ``option`` (True
+    when every merged row is a call option on the ticker).
     """
     day_cache: dict[tuple, tuple[str | None, str]] = {}
     person_ids, reasons = [], []
@@ -96,13 +103,18 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
             "ticker": purchases["_resolved_symbol"].to_numpy(),
             "transaction_date": pd.to_datetime(purchases["transaction_date"]).to_numpy(),
             "disclosure_date": pd.to_datetime(purchases["disclosure_date"]).to_numpy(),
+            "option": purchases["_is_option"].to_numpy(dtype=bool),
         }
     )
     excluded = resolved.loc[resolved["person_id"].isna(), "reason"].value_counts()
     episodes = (
         resolved.dropna(subset=["person_id"])
         .groupby(_EPISODE_KEY, as_index=False)
-        .agg(disclosure_date=("disclosure_date", "min"), n_filings=("reason", "size"))
+        .agg(
+            disclosure_date=("disclosure_date", "min"),
+            n_filings=("reason", "size"),
+            option=("option", "all"),
+        )
         .sort_values(_EPISODE_KEY, ignore_index=True)
     )
     return episodes, excluded.to_dict()
@@ -243,12 +255,34 @@ def _q1_outcomes_matured(episodes: pd.DataFrame, t) -> pd.Series:
     return (episodes["q1_exit"] < t) & (available < t)
 
 
+def assign_blocks(episodes: pd.DataFrame) -> pd.Series:
+    """Start date of each episode's block, indexed like ``episodes``.
+
+    Within a (person, ticker), episodes are sorted by transaction date. A block
+    starts at the first episode and absorbs every episode less than HORIZON_DAYS
+    after the block start (their Q1 windows overlap the start's window); the
+    next episode starts a new block.
+    """
+    ordered = episodes.sort_values(["person_id", "ticker", "transaction_date"], kind="stable")
+    people = ordered["person_id"].to_numpy()
+    tickers = ordered["ticker"].to_numpy()
+    days = ordered["transaction_date"].to_numpy().astype("datetime64[D]").astype(np.int64).tolist()
+    people, tickers = people.tolist(), tickers.tolist()
+    starts: list[int] = []
+    for i, day in enumerate(days):
+        same = i > 0 and people[i] == people[i - 1] and tickers[i] == tickers[i - 1]
+        starts.append(starts[-1] if same and day - starts[-1] < HORIZON_DAYS else day)
+    block = pd.to_datetime(np.array(starts, dtype="datetime64[D]"))
+    return pd.Series(block, index=ordered.index).reindex(episodes.index)
+
+
 def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
     """Independence units known at decision time ``t``.
 
     An episode counts only if its disclosure date < t, its Q1 exit date < t and
-    its Q1 is priced. Matured episodes are averaged within (person, ticker,
-    calendar quarter of transaction); the mean is the observation y.
+    its Q1 is priced. Matured episodes form one unit per (person, ticker, block)
+    (see ``assign_blocks``); the mean Q1 of the block's episodes is the
+    observation y.
     """
     t = pd.Timestamp(t)
     known = episodes.loc[
@@ -256,8 +290,8 @@ def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
         & _q1_outcomes_matured(episodes, t)
         & (episodes["q1_status"] == ReturnStatus.OK.value)
     ]
-    quarters = known.assign(quarter=known["transaction_date"].dt.to_period("Q"))
-    return quarters.groupby(_UNIT_KEY, as_index=False).agg(
+    blocks = known.assign(block=assign_blocks(known))
+    return blocks.groupby(_UNIT_KEY, as_index=False).agg(
         y=("q1", "mean"), n_episodes=("q1", "size")
     )
 
@@ -465,43 +499,70 @@ def score_as_of(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict, dict]:
 
 
 def active_purchases(episodes: pd.DataFrame, as_of) -> pd.DataFrame:
-    """Episodes disclosed by ``as_of`` whose 90-day window has not closed."""
+    """Episodes disclosed by ``as_of`` and not more than 90 days before it.
+
+    The window runs from the disclosure date (when the public could act), not
+    from the transaction date. Works for purchases and sales alike.
+    """
     as_of = pd.Timestamp(as_of)
     return episodes.loc[
         (episodes["disclosure_date"] <= as_of)
-        & (as_of <= episodes["transaction_date"] + pd.Timedelta(days=HORIZON_DAYS))
+        & (as_of <= episodes["disclosure_date"] + pd.Timedelta(days=HORIZON_DAYS))
     ]
 
 
-def stock_signal(purchases: pd.DataFrame, table: pd.DataFrame, hyper: dict) -> pd.DataFrame:
-    """Stock edge from buyers' member posteriors (model in the module docstring).
-
-    ``purchases`` are episodes (person_id, ticker, q1_entry_close); ``table`` is
-    ``member_posteriors`` output for the decision time. Returns one row per
-    ticker, best edge first: edge, edge_sd, expected_excess, p_above_baseline
-    (probability that alpha_k exceeds mu), n_scored, n_unscored, buyers
-    (person id, m - mu) and entry_ref (mean over buyers of their mean entry close).
-    """
-    pairs = purchases.drop_duplicates(["person_id", "ticker"])
-    stocks = pd.Index(sorted(pairs["ticker"].unique()), name="ticker")
-    members = pd.Index(sorted(pairs["person_id"].unique()))
+def _pair_matrix(pairs: pd.DataFrame, stocks: pd.Index, members: pd.Index) -> np.ndarray:
+    """0/1 stocks x members matrix with a 1 for every (ticker, person) in ``pairs``."""
     matrix = np.zeros((len(stocks), len(members)))
-    matrix[stocks.get_indexer(pairs["ticker"]), members.get_indexer(pairs["person_id"])] = 1.0
+    if len(pairs):
+        matrix[stocks.get_indexer(pairs["ticker"]), members.get_indexer(pairs["person_id"])] = 1.0
+    return matrix
+
+
+def stock_signal(
+    purchases: pd.DataFrame,
+    table: pd.DataFrame,
+    hyper: dict,
+    sales: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Stock edge from buyers' and sellers' member posteriors (model in the module docstring).
+
+    ``purchases`` are active episodes (person_id, ticker, option, q1_entry_close);
+    ``sales`` are active sale episodes (person_id, ticker; no price needed);
+    ``table`` is ``member_posteriors`` output for the decision time. Returns one
+    row per ticker with any active buyer or seller, best edge first: edge, edge_sd,
+    expected_excess, p_above_baseline (probability that alpha_k exceeds mu),
+    n_scored, n_unscored (buyers), n_sellers, buyers and sellers (lists of
+    (person id, m - mu, option) where option marks a buyer whose active
+    purchases of the stock are all call options) and entry_ref (mean over
+    buyers of their mean entry close).
+    """
+    sales = purchases.iloc[0:0] if sales is None else sales
+    buy_pairs = purchases.groupby(["person_id", "ticker"], as_index=False)["option"].all()
+    sell_pairs = sales.drop_duplicates(["person_id", "ticker"])
+    stocks = pd.Index(sorted(set(buy_pairs["ticker"]) | set(sell_pairs["ticker"])), name="ticker")
+    members = pd.Index(sorted(set(buy_pairs["person_id"]) | set(sell_pairs["person_id"])))
+    buy = _pair_matrix(buy_pairs, stocks, members)
+    sell = _pair_matrix(sell_pairs, stocks, members)
     known = table.reindex(members)
     scored = known["posterior_mean"].notna().to_numpy()
     informative = hyper["between_member_variance_detected"]
     delta = np.where(scored, known["posterior_mean"] - hyper["mu"], 0.0)
     variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
-    edge = matrix @ delta
-    edge_var = matrix @ variance
-    n_scored = matrix @ scored.astype(float)
+    edge = (buy - sell) @ delta
+    edge_var = (buy + sell) @ variance
+    n_scored = buy @ scored.astype(float)
     entry = (
         purchases.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()
     )
-    buyers = [
-        [(members[j], delta[j]) for j in np.flatnonzero(matrix[i] * scored)]
-        for i in range(len(stocks))
-    ]
+    option = {(p, t): o for p, t, o in zip(buy_pairs["person_id"], buy_pairs["ticker"], buy_pairs["option"])}
+
+    def listing(matrix: np.ndarray, i: int) -> list[tuple[str, float, bool]]:
+        return [
+            (members[j], delta[j], bool(option.get((members[j], stocks[i]), False)))
+            for j in np.flatnonzero(matrix[i] * scored)
+        ]
+
     out = pd.DataFrame(
         {
             "edge": edge,
@@ -509,8 +570,10 @@ def stock_signal(purchases: pd.DataFrame, table: pd.DataFrame, hyper: dict) -> p
             "expected_excess": hyper["mu"] + edge,
             "p_above_baseline": norm.cdf(edge / np.sqrt(hyper["sigma2"] + edge_var)),
             "n_scored": n_scored.astype(int),
-            "n_unscored": (matrix.sum(axis=1) - n_scored).astype(int),
-            "buyers": buyers,
+            "n_unscored": (buy.sum(axis=1) - n_scored).astype(int),
+            "n_sellers": sell.sum(axis=1).astype(int),
+            "buyers": [listing(buy, i) for i in range(len(stocks))],
+            "sellers": [listing(sell, i) for i in range(len(stocks))],
             "entry_ref": entry.reindex(stocks).to_numpy(),
         },
         index=stocks,

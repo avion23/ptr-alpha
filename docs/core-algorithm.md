@@ -1,6 +1,6 @@
 # Core algorithm
 
-One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py`, `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py`, integrated on `main` at `45b7c851` (originated on branch `member-score`).
+One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py`, `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py`, `src/analyzer/member_score_data.py` (loading), integrated on `main` at `45b7c851` (originated on branch `member-score`).
 
 ## Quantities
 
@@ -16,11 +16,12 @@ All returns use adjusted closes, with the stock and SPY taken on the same dates.
 
 ## Observations
 
-- Congress purchases only (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Sales, options, exchanges, Form 4 and 13F are excluded today. Whether options and sales should count is an open measurement (see the handoff).
+- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call-option purchases (instrument type `call` or `option`, or the `[OP]` marker, with a resolved underlying ticker) count as purchases of the underlying and carry `option = True` in the episode; the entry close and Q1 are those of the underlying stock. Puts are excluded (`put_option`; the count is printed). Exchanges, Form 4 and 13F are excluded. An `option` row whose type is not stated is taken as a call unless its description says put.
+- Sales (same sources and rules) never enter the member score. They enter only the stock signal, below.
 - Person: Bioguide id from the roster resolver in `src/analyzer/member_names.py`.
 - Episode: (person, resolved ticker, transaction date). Re-filings keep the earliest disclosure date.
-- Unit: the mean Q1 of a person's matured episodes within (person, ticker, calendar quarter). Ten buys of one stock in a quarter are one observation.
-- Matured at time t: disclosure date < t and Q1 exit date < t.
+- Unit: (person, ticker, block). A person-ticker's matured episodes are sorted by transaction date; a block starts at the first episode and absorbs every episode less than 90 days after the block start; the next episode starts a new block. The unit's y is the mean Q1 of the block's episodes. Units of one member and stock therefore never share Q1 days (a 90-day window starting exactly 90 days later shares only an endpoint).
+- Matured at time t: disclosure date < t and Q1 exit date < t. Blocks are formed from the episodes matured at t only.
 
 ## Member score (Bayes)
 
@@ -56,14 +57,14 @@ Stock k has unknown 90-day excess return alpha_k with prior N(a0, s0^2).
 
 Choices: a0 = mu (an average member's purchase is an uninformed draw and adds nothing) and s0^2 = sigma^2 (the model implies each member's outcome variance equals the stock prior variance).
 
-With A the stocks-by-members 0/1 matrix of active purchases:
+With A_buy and A_sell the stocks-by-members 0/1 matrices of active purchases and active sales (one entry per member and stock):
 
-- edge = A (m - mu)
-- edge variance from member uncertainty = A v
+- edge = (A_buy - A_sell) (m - mu)
+- edge variance from member uncertainty = (A_buy + A_sell) v
 - expected excess = mu + edge
-- P(alpha_k > mu | buyers) = Phi(edge / sqrt(sigma^2 + A v))
+- P(alpha_k > mu | trades) = Phi(edge / sqrt(sigma^2 + (A_buy + A_sell) v))
 
-A purchase is active at `as_of` while it is disclosed (disclosure date <= as_of) and as_of <= transaction date + 90 days.
+A purchase or sale is active at `as_of` while disclosure date <= as_of <= disclosure date + 90 days. The window runs from publication, the earliest the public can act; the member score itself still measures Q1 from the transaction date. A sale by a member who is a good judge counts against the stock; a member who both bought and sold the stock in the window nets to zero in the edge but still adds to the variance. The sign is symmetric: a sale by a member below the average (m < mu) adds to the edge. `stock_signal` returns sale-only stocks too; `recommend` lists only stocks with at least one active buyer and prints how many it left out. Members without a posterior add 0 to the edge and are counted as unscored buyers.
 
 Assumptions and where they fail:
 
@@ -72,18 +73,28 @@ Assumptions and where they fail:
 - The linear tilt holds while |edge| is small against sigma.
 - Do not add up the probabilities Phi(m_i/sqrt(v_i)). They measure confidence about the member; a member with a tiny, certain edge would dominate.
 
-Each recommendation also shows the buyers' mean entry close and the current close. The entry-price rule is not decided.
+Each recommendation shows `entry_ref`, `current` and `below_entry`. `entry_ref` is the mean over distinct buyers of the buyer's mean Q1 entry close (first adjusted close on or after the transaction date, the price the member paid), over all active purchases; `current` is the last comparable adjusted close on or before `as_of`; `below_entry` is `current <= entry_ref`, or `no_current` / `no_entry` when a price is missing. The owner buys only while the price is at or below what the members paid; the ranking stays by edge. Buyers are listed with `(call)` after the name when all of their active purchases of the stock are call options; sellers are listed next to them.
 
 ## Validity checks
 
 Reported on every evaluation run. They are measurements, not gates.
 
-1. Member persistence. Each new unit's Q1 regressed on its member's posterior known before the unit's transaction date. Monthly cross-sections, Fama-MacBeth mean slope, Newey-West lag 3. Two forms: per standard deviation of score, and a calibration slope in pp per pp, which is 1 if scores mean what they say.
+1. Member persistence. Each new unit's Q1 regressed on its member's posterior known before the unit's first transaction date. Monthly cross-sections, Fama-MacBeth mean slope per standard deviation of score, Newey-West lag 3. (A calibration slope in pp per pp was dropped: its standard error, about 6 against a target of 1, cannot test anything.)
 2. Adding up. Per month and stock: the buyers' mean Q1 regressed on the summed edge, for all stocks and for stocks with at least two buyers. Slope 1 under the model; a slope that falls with buyer count is what herding looks like.
+3. Split-half persistence. For each member with at least 5 units in each half, the member's units (all priced units, winsorised at the limits of all units) are split by time into the first n // 2 and the rest. Reported: n members, the cross-member correlation of the first-half mean with the second-half mean (Pearson and Spearman, 95% interval by Fisher z with SE 1/sqrt(n - 3)), and the value the fitted model implies, the average over those members of tau^2 / sqrt((tau^2 + sigma^2/n1)(tau^2 + sigma^2/n2)). Observed well below implied means the scores do not carry forward as far as the model says.
 
 ## Results so far
 
-Latest runs (worklog rows `scoring_verdict_powered` and `persistence_v2`, 2026-11-08, snapshot `aa9996d8`):
+The runs below used the earlier specification (quarter units, window from transaction date, no options or sales). They are history, not what the code now computes; the current numbers are below.
+
+Current code, `as_of` 2026-11-08, snapshot `aa9996d8` (earlier numbers in brackets):
+
+- Hyperparameters: mu -0.19pp (-0.20), tau 1.44pp (1.40), sigma 14.35pp (14.54); 19,862 units (21,518) from 32,901 episodes (32,771; +130 call-option purchases).
+- Member persistence: -0.137pp per score SD, SE 0.167, 95% CI [-0.463, +0.190], 131 months, 12,587 units.
+- Stock adding-up, all stocks: -0.34, CI [-1.21, +0.52]; stocks with at least two buyers: +0.19, CI [-0.96, +1.35].
+- Split-half persistence: 169 members; Pearson 0.067 [-0.085, 0.215], Spearman 0.084 [-0.068, 0.232]; the fitted model implies 0.274.
+
+Earlier runs (worklog rows `scoring_verdict_powered` and `persistence_v2`, 2026-11-08, snapshot `aa9996d8`):
 
 - Hyperparameters at 2026-11-08: mu -0.20pp, tau 1.40pp, sigma 14.5pp per 90 days. The spread between members is about a tenth of the noise in one unit.
 - Member persistence, winsorised form: -0.213pp per score SD, SE 0.177, 95% CI [-0.561, +0.134], 121 months, 12,982 units.
@@ -91,4 +102,4 @@ Latest runs (worklog rows `scoring_verdict_powered` and `persistence_v2`, 2026-1
 - Committee-jurisdiction contrast: +0.82pp per 90 days, CI [-0.43, +2.08].
 - Old tool rule (at least 3 buyers in 28 days ranked by buyers' track record), rebuilt point in time 2019-2026: July version +2.30pp per 90 days (t 2.11), August version +1.27pp (t 0.65).
 
-Known defects that can hide a signal: a third of purchase rows have no ticker; options (most of Pelosi's purchases) and sales are not scored; many delisted names have no prices. These are measurements; none of them blocks `recommend`.
+Known defects that can hide a signal: a third of purchase rows have no ticker; many delisted names have no prices. These are measurements; none of them blocks `recommend`.

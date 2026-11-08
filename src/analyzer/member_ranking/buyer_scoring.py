@@ -237,8 +237,13 @@ def prepare_consensus_purchases(
     *,
     include_below_floor: bool = False,
     keep_excluded: bool = False,
+    options: bool = False,
+    transaction_type: TransactionType = TransactionType.PURCHASE,
 ) -> pd.DataFrame:
-    """Return valid purchase rows with resolver and member identities attached.
+    """Return valid rows of ``transaction_type`` with resolver and member identities attached.
+
+    With ``options`` call-type option rows are kept and flagged ``_is_option``
+    (puts are excluded as ``put_option``).
 
     With ``keep_excluded`` rows without a usable equity ticker or member are
     returned too, with the cause in ``_exclusion_reason`` (None when usable).
@@ -247,7 +252,7 @@ def prepare_consensus_purchases(
     if transactions_df.empty or not required.issubset(transactions_df.columns):
         return transactions_df.iloc[0:0].copy()
     purchases = transactions_df[
-        transactions_df["transaction_type"] == TransactionType.PURCHASE.value
+        transactions_df["transaction_type"] == transaction_type.value
     ].copy()
     if purchases.empty:
         return purchases
@@ -289,6 +294,7 @@ def prepare_consensus_purchases(
     resolved_symbols = []
     exclusion_reasons = []
     canonical_members = []
+    option_flags: list[bool] = []
     # Column-major extraction: same per-row checks as before, without the
     # Series construction cost of iterrows. Missing columns read as None,
     # matching Series.get's default.
@@ -329,7 +335,14 @@ def prepare_consensus_purchases(
             asset_description,
             raw_asset_description,
             instrument_type,
+            options=options,
         )
+        if options:
+            option_flags.append(
+                _option_context(
+                    raw_asset_class, asset_description, raw_asset_description, instrument_type
+                )[0]
+            )
         if reason is not None:
             resolved_symbols.append(None)
             exclusion_reasons.append(reason)
@@ -349,6 +362,7 @@ def prepare_consensus_purchases(
         canonical_members.append(_canonical_member_or_blank(member))
 
     purchases["_resolved_symbol"] = resolved_symbols
+    purchases["_is_option"] = option_flags if options else [False] * len(purchases)
     purchases["_exclusion_reason"] = [
         reason if reason is not None else (None if member else "blank_member")
         for reason, member in zip(exclusion_reasons, canonical_members)
@@ -499,11 +513,44 @@ def _transaction_date(value):
     return pd.Timestamp(parsed).date()
 
 
+_PUT_RE = re.compile(r"\bputs?\b", re.IGNORECASE)
+_CALL_INSTRUMENTS = frozenset({"call", "option"})
+
+
+def _option_context(raw_asset_class, asset_description, raw_asset_description, instrument_type):
+    """(is a call-type option row, is a put) from the instrument type and the [OP] marker."""
+    description = " ".join(
+        str(value)
+        for value in (raw_asset_class, asset_description, raw_asset_description)
+        if value is not None and not pd.isna(value)
+    )
+    instrument = (_normalize_ticker_text(instrument_type) or "").lower()
+    marked = bool(
+        _OPTION_BRACKET_RE.search(description) and not _STOCK_BRACKET_RE.search(description)
+    )
+    in_context = marked or instrument in _CALL_INSTRUMENTS or instrument == "put"
+    is_put = instrument == "put" or (in_context and bool(_PUT_RE.search(description)))
+    is_call = in_context and not is_put and (marked or instrument in _CALL_INSTRUMENTS)
+    return is_call, is_put
+
+
 def equity_rejection_reason(
     ticker_origin, source, raw_asset_class, asset_description,
-    raw_asset_description, instrument_type,
+    raw_asset_description, instrument_type, *, options: bool = False,
 ) -> str | None:
-    """Why a row is not an equity purchase (same checks, same order), else None."""
+    """Why a row is not an equity purchase (same checks, same order), else None.
+
+    With ``options`` a call-type option row (instrument call/option or the [OP]
+    marker) is accepted as exposure to its underlying; puts are still rejected
+    as ``put_option``.
+    """
+    options_ok = False
+    if options:
+        options_ok, is_put = _option_context(
+            raw_asset_class, asset_description, raw_asset_description, instrument_type
+        )
+        if is_put:
+            return "put_option"
     origin = _normalize_ticker_text(ticker_origin)
     if origin is not None and origin.lower() in _REJECTED_TICKER_ORIGINS:
         return "rejected_ticker_origin"
@@ -538,13 +585,17 @@ def equity_rejection_reason(
             return "unsupported_asset"
     if extract_instrument_type(description) == "private":
         return "private_asset"
-    if _OPTION_BRACKET_RE.search(
+    if not options_ok and _OPTION_BRACKET_RE.search(
         description
     ) and not _STOCK_BRACKET_RE.search(description):
         return "option"
 
     instrument = _normalize_ticker_text(instrument_type)
-    if instrument is not None and instrument.lower() in _NON_EQUITY_INSTRUMENTS:
+    if (
+        instrument is not None
+        and instrument.lower() in _NON_EQUITY_INSTRUMENTS
+        and not (options_ok and instrument.lower() in _CALL_INSTRUMENTS)
+    ):
         return "non_equity_instrument"
     return None
 

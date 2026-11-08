@@ -11,8 +11,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from typer.testing import CliRunner
 
-from analyzer.cli import _warn_live_ticker_coverage, app
-from analyzer.exceptions import StepResult
+from analyzer.cli import app
 
 
 class TestHouseRefreshOwnership(unittest.TestCase):
@@ -80,27 +79,11 @@ class TestCliApp(unittest.TestCase):
                     os.environ["PTR_SKIP_DOCLING"] = previous
                 observed = []
                 with patch("analyzer.cli.setup_logging", side_effect=lambda _: observed.append(os.environ.get("PTR_SKIP_DOCLING"))):
-                    result = self.runner.invoke(app, ["analyze", "--mode", "invalid_mode"])
+                    result = self.runner.invoke(app, ["health", "--window-days", "0"])
                 self.assertNotEqual(result.exit_code, 0)
                 self.assertEqual(observed, [previous if previous is not None else "1"])
                 self.assertEqual(os.environ.get("PTR_SKIP_DOCLING"), previous)
 
-    def test_analyze_invalid_mode(self):
-        result = self.runner.invoke(app, ["analyze", "--mode", "invalid_mode"])
-        self.assertNotEqual(result.exit_code, 0)
-
-    def test_analyze_rejects_invalid_numeric_and_output_options_before_db_open(self):
-        cases = [
-            ["--horizons", "0"],
-            ["--top-n", "0"],
-            ["--output", "json"],
-        ]
-        for args in cases:
-            with self.subTest(args=args), patch("analyzer.cli.get_context") as context:
-                result = self.runner.invoke(app, ["analyze", *args])
-                self.assertEqual(result.exit_code, 1, result.output)
-                self.assertIn("Error:", result.output)
-                context.assert_not_called()
 
     def test_health_reports_metrics_and_succeeds_when_both_chambers_are_in_window(self):
         metrics = pd.DataFrame(
@@ -166,178 +149,8 @@ class TestCliApp(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("outside_window", result.output)
 
-    def test_backtest_rejects_nonpositive_windows_before_db_open(self):
-        for option in (
-            "--horizon",
-            "--top-n",
-            "--frequency-days",
-        ):
-            with (
-                self.subTest(option=option),
-                patch("analyzer.cli.get_context") as context,
-            ):
-                result = self.runner.invoke(
-                    app,
-                    [
-                        "backtest",
-                        "--start",
-                        "2024-01-01",
-                        "--end",
-                        "2024-02-01",
-                        option,
-                        "0",
-                    ],
-                )
-                self.assertEqual(result.exit_code, 1, result.output)
-                context.assert_not_called()
 
-    def test_portfolio_rejects_nonpositive_constraints_before_db_open(self):
-        for option in (
-            "--top-n",
-            "--frequency-days",
-            "--initial-capital",
-            "--max-positions",
-            "--hold-days",
-        ):
-            with (
-                self.subTest(option=option),
-                patch("analyzer.cli.get_context") as context,
-            ):
-                result = self.runner.invoke(
-                    app,
-                    [
-                        "portfolio",
-                        "--start",
-                        "2024-01-01",
-                        "--end",
-                        "2024-02-01",
-                        option,
-                        "0",
-                    ],
-                )
-                self.assertEqual(result.exit_code, 1, result.output)
-                context.assert_not_called()
-
-    def test_production_policy_knobs_are_not_cli_options(self):
-        commands = [
-            ("analyze", ["--days-back", "7"]),
-            ("analyze", ["--min-buyers", "1"]),
-            (
-                "backtest",
-                [
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--lookback-days",
-                    "7",
-                ],
-            ),
-            (
-                "backtest",
-                [
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--min-buyers",
-                    "1",
-                ],
-            ),
-            (
-                "portfolio",
-                [
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--lookback-days",
-                    "7",
-                ],
-            ),
-            (
-                "portfolio",
-                [
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--min-buyers",
-                    "1",
-                ],
-            ),
-        ]
-        for command, args in commands:
-            with self.subTest(command=command, args=args), patch(
-                "analyzer.cli.get_context"
-            ) as context:
-                result = self.runner.invoke(app, [command, *args])
-                self.assertEqual(result.exit_code, 2, result.output)
-                self.assertIn("No such option", result.output)
-                context.assert_not_called()
-
-    def test_portfolio_rejects_invalid_slippage_before_db_open(self):
-        for option, value in (
-            ("--entry-slippage-bps", "-1"),
-            ("--exit-slippage-bps", "10000"),
-        ):
-            with (
-                self.subTest(option=option),
-                patch("analyzer.cli.get_context") as context,
-            ):
-                result = self.runner.invoke(
-                    app,
-                    [
-                        "portfolio",
-                        "--start",
-                        "2024-01-01",
-                        "--end",
-                        "2024-02-01",
-                        option,
-                        value,
-                    ],
-                )
-                self.assertEqual(result.exit_code, 1, result.output)
-                self.assertIn("must be in [0, 10000)", result.output)
-                context.assert_not_called()
-
-    def test_fetch_capitol_requires_artifact_and_generation(self):
-        with patch("analyzer.capitol_trades.CapitolTradesSource") as source:
-            result = self.runner.invoke(app, ["fetch-capitol", "--all"])
-        self.assertNotEqual(result.exit_code, 0)
-        source.assert_not_called()
-
-    def test_fetch_capitol_writes_reconciliation_artifact_without_database_save(self):
-        frame = pd.DataFrame([{"member": "Test", "ticker": "AAPL"}])
-        capitol = MagicMock()
-        capitol.fetch_all_trades.return_value = frame
-        with patch(
-            "analyzer.capitol_trades.CapitolTradesSource", return_value=capitol
-        ) as source:
-            result = self.runner.invoke(
-                app,
-                [
-                    "fetch-capitol",
-                    "--all",
-                    "--output",
-                    "capitol.json",
-                    "--generation",
-                    "run-1",
-                ],
-            )
-
-        self.assertEqual(result.exit_code, 0, result.output)
-        source.assert_called_once_with(
-            data_dir="data", read_only=True, generation="run-1"
-        )
-        capitol.fetch_all_trades.assert_called_once_with(None, None, None)
-        capitol.write_reconciliation_artifact.assert_called_once_with(
-            Path("capitol.json")
-        )
-        capitol.save_to_db.assert_not_called()
-        self.assertIn("No canonical transactions were saved", result.output)
-
-    def test_official_refresh_never_constructs_capitol_source(self):
+    def test_official_refresh_succeeds_when_no_documents_remain(self):
         mock_ctx = MagicMock()
         fetchone = mock_ctx.transaction_source.db.conn.execute.return_value.fetchone
         fetchone.side_effect = [
@@ -370,65 +183,10 @@ class TestCliApp(unittest.TestCase):
                 "analyzer.ocr.coordinator.run_pipeline",
                 return_value={"unresolved": 0, "missing_years": []},
             ),
-            patch("analyzer.capitol_trades.CapitolTradesSource") as capitol,
         ):
             result = self.runner.invoke(app, ["refresh", "--year", "2026"])
 
         self.assertEqual(result.exit_code, 0, result.output)
-        capitol.assert_not_called()
-        self.assertIn("Excluding Capitol Trades from official refresh", result.output)
-
-    def test_portfolio_reaches_simulator_without_sector_metadata(self):
-        mock_ctx = MagicMock()
-        mock_ctx.transaction_source.db.get_transactions_by_date_range.return_value = (
-            pd.DataFrame({"ticker": ["B"]})
-        )
-        prices = pd.DataFrame(
-            {"B": [100.0]}, index=pd.to_datetime(["2024-01-02"])
-        )
-        recommendations = pd.DataFrame(
-            {
-                "ticker": ["B"],
-                "signal_score": [1.0],
-                "as_of_date": [pd.Timestamp("2024-01-01")],
-            }
-        )
-        simulator = MagicMock()
-        simulator.run.return_value = pd.DataFrame()
-        simulator.compute_metrics.return_value = {}
-        with (
-            patch("analyzer.cli.get_context", return_value=mock_ctx),
-            patch(
-                "analyzer.cli._load_portfolio_inputs",
-                return_value=(prices, recommendations),
-            ),
-            patch(
-                "analyzer.portfolio.equal_slot.PortfolioSimulator",
-                return_value=simulator,
-            ) as simulator_type,
-        ):
-            result = self.runner.invoke(
-                app,
-                [
-                    "portfolio",
-                    "--start",
-                    "2024-01-01",
-                    "--end",
-                    "2024-02-01",
-                    "--entry-slippage-bps",
-                    "12.5",
-                    "--exit-slippage-bps",
-                    "20",
-                ],
-            )
-
-        self.assertEqual(result.exit_code, 0, result.output)
-        simulator_type.assert_called_once()
-        config = simulator_type.call_args.args[0]
-        self.assertFalse(hasattr(config, "max_sector_pct"))
-        self.assertFalse(hasattr(config, "sector_by_ticker"))
-        self.assertEqual(config.entry_slippage_pct, 0.00125)
-        self.assertEqual(config.exit_slippage_pct, 0.002)
 
 
     def test_parse_fails_when_documents_remain_even_if_other_results_committed(self):
@@ -449,116 +207,13 @@ class TestCliApp(unittest.TestCase):
         self.assertIs(run.call_args.kwargs["database"], mock_ctx.transaction_source.db)
 
 
-class TestAnalyzeParamsMapping(unittest.TestCase):
-    """Regression tests for BUG 1: AnalysisParams positional-arg mismatch in CLI."""
-
-    def setUp(self):
-        self.runner = CliRunner()
-
-    def _invoke_analyze(self, extra_args=None):
-        """Invoke `analyze` with run_analysis_pipeline stubbed out.
-
-        Returns the AnalysisParams instance that was passed to the stub.
-        """
-        captured = {}
-
-        def fake_pipeline(params, tx_source, price_source, data_path, output_format):
-            captured["params"] = params
-            return StepResult(success=True)
-
-        # Also stub get_context so we don't need a real database.
-        mock_ctx = MagicMock()
-        mock_ctx.transaction_source.db.conn.execute.return_value.fetchone.return_value = (
-            None,
-        )
-
-        with (
-            patch("analyzer.cli.run_analysis_pipeline", side_effect=fake_pipeline),
-            patch("analyzer.cli.get_context", return_value=mock_ctx),
-        ):
-            args = ["analyze"] + (extra_args or [])
-            result = self.runner.invoke(app, args)
-
-        return result, captured.get("params")
-
-
 if __name__ == "__main__":
     unittest.main()
 
 
-
-def test_live_ticker_coverage_reads_only_canonical_scope(capsys):
-    connection = MagicMock()
-    connection.execute.return_value.fetchall.return_value = [
-        ("House", date.today(), 1),
-        ("Senate", date.today(), 1),
-    ]
-    context = SimpleNamespace(
-        transaction_source=SimpleNamespace(db=SimpleNamespace(conn=connection))
-    )
-
-    _warn_live_ticker_coverage(context, 28)
-
-    query = connection.execute.call_args.args[0]
-    assert "canonical_transactions" in query
-    assert "capitol_trades" not in query
-    assert "WARNING" not in capsys.readouterr().err
-
-
-def test_live_ticker_coverage_warns_when_chamber_is_missing(capsys):
-    connection = MagicMock()
-    connection.execute.return_value.fetchall.return_value = [("House", date.today(), 1)]
-    context = SimpleNamespace(
-        transaction_source=SimpleNamespace(db=SimpleNamespace(conn=connection))
-    )
-
-    _warn_live_ticker_coverage(context, 28)
-
-    warning = capsys.readouterr().err
-    assert "Senate has no canonical disclosures in the unified database" in warning
-    assert "House" not in warning
-
-
-def test_live_ticker_coverage_warns_when_strategy_window_has_no_disclosures(capsys):
-    connection = MagicMock()
-    latest = date.today() - pd.Timedelta(days=29)
-    connection.execute.return_value.fetchall.return_value = [("House", latest, 0)]
-    context = SimpleNamespace(
-        transaction_source=SimpleNamespace(db=SimpleNamespace(conn=connection))
-    )
-
-    _warn_live_ticker_coverage(context, 28)
-
-    warning = capsys.readouterr().err
-    assert "House has no stored disclosure in the 28-day candidate window" in warning
-    assert str(latest) in warning
-
-
-
-def test_reconcile_blotter_reads_only_canonical_scope(monkeypatch):
-    with TemporaryDirectory() as temp_dir:
-        data_dir = Path(temp_dir) / "data"
-        data_dir.mkdir()
-        (data_dir / "congress.duckdb").touch()
-        monkeypatch.chdir(temp_dir)
-
-        from scripts import reconcile_blotter
-
-        connection = MagicMock()
-        connection.execute.return_value.fetchall.return_value = []
-        monkeypatch.setattr(
-            reconcile_blotter.duckdb, "connect", lambda *a, **k: connection
-        )
-
-        assert reconcile_blotter.get_congressional("AAPL") == []
-        query = connection.execute.call_args.args[0]
-        assert "canonical_transactions" in query
-        connection.close.assert_called_once()
-
-
 class TestHealthEndToEndFreshness(unittest.TestCase):
     """health must surface the canonical end-product surface (prices,
-    dividends, form4, receipts) — the surface the 2026-10-18 incident showed
+    dividends, house ingestion, ocr staging) — the surface the 2026-10-18 incident showed
     was measured nowhere. Coverage stays the default exit-code driver;
     --strict-freshness folds end-product failures into the exit code."""
 

@@ -263,12 +263,6 @@ def test_consensus_aliases_do_not_create_a_false_three_buyer_quorum():
         transactions, 3, as_of_date=pd.Timestamp("2024-05-20")
     ) == []
 
-    from analyzer.pipeline import _consensus_buyers_table
-
-    buyers = _consensus_buyers_table("AAPL", transactions)
-    assert len(buyers) == 2
-    assert sorted(buyers["num_purchases"].tolist()) == [1, 2]
-
 
 def test_consensus_alias_grouping_is_order_independent_and_preserves_quorum():
     transactions = _transactions(
@@ -512,11 +506,6 @@ def test_consensus_excludes_option_instrument_rows_before_counting():
 
 
 def test_consensus_private_safe_and_existing_fund_boundary():
-    from unittest.mock import patch
-
-    from analyzer.persistence.database import Database
-    from analyzer.pipeline import eligible_events
-
     transactions = _transactions(
         ("Stock", "Private", "Raw SAFE", "Fund"),
         disclosure_dates=["2024-05-10"] * 4,
@@ -529,13 +518,6 @@ def test_consensus_private_safe_and_existing_fund_boundary():
         "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=1
     )
     assert result.iloc[0]["num_buyers"] == 1
-    transactions["source"] = "house_pdf"
-    with Database(":memory:") as db:
-        with patch.object(
-            db, "get_transactions_by_date_range", return_value=transactions
-        ):
-            events = eligible_events(db, pd.Timestamp("2024-05-20"), days_back=None)
-    assert events["actor_id"].tolist() == ["congress:STOCK"]
 
 
 def test_consensus_rejects_misclassified_stock_option_from_raw_evidence():

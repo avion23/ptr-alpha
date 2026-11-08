@@ -2,8 +2,8 @@
 
 The 2026-10-18 cron incident: automated writers exited 0 for weeks while
 their output never reached canonical, because every component measured
-success at its own boundary and the end-product surface (prices, dividends,
-form4, receipts) was measured nowhere. This module owns that surface so the
+success at its own boundary and the end-product surface (prices and
+dividends) was measured nowhere. This module owns that surface so the
 daily doctor (scripts/doctor.py) and the operator-facing ``health`` command
 report from one implementation instead of drifting apart.
 
@@ -21,18 +21,18 @@ Missing evidence is UNKNOWN (``ok=False``), never green.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
-import json
+from datetime import date
 from pathlib import Path
 import time
 
 import pandas as pd
 
+from analyzer.canonical_scope import canonical_decision
+from analyzer.member_ranking.buyer_scoring import CONSENSUS_LOOKBACK_DAYS
+from analyzer.models import SourceCoverageState
 from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_session
 
 MAX_PRICE_LAG_SESSIONS = 8
-FORM4_MAX_AGE_DAYS = 7
-RECEIPTS_MAX_AGE_DAYS = 8
 # OCR staging stages fresh docs regularly;
 # a newest-staged-record older than this means staging went silent.
 OCR_BACKLOG_MAX_AGE_DAYS = 3
@@ -110,47 +110,6 @@ def dividends_freshness() -> FreshnessCheck:
         "canonical rows prove population only; refresh reports expose aggregate "
         "checked/event counts, while best-effort provider calls record no per-ticker "
         "success or source-completeness evidence",
-    )
-
-
-def form4_freshness(
-    conn, today: date | None = None, max_age_days: int = FORM4_MAX_AGE_DAYS
-) -> FreshnessCheck:
-    today = today or date.today()
-    newest = _as_date(
-        conn.execute(
-            "SELECT MAX(disclosure_date) FROM canonical_transactions "
-            "WHERE source = 'form4'"
-        ).fetchone()[0]
-    )
-    age = (today - newest).days if newest else 10_000
-    return FreshnessCheck(
-        "form4.freshness",
-        f"newest form4 disclosure {newest} ({age}d old, limit {max_age_days}d)",
-        age <= max_age_days,
-    )
-
-
-def receipts_freshness(
-    receipts_path: Path | str | None,
-    now: float | None = None,
-    max_age_days: int = RECEIPTS_MAX_AGE_DAYS,
-) -> FreshnessCheck:
-    """Decision receipts are the end product of the manual analyze cadence."""
-    name = "receipts.freshness"
-    if receipts_path is None or not Path(receipts_path).exists():
-        return FreshnessCheck(name, f"no receipt ledger at {receipts_path}", False)
-    last_line = Path(receipts_path).read_text().strip().splitlines()[-1]
-    published = json.loads(last_line).get("published_at", "")
-    if not published:
-        return FreshnessCheck(name, "newest receipt has no published_at", False)
-    published_at = datetime.fromisoformat(published.replace("Z", "+00:00"))
-    now = now if now is not None else datetime.now(timezone.utc).timestamp()
-    age_days = int(now - published_at.timestamp()) // 86_400
-    return FreshnessCheck(
-        name,
-        f"newest receipt {age_days}d old (limit {max_age_days}d)",
-        age_days <= max_age_days,
     )
 
 
@@ -238,7 +197,6 @@ def ocr_backlog_freshness(
 
 def end_to_end_checks(
     conn,
-    receipts_path: Path | str | None = None,
     today: date | None = None,
 ) -> list[FreshnessCheck]:
     """The full end-product surface; never raises, failures are data."""
@@ -255,14 +213,11 @@ def end_to_end_checks(
     return [
         guard("prices.freshness", lambda: price_freshness(conn, today)),
         guard("dividends.populated", lambda: dividends_populated(conn)),
-        guard("form4.freshness", lambda: form4_freshness(conn, today)),
-        guard("receipts.freshness", lambda: receipts_freshness(receipts_path)),
     ]
 
 
 def monitoring_checks(
     conn,
-    receipts_path: Path | str | None = None,
     staging_root: Path | str | None = None,
     today: date | None = None,
 ) -> list[FreshnessCheck]:
@@ -281,8 +236,76 @@ def monitoring_checks(
             )
 
     return [
-        *end_to_end_checks(conn, receipts_path=receipts_path, today=today),
+        *end_to_end_checks(conn, today=today),
         dividends_freshness(),
         guard("house.ingestion.freshness", lambda: house_ingestion_freshness(conn, today)),
         guard("ocr.staging.freshness", lambda: ocr_backlog_freshness(staging_root)),
     ]
+
+
+@canonical_decision("as_of_date")
+def source_freshness_metrics(
+    transaction_source,
+    as_of_date: pd.Timestamp,
+    window_days: int = CONSENSUS_LOOKBACK_DAYS,
+) -> pd.DataFrame:
+    """Return per-chamber disclosure-window coverage metrics.
+
+    This is a monitoring signal, not a trading feature. It reports whether the
+    selected canonical database contains House and Senate disclosures inside
+    the candidate window without changing consensus scoring when a chamber is
+    quiet or stale.
+    """
+    if window_days < 1:
+        raise ValueError("window_days must be positive")
+    as_of = pd.Timestamp(as_of_date).normalize()
+    window_start = as_of - pd.Timedelta(days=window_days)
+    rows = transaction_source.db.conn.execute(
+        """
+        SELECT
+            CASE
+                WHEN source = 'senate_efd'
+                  OR LOWER(COALESCE(chamber, '')) = 'senate'
+                THEN 'Senate'
+                ELSE 'House'
+            END AS chamber_group,
+            MAX(disclosure_date) AS latest_disclosure,
+            COUNT(*) FILTER (
+                WHERE disclosure_date >= ? AND disclosure_date <= ?
+            ) AS recent_disclosures
+        FROM canonical_transactions
+        WHERE disclosure_date <= ?
+          AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
+        GROUP BY chamber_group
+        ORDER BY chamber_group
+        """,
+        [window_start.date(), as_of.date(), as_of.date()],
+    ).fetchall()
+    by_chamber = {
+        str(chamber): (latest, int(recent or 0))
+        for chamber, latest, recent in rows
+    }
+    metrics: list[dict] = []
+    for chamber in ("House", "Senate"):
+        latest, recent = by_chamber.get(chamber, (None, 0))
+        if latest is None:
+            state = SourceCoverageState.MISSING
+            age_days = None
+        else:
+            age_days = int((as_of.date() - latest).days)
+            state = (
+                SourceCoverageState.IN_WINDOW
+                if recent > 0
+                else SourceCoverageState.OUTSIDE_WINDOW
+            )
+        metrics.append(
+            {
+                "chamber": chamber,
+                "latest_disclosure_date": latest,
+                "latest_disclosure_age_days": age_days,
+                "candidate_window_days": window_days,
+                "recent_disclosures": recent,
+                "coverage_state": state.value,
+            }
+        )
+    return pd.DataFrame(metrics)

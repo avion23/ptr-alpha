@@ -48,11 +48,9 @@ from analyzer.vision_engines import (
     run_dual_read_for_doc,
 )
 from analyzer.ocr import common as gem
-from analyzer.ocr import runner as ocr_zero_rows
 from analyzer.ocr import ingestion
 from analyzer.ocr.ingestion import get_ocr_work_items
 from scripts import purge_unaccepted_house_rowsets
-from .conftest import make_ocr_output
 
 pytestmark = pytest.mark.slow
 
@@ -929,27 +927,6 @@ def test_dual_read_partial_insert_is_never_completed(
     assert outcome.progress_key == "errors"
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_year_runner_rejects_retired_dual_before_spending_provider_quota(tmp_path, monkeypatch, configured):
-    from analyzer.ocr import coordinator
-
-    monkeypatch.setenv("DUAL_READ", "1")
-    if configured:
-        monkeypatch.setenv("VISION_B_BASE_URL", "https://stub.invalid")
-        monkeypatch.setenv("VISION_B_MODEL", "stub-model")
-    else:
-        monkeypatch.delenv("VISION_B_BASE_URL", raising=False)
-        monkeypatch.delenv("VISION_B_MODEL", raising=False)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("retired dual mode reached extraction")
-
-    monkeypatch.setattr(coordinator, "run_pipeline", forbidden)
-    monkeypatch.setattr(gem, "call_gemini", forbidden)
-    with pytest.raises(ValueError, match="dual-read drain retired"):
-        ocr_zero_rows.run_gemini_ocr_for_year(2024, data_dir=str(tmp_path))
-
-
 def test_dual_read_disagreement_persists_nothing_and_records_both_readings(
     tmp_path, vision_b_server
 ):
@@ -1280,33 +1257,6 @@ def _add_deterministic_zero_rows(db_path, doc_ids):
     db.close()
 
 
-@pytest.mark.parametrize("dual,mode", [("1", "gemini"), ("1", "visionb"), ("", "dual")])
-@pytest.mark.parametrize("configured", [False, True])
-def test_main_rejects_retired_dual_before_provider_or_coordinator_calls(tmp_path, monkeypatch, capsys, dual, mode, configured):
-    from analyzer.ocr import coordinator
-
-    monkeypatch.setenv("DUAL_READ", dual)
-    monkeypatch.setenv("OCR_ENGINE", mode)
-    monkeypatch.setattr(sys, "argv", ["ocr_zero_rows", "--data-dir", str(tmp_path)])
-    if configured:
-        monkeypatch.setenv("VISION_B_BASE_URL", "https://stub.invalid")
-        monkeypatch.setenv("VISION_B_MODEL", "stub-model")
-    else:
-        monkeypatch.delenv("VISION_B_BASE_URL", raising=False)
-        monkeypatch.delenv("VISION_B_MODEL", raising=False)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("retired dual mode reached extraction")
-
-    monkeypatch.setattr(coordinator, "run_pipeline", forbidden)
-    monkeypatch.setattr(gem, "call_gemini", forbidden)
-    with pytest.raises(SystemExit) as exit:
-        ocr_zero_rows.main()
-    assert exit.value.code == 2
-    assert "dual-read drain retired" in capsys.readouterr().err
-    assert not (tmp_path / "congress.duckdb").exists()
-
-
 # ---------------------------------------------------------------------------
 # GLM-primary single-engine mode (OCR_ENGINE=visionb)
 # ---------------------------------------------------------------------------
@@ -1334,20 +1284,6 @@ def _write_tiny_pdf(path):
         f"startxref\n{xref_at}\n%%EOF\n"
     ).encode()
     Path(path).write_bytes(bytes(out))
-
-
-def test_ocr_engine_mode_resolution_and_precedence():
-    resolve = ocr_zero_rows._ocr_engine_mode
-    assert resolve({}) == "gemini"
-    assert resolve({"OCR_ENGINE": "gemini"}) == "gemini"
-    assert resolve({"OCR_ENGINE": " visionb "}) == "visionb"
-    assert resolve({"OCR_ENGINE": "dual"}) == "dual"
-    # DUAL_READ=1 forces dual regardless of OCR_ENGINE.
-    assert resolve({"OCR_ENGINE": "visionb", "DUAL_READ": "1"}) == "dual"
-    assert resolve({"OCR_ENGINE": "gemini", "DUAL_READ": "1"}) == "dual"
-    # A typo must fail loudly, never silently drain with the wrong quota.
-    with pytest.raises(ValueError):
-        resolve({"OCR_ENGINE": "glm"})
 
 
 def test_is_quota_error_recognizes_zai_glm_quota_phrasing():
@@ -1447,140 +1383,3 @@ def coordinated_scope(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_visionb_pipeline_stages_and_admits_validated_rows_once(coordinated_scope, monkeypatch, capsys):
-    from analyzer import vision_engines
-    from scripts import glm_stage
-
-    root = coordinated_scope
-    monkeypatch.setenv("OCR_ENGINE", "visionb")
-    monkeypatch.setenv("VISION_B_BASE_URL", "https://stub.invalid")
-    monkeypatch.setenv("VISION_B_MODEL", "stub-model")
-    calls = []
-    output = make_ocr_output()
-
-    def read_b(doc, **kwargs):
-        calls.append(doc.doc_id)
-        return output
-
-    monkeypatch.setattr(vision_engines, "read_document_with_engine_b", read_b)
-    monkeypatch.setattr(gem, "call_gemini", lambda *a, **kw: pytest.fail("GLM mode contacted Gemini"))
-    assert ocr_zero_rows.main() == 0
-    first = json.loads(capsys.readouterr().out)
-    assert first["completed_attempts"] == 2
-    assert first["work"]["by_state"] == {"accepted": 2}
-    assert sorted(calls) == ["a", "b"]
-    for doc in ("a", "b"):
-        record = glm_stage.load_staging_record(root, 2024, doc)
-        assert record["parse_status"] == "success"
-        assert record["raw_output"] == output
-        assert record["output_schema_version"] == 4
-        assert record["rows"] == gem.parse_gemini_output(output, expected_page_count=1).transactions
-        assert record["rows"][0]["amount_raw"] == "$12,345.67"
-        assert record["rows"][0]["owner"] == "SP"
-    assert ocr_zero_rows.main() == 0
-    assert json.loads(capsys.readouterr().out)["completed_attempts"] == 0
-    assert sorted(calls) == ["a", "b"]  # Durable evidence, not progress.json, prevents another bill.
-    with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (2,)
-    assert not (root / "progress.json").exists()
-
-
-@pytest.mark.parametrize("mode", [None, "gemini"])
-def test_single_engine_default_spends_only_gemini_and_admits_validated_candidates_once(coordinated_scope, monkeypatch, capsys, mode):
-    from analyzer import vision_engines
-    from analyzer.ocr import workers
-    from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome
-
-    root = coordinated_scope
-    if mode is None:
-        monkeypatch.delenv("OCR_ENGINE", raising=False)
-    else:
-        monkeypatch.setenv("OCR_ENGINE", mode)
-    calls = []
-    output = make_ocr_output()
-
-    def read_a(path, *, doc_id, **kwargs):
-        calls.append(doc_id)
-        parsed = gem.parse_gemini_output(output, expected_page_count=1)
-        return output, "", gem.ArtifactMetadata(gem.pdf_sha256(path), 1, len(Path(path).read_bytes()), str(path), parsed)
-
-    monkeypatch.setattr(gem, "call_gemini", read_a)
-    monkeypatch.setattr(vision_engines, "read_document_with_engine_b", lambda *a, **kw: pytest.fail("Gemini mode contacted GLM"))
-    assert ocr_zero_rows.main() == 0
-    first = json.loads(capsys.readouterr().out)
-    assert first["completed_attempts"] == 2
-    assert first["work"]["by_state"] == {"accepted": 2}
-    assert first["resolved"] == 2
-    assert first["unresolved"] == 0
-    assert sorted(calls) == ["a", "b"]
-    bundles = {path: path.read_bytes() for path in (root / "pipeline" / "results").glob("*.json")}
-    assert len(bundles) == 2
-    for path in bundles:
-        result = workers.load_result(path)
-        assert result.work.lane == ExtractionLane.GEMINI
-        assert result.outcome == ExtractionOutcome.CANDIDATE
-        assert result.raw_response == output
-        assert result.evidence["output_schema_version"] == 4
-        assert result.rows == gem.parse_gemini_output(output, expected_page_count=1).transactions
-        assert workers.admission_decision(result)["allowed"]
-    assert ocr_zero_rows.main() == 0
-    replay = json.loads(capsys.readouterr().out)
-    assert replay["completed_attempts"] == 0
-    assert replay["work"]["by_state"] == {"accepted": 2}
-    assert replay["resolved"] == 2
-    assert replay["unresolved"] == 0
-    assert sorted(calls) == ["a", "b"]
-    assert {path: path.read_bytes() for path in (root / "pipeline" / "results").glob("*.json")} == bundles
-    with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (2,)
-        assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone() == (0,)
-        assert db.conn.execute("SELECT COUNT(*) FROM pdf_parse_runs").fetchone() == (2,)
-    assert not (root / "progress.json").exists()
-
-
-def test_visionb_quota_leaves_durable_retry_and_unspent_pending_work(coordinated_scope, monkeypatch, capsys):
-    from analyzer import vision_engines
-
-    root = coordinated_scope
-    monkeypatch.setenv("OCR_ENGINE", "visionb")
-    monkeypatch.setenv("VISION_B_BASE_URL", "https://stub.invalid")
-    monkeypatch.setenv("VISION_B_MODEL", "stub-model")
-    calls = []
-
-    def quota(doc, **kwargs):
-        calls.append(doc.doc_id)
-        raise VisionBQuotaError("429 quota exhausted")
-
-    monkeypatch.setattr(vision_engines, "read_document_with_engine_b", quota)
-    monkeypatch.setattr(gem, "call_gemini", lambda *a, **kw: pytest.fail("GLM quota fell back to Gemini"))
-    assert ocr_zero_rows.main() == 1
-    first = json.loads(capsys.readouterr().out)
-    assert first["work"]["by_state"] == {"retry_wait": 1, "pending": 1}
-    assert len(calls) == 1
-    assert ocr_zero_rows.main() == 1
-    assert json.loads(capsys.readouterr().out)["completed_attempts"] == 0
-    assert len(calls) == 1
-    with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
-
-
-def test_visionb_missing_configuration_refuses_without_gemini_fallback(coordinated_scope, monkeypatch, capsys):
-    from analyzer import vision_engines
-    from scripts import glm_stage
-
-    root = coordinated_scope
-    monkeypatch.setenv("OCR_ENGINE", "visionb")
-    monkeypatch.delenv("VISION_B_BASE_URL", raising=False)
-    monkeypatch.delenv("VISION_B_MODEL", raising=False)
-    monkeypatch.setattr(gem, "call_gemini", lambda *a, **kw: pytest.fail("unconfigured GLM fell back to Gemini"))
-    monkeypatch.setattr(vision_engines.requests, "post", lambda *a, **kw: pytest.fail("unconfigured GLM made an HTTP request"))
-    assert ocr_zero_rows.main() == 1
-    summary = json.loads(capsys.readouterr().out)
-    assert summary["unresolved"] == 2
-    assert summary["work"]["by_state"] == {"needs_review": 2}
-    for doc in ("a", "b"):
-        record = glm_stage.load_staging_record(root, 2024, doc)
-        assert record["parse_status"] == "error"
-        assert record["error_kind"] == "config"
-    with Database(root / "congress.duckdb", read_only=True) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)

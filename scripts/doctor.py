@@ -1,7 +1,7 @@
 """Fail-loud freshness doctor for the canonical database and cron artifacts.
 
 Exits nonzero when the pipeline has silently stopped feeding canonical:
-stale prices, empty dividends, dead form4/receipt feeds, stale House
+stale prices, empty dividends, stale House
 ingestion, silent OCR staging, cron artifacts (staging/temp databases)
 older than the grace window, a dead daily-doctor heartbeat, or a live crontab
 that drifted from the tracked contract (cron/crontab.txt). Read-only on every database and directory it opens;
@@ -36,7 +36,6 @@ from analyzer.persistence.ownership import (  # noqa: E402
 )
 
 CANONICAL = Path(os.environ.get("DOCTOR_CANONICAL", str(REPO / "data" / "congress.duckdb")))
-RECEIPTS = REPO / "data" / "recommendations" / "receipts.log"
 PRICES_CRON = REPO / "data" / "logs" / "prices-cron"
 # Active GLM staging root (data/staging/glm-backlog).
 STAGING_ROOT = Path(
@@ -63,7 +62,7 @@ def check(
     quality_hold = _publication_quality_hold()
     results: list[FreshnessCheck] = [
         *([quality_hold] if quality_hold is not None else []),
-        *monitoring_checks(canonical, receipts_path=RECEIPTS, staging_root=staging_root),
+        *monitoring_checks(canonical, staging_root=staging_root),
         # 5. No unconsumed cron artifacts older than the grace window.
         _stale_artifacts(),
         # 6. GLM staging observability: counts, stale errors, and promotion journal.

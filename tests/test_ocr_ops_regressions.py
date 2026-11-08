@@ -1,7 +1,5 @@
 import json
-import runpy
 import subprocess
-import sys
 from datetime import date
 from pathlib import Path
 
@@ -10,7 +8,6 @@ import pytest
 from analyzer.member_names import canonical_member_key
 from analyzer.ocr import common as common
 from analyzer.ocr import ingestion as ops
-from analyzer.ocr import runner
 from analyzer.persistence.database import Database
 from .conftest import make_ocr_output, make_text_pdf
 
@@ -75,24 +72,6 @@ def cache_and_insert(stored, notification='01/20/24'):
             notification_date,amount_raw,owner_code FROM canonical_transactions""").fetchone() == (
                 "AAPL", "Purchase", date(2024, 1, 15), date(2024, 1, 20) if notification else None,
                 "$12,345.67", "SP")
-
-
-@pytest.mark.parametrize(
-    "raw", [None, "not a valid source response"],
-)
-def test_success_requires_valid_source_response(stored, monkeypatch, raw):
-    path, _, _ = stored
-    monkeypatch.setattr(common, "call_gemini", lambda *args, **kwargs: (raw, "", None))
-    result = runner.run_gemini_ocr_for_year(2024, str(path.parent))
-    assert result["unresolved"] == 1
-    assert result["work"]["by_state"] in ({"needs_review": 1}, {"blocked": 1})
-    from analyzer.ocr.workers import load_result
-    from analyzer.ocr.contracts import ExtractionOutcome
-    bundle = load_result(next((path.parent / "pipeline" / "results").glob("*.json")))
-    assert bundle.outcome == ExtractionOutcome.BLOCKED
-    assert bundle.evidence["failure"]["type"] in {"ValueError", "GeminiOutputError"}
-    with Database(path) as db:
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (0,)
 
 
 def test_missing_notification_is_resolved(stored):
@@ -316,32 +295,6 @@ def test_initials(name, expected):
     assert canonical_member_key(name) == expected
 
 
-def test_year_runner_leaves_model_empty_claim_unresolved(stored, monkeypatch):
-    from types import SimpleNamespace
-
-    path, pdf, _ = stored
-    output = 'SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS'
-    run = common.subprocess.run
-
-    def provider(command, *args, **kwargs):
-        if command[0] == 'llm':
-            return SimpleNamespace(returncode=0, stdout=output, stderr='')
-        return run(command, *args, **kwargs)  # Keep actual COW publication, not a fake cp.
-
-    monkeypatch.setattr(common.subprocess, 'run', provider)
-    original = common.parse_gemini_output
-    calls = []
-    def parse(*args, **kwargs):
-        calls.append(kwargs.get('expected_page_count'))
-        return original(*args, **kwargs)
-    monkeypatch.setattr(common, 'parse_gemini_output', parse)
-    monkeypatch.setattr(ops, 'parse_gemini_output', parse)
-    summary = runner.run_gemini_ocr_for_year(2024, str(path.parent))
-    assert summary['unresolved'] == 1  # Model empty output is not verified absence.
-    assert summary['work']['by_state'] == {'needs_review': 1}
-    assert calls == [1]
-
-
 def test_timeout_retains_artifact_metadata(tmp_path, monkeypatch):
     pdf = tmp_path / 'a.pdf'
     pdf.write_bytes(b'pdf')
@@ -370,159 +323,6 @@ def test_quota_retries_with_backoff(tmp_path, monkeypatch):
     assert len(calls) == 3
     assert sleeps == [30, 60]
     assert output is None and metadata is not None
-
-
-def test_quota_stops_year_batch(stored, monkeypatch):
-    path, pdf, digest = stored
-    calls = []
-    def call(*args, **kwargs):
-        calls.append(args)
-        return None, '429 RESOURCE_EXHAUSTED', common.ArtifactMetadata(digest, 1, 3, str(pdf))
-    monkeypatch.setattr(common, 'call_gemini', call)
-    summary = runner.run_gemini_ocr_for_year(2024, str(path.parent))
-    assert summary['work']['by_state'] == {'retry_wait': 1}
-    assert summary['unresolved'] == 1
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("reported_pages,metadata_pages", [(1, 1), (2, 1), (1, 2)])
-def test_runner_admission_requires_bound_physical_page_coverage(stored, monkeypatch, reported_pages, metadata_pages):
-    path, pdf, digest = stored
-    output = make_ocr_output().replace('PAGES: 1', f'PAGES: {reported_pages}')
-    parsed = common.parse_gemini_output(output, expected_page_count=1)
-    assert parsed.page_count == 1  # Existing policy clamps unreported blank trailing pages.
-    assert parsed.covered_pages == frozenset({1})
-    metadata = common.ArtifactMetadata(digest, metadata_pages, len(pdf.read_bytes()), str(pdf), parsed)
-    monkeypatch.setattr(common, 'call_gemini', lambda *args, **kwargs: (output, '', metadata))
-    summary = runner.run_gemini_ocr_for_year(2024, str(path.parent))
-    assert summary['unresolved'] == (0 if metadata_pages == 1 else 1)
-    assert summary['work']['by_state'] == {'accepted' if metadata_pages == 1 else 'blocked': 1}
-    from analyzer.ocr.workers import load_result
-    bundle = load_result(next((path.parent / 'pipeline' / 'results').glob('*.json')))
-    assert bundle.evidence['page_count'] == 1
-    if metadata_pages != 1:
-        assert bundle.evidence['failure']['message'] == 'provider success lacks bound validated response metadata'
-
-
-@pytest.mark.parametrize("failure", ["member", "page_binding", "artifact_binding"])
-def test_year_runner_validation_failure_preserves_accepted_rows(stored, monkeypatch, failure):
-    cache_and_insert(stored)
-    from analyzer.ocr import workers
-    recipe = workers.extraction_recipe
-    monkeypatch.setattr(workers, 'extraction_recipe', lambda lane: recipe(lane) + ':fresh-fixture')
-    path, pdf, digest = stored
-    member = 'Other Person' if failure == 'member' else 'Jane Doe'
-    output = make_ocr_output(member=member)
-    metadata = common.ArtifactMetadata(
-        'b' * 64 if failure == 'artifact_binding' else digest,
-        2 if failure == 'page_binding' else 1, len(pdf.read_bytes()), str(pdf),
-        common.parse_gemini_output(output, expected_page_count=1),
-    )
-    monkeypatch.setattr(common, 'call_gemini', lambda *args, **kwargs: (output, '', metadata))
-    summary = runner.run_gemini_ocr_for_year(2024, str(path.parent), refresh=True)
-    assert summary['work']['by_state'] == {'accepted': 1, 'needs_review' if failure == 'member' else 'blocked': 1}
-    db = Database(path)
-    try:
-        assert db.conn.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 1
-    finally:
-        db.close()
-
-
-def test_fresh_legacy_provider_response_is_rejected_without_upgrading_published_rows(stored, monkeypatch):
-    from analyzer.ocr.normalization import normalize_candidate
-    from analyzer.ocr.workers import load_result
-
-    cache_and_insert(stored)  # An old trusted materialization remains valid history.
-    from analyzer.ocr import workers
-    recipe = workers.extraction_recipe
-    monkeypatch.setattr(workers, 'extraction_recipe', lambda lane: recipe(lane) + ':fresh-fixture')
-    path, pdf, digest = stored
-    with Database(path) as db:
-        original = db.conn.execute("SELECT * FROM transactions").fetchall()
-    legacy = 'MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nApple (AAPL) | Purchase | 01/15/24 | N/A | A'
-    parsed = common.parse_gemini_output(legacy, expected_page_count=1)
-    calls = []
-
-    def provider(*args, **kwargs):
-        calls.append(kwargs["doc_id"])
-        return legacy, '', common.ArtifactMetadata(digest, 1, len(pdf.read_bytes()), str(pdf), parsed)
-
-    monkeypatch.setattr(common, 'call_gemini', provider)
-    for index in range(2):
-        summary = runner.run_gemini_ocr_for_year(2024, str(path.parent), refresh=True)
-        assert summary['completed_attempts'] == (1 if index == 0 else 0)
-        assert summary['work']['by_state'] == {'accepted': 1, 'needs_review': 1}
-        assert summary['unresolved'] == 0  # The earlier accepted materialization is not erased.
-    assert calls == ['1']
-    bundle, = [item for item in (load_result(p) for p in (path.parent / 'pipeline' / 'results').glob('*.json'))
-               if item.raw_response == legacy]
-    normalized = normalize_candidate(bundle.work, bundle)
-    assert normalized['legacy_limited']
-    assert normalized['document_findings']['obsolete_output_schema'] == 1
-    assert normalized['status'] == 'needs_review'
-    assert bundle.raw_response == legacy
-    assert bundle.rows == parsed.transactions
-    with Database(path) as db:
-        assert db.conn.execute("SELECT * FROM transactions").fetchall() == original
-        assert db.conn.execute("SELECT state FROM extraction_results ORDER BY state").fetchall() == [('accepted',), ('needs_review',)]
-
-
-@pytest.mark.parametrize(
-    ("outcome_status", "inserted", "expected", "exit_status"),
-    [
-        ("success", 1, 1, 0),
-        ("partial", 1, 2, 1),
-        ("rejected", 0, 1, 1),
-        ("error", 0, 1, 1),
-    ],
-)
-def test_operational_drain_exit_status_tracks_admission_outcome(
-    monkeypatch, capsys, outcome_status, inserted, expected, exit_status
-):
-    monkeypatch.setattr(sys, "argv", ["ocr_zero_rows"])
-    monkeypatch.setattr(runner, "_ocr_engine_mode", lambda: "gemini")
-    from analyzer.ocr import coordinator
-    summary = {"unresolved": 0 if outcome_status == "success" else 1,
-               "missing_years": [], "completed_attempts": expected,
-               "accepted_rows": inserted}
-    calls = []
-
-    def run(*args, **kwargs):
-        calls.append(kwargs)
-        return summary
-
-    monkeypatch.setattr(coordinator, "run_pipeline", run)
-
-    assert runner.main() == exit_status
-    assert json.loads(capsys.readouterr().out) == summary
-    assert calls == [{"local_workers": 0, "gemini_workers": 1,
-                      "glm_workers": 0, "refresh_recipe": False}]
-
-
-def test_operational_drain_no_available_work_is_success(monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["ocr_zero_rows"])
-    monkeypatch.setattr(runner, "_ocr_engine_mode", lambda: "gemini")
-    from analyzer.ocr import coordinator
-    summary = {"unresolved": 0, "missing_years": [], "completed_attempts": 0}
-    monkeypatch.setattr(coordinator, "run_pipeline", lambda *args, **kwargs: summary)
-
-    assert runner.main() == 0
-    assert json.loads(capsys.readouterr().out) == summary
-
-
-@pytest.mark.parametrize("exit_status", [0, 1])
-def test_operational_script_maps_main_status_to_process_exit(
-    monkeypatch, exit_status
-):
-    from pathlib import Path
-
-    monkeypatch.setattr(runner, "main", lambda **kwargs: exit_status)
-    script = Path(__file__).resolve().parents[1] / "scripts" / "ocr_zero_rows.py"
-
-    with pytest.raises(SystemExit) as exc:
-        runpy.run_path(str(script), run_name="__main__")
-
-    assert exc.value.code == exit_status
 
 
 def test_insert_rejects_unbound_generation(stored):

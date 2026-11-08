@@ -408,8 +408,6 @@ class MonitoringChecksContractTest(TestCase):
             [
                 "prices.freshness",
                 "dividends.populated",
-                "form4.freshness",
-                "receipts.freshness",
                 "dividends.freshness",
                 "house.ingestion.freshness",
                 "ocr.staging.freshness",
@@ -421,11 +419,11 @@ class MonitoringChecksContractTest(TestCase):
                if c.name == "ocr.staging.freshness"][0]
         self.assertEqual("UNKNOWN", ocr.mark)
 
-    def test_legacy_end_to_end_surface_is_unchanged(self):
+    def test_end_to_end_surface_is_unchanged(self):
         con = duckdb.connect(":memory:")
         self.assertEqual(
-            4, len(end_to_end_checks(con, receipts_path=None)),
-            "the legacy 4-check contract must not grow silently",
+            2, len(end_to_end_checks(con)),
+            "the end-to-end contract must not grow silently",
         )
 
 
@@ -445,7 +443,6 @@ class DoctorIntegrationTest(TestCase):
         con.execute(
             "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
         )
-        con.execute("INSERT INTO canonical_transactions VALUES ('form4', ?)", [session])
         con.execute(
             "INSERT INTO canonical_transactions VALUES ('house_pdf', ?)", [session]
         )

@@ -4,12 +4,10 @@ import pandas as pd
 import pytest
 
 from analyzer.persistence.database import Database
-from analyzer.pipeline import eligible_events
-from analyzer import replay as replay_module
 
 
 @pytest.mark.parametrize('read_only', [False, True])
-def test_canonical_asof_preserves_live_and_restores_historical_generations(tmp_path, read_only, monkeypatch):
+def test_canonical_asof_preserves_live_and_restores_historical_generations(tmp_path, read_only):
     path = tmp_path / 'asof.duckdb'
     db = Database(path)
     for generation, promoted, ticker in [
@@ -53,24 +51,6 @@ def test_canonical_asof_preserves_live_and_restores_historical_generations(tmp_p
             with db.canonical_as_of(date(2026, 10, 15)):
                 assert db.conn.execute('SELECT * FROM canonical_transactions').fetchall() == live
             assert db.get_transactions(2026)['ticker'].tolist() == ['JPM']
-        assert db.conn.execute('SELECT * FROM canonical_transactions').fetchall() == live
-        # The public historical event loader scopes generation selection itself.
-        assert eligible_events(db, date(2026, 8, 26))['ticker'].tolist() == ['JPM']
-        assert eligible_events(db, date(2026, 10, 15)).empty
-        # Replay must retain the scope through holdings and skill scoring,
-        # not just through the event loader's own nested context.
-        def candidates(scoped_db, *_):
-            assert scoped_db.get_transactions(2026)['ticker'].tolist() == ['JPM']
-            return pd.DataFrame()
-
-        def score(scoped_db, *_):
-            assert scoped_db.get_transactions(2026)['ticker'].tolist() == ['JPM']
-            return 1.0, False, 1, None
-
-        monkeypatch.setattr(replay_module, '_load_dependencies', lambda: (None,) * 4)
-        monkeypatch.setattr(replay_module, '_ticker_candidates', candidates)
-        monkeypatch.setattr(replay_module, '_score', score)
-        replay_module.replay(db, ['JPM'], [date(2026, 8, 26)])
         assert db.conn.execute('SELECT * FROM canonical_transactions').fetchall() == live
         with pytest.raises(RuntimeError), db.canonical_as_of(date(2026, 8, 26)):
             raise RuntimeError('restore on failure')

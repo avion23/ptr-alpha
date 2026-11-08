@@ -57,11 +57,11 @@ def test_summed_edge_recommendations_show_jurisdiction_for_active_purchases(tmp_
             rows.append({"person_id": person, "ticker": "OLD", "transaction_date": pd.Timestamp(year, 1, 3),
                          "disclosure_date": pd.Timestamp(year, 1, 10), "q1": outcome, "q1_status": "ok",
                          "q1_exit": pd.Timestamp(year, 4, 3), "q1_outcome_available_date": pd.Timestamp(year, 4, 3),
-                         "q1_entry_close": 100.0})
+                         "q1_entry_close": 100.0, "option": False})
     rows.append({"person_id": "A", "ticker": "EX", "transaction_date": pd.Timestamp("2026-08-15"),
                  "disclosure_date": pd.Timestamp("2026-08-16"), "q1": float("nan"), "q1_status": "missing_price",
                  "q1_exit": pd.Timestamp("2026-11-13"), "q1_outcome_available_date": pd.Timestamp("2026-11-13"),
-                 "q1_entry_close": 100.0})
+                 "q1_entry_close": 100.0, "option": False})
     episodes = pd.DataFrame(rows)
     db = SimpleNamespace(closed=False)
     db.close = lambda: setattr(db, "closed", True)
@@ -70,6 +70,9 @@ def test_summed_edge_recommendations_show_jurisdiction_for_active_purchases(tmp_
               "episodes": 5, "excluded_by_reason": {}}
     monkeypatch.setattr(cli, "_load_member_score_inputs", lambda *_: (episodes, {}, funnel, "synthetic snapshot", "synthetic roster", db))
     monkeypatch.setattr("analyzer.member_score_data.latest_closes", lambda *_: pd.Series({"EX": 95.0}))
+    no_sales = pd.DataFrame({"person_id": [], "ticker": [], "disclosure_date": pd.to_datetime([])})
+    monkeypatch.setattr("analyzer.member_score_data.load_sale_episodes",
+                        lambda *_: (no_sales, {"episodes": 0, "excluded_by_reason": {}}))
     summarized = []
 
     def summarize(active):

@@ -366,6 +366,7 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
     """Shared admission/cache projection, preserving order and repeated occurrences."""
     from analyzer.ocr.common import (
         _strict_date,
+        _tx_date,
         _tx_notification_date,
         apply_verified_house_corrections,
         validate_transactions,
@@ -391,11 +392,14 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         if conflicts:
             findings.setdefault("raw_cell_consistency", []).extend(conflicts)
             continue
-        # validate_transactions already cleared a notification claim dated after
-        # filing and kept the lot; record that clearing on the row.
+        # validate_transactions already cleared an impossible notification claim
+        # (after filing, or before the transaction) and kept the row; record it.
         notification_claim = _strict_date(_tx_notification_date(claim))
-        row["cleared_notification_claim"] = (notification_claim.isoformat()
-                                             if notification_claim is not None and notification_claim > filing else None)
+        row["cleared_notification_claim"] = (
+            notification_claim.isoformat()
+            if notification_claim is not None
+            and (notification_claim > filing or notification_claim < _strict_date(_tx_date(claim)))
+            else None)
         row["raw_instrument_type"] = row.get("raw_instrument_type", row.get("instrument_type"))
         row["raw_strike_price"] = row.get("raw_strike_price", row.get("strike_price"))
         try:

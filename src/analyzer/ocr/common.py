@@ -850,16 +850,16 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         if filing and parsed_date > filing:
             rejections["date_out_of_window"] += 1
             continue
-        if notification_date is not None and notification_date < parsed_date:
-            rejections["notification_before_transaction"] += 1
-            continue
         cleaned = dict(tx)
-        # OCR can faithfully copy a filer typo (8220049 has 11/01/30), or
-        # propagate it into adjacent cells. Keep the lot, not an unverifiable
-        # notification claim. Clear aliases too so revalidation is idempotent.
+        # OCR can faithfully copy a filer typo (8220049 has 11/01/30, 8216909
+        # has a notification "01/08/19" for trades of 12/2019 filed 2020-01-15),
+        # or propagate it into adjacent cells. Nothing downstream uses the
+        # notification date, so keep the row, not the impossible claim. Clear
+        # aliases too so revalidation is idempotent.
         if notification_date is not None and (
             notification_date > (as_of_date if as_of_date is not None else date.today())
             or (filing is not None and notification_date > filing)
+            or notification_date < parsed_date
         ):
             cleaned["notif_date"] = None
             for alias in ("notification_date", "disclosure_date"):

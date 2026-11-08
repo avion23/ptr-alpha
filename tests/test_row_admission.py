@@ -212,15 +212,14 @@ def test_a_stored_result_never_duplicates_a_canonical_house_pdf_document(env):
     assert db.conn.execute(CANON, ["local"]).fetchall() == [("local:r1", "house_pdf")]
 
 
-def test_a_quarantined_document_stays_out_whichever_task_offers_a_result(env):
+def test_an_earlier_withdrawn_decision_does_not_keep_a_later_valid_read_out(env):
+    """A needs_review decision on one result is history, not a document verdict."""
     db, root = env
     first = register(db, root, "q")
     withdraw(db, first, root)
     sibling = register(db, root, "q", ExtractionLane.GLM, new_document=False)
-    assert ingest(db, bundle(sibling, [row()]), root) == "needs_review"
-    assert db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='q'").fetchone() == (0,)
-    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [sibling.task_id]).fetchone()
-    assert "withdrawn" in detail
+    assert ingest(db, bundle(sibling, [row()]), root) == "accepted"
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='q'").fetchone() == (1,)
 
 
 def test_a_normal_run_publishes_one_snapshot_not_one_per_admitted_document(env, monkeypatch):

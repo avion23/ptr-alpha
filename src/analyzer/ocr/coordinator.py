@@ -213,13 +213,11 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
 
 
 def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None) -> str | None:
-    """Why no stored API result may change this document's rows, whichever task produced it."""
-    withdrawn = db.conn.execute("""SELECT 1 FROM extraction_results r JOIN extraction_work w ON w.task_id = r.task_id
-        WHERE json_extract_string(w.envelope, '$.doc_id') = ? AND r.state IN ('needs_review', 'blocked')
-          AND r.detail LIKE '{%' AND json_valid(r.detail)
-          AND json_extract_string(r.detail, '$.kind') = 'admission_decision' LIMIT 1""", [doc_id]).fetchone()
-    if withdrawn:
-        return "document admission was withdrawn; stored results cannot readmit it"
+    """Why no stored API result may change this document's rows, whichever task produced it.
+
+    An earlier needs_review/blocked admission decision is history, not a verdict on
+    the document: a later read is judged on its own rows.
+    """
     # The canonical view is costly per document; a run passes the set it computed once.
     canonical = (doc_id in canonical_docs if canonical_docs is not None else
                  db.conn.execute("""SELECT 1 FROM canonical_transactions

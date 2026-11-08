@@ -165,16 +165,19 @@ def test_validation_accepts_delayed_filings_and_rejects_post_filing_trades():
     assert rejections["date_out_of_window"] == 1
 
 
-def test_validation_rejects_notification_before_transaction():
-    tx = _tx(date="01/15/24")
-    tx["notif_date"] = "01/14/24"
+def test_validation_keeps_row_and_clears_notification_before_transaction():
+    """A notification date before the trade is a filer/reader typo in a field
+    nothing downstream uses; the trade itself stays admissible."""
+    tx = _tx(date="12/18/19")
+    tx["notif_date"] = "01/08/19"
 
     valid, rejections = gemini_ocr_common.validate_transactions(
-        "doc-notification", "Jane Doe", [tx], datetime(2024, 1, 20), "Jane Doe"
+        "doc-notification", "Jane Doe", [tx], datetime(2020, 1, 15), "Jane Doe"
     )
 
-    assert valid == []
-    assert rejections == {"notification_before_transaction": 1}
+    assert rejections == {}
+    assert [row["date"] for row in valid] == ["12/18/19"]
+    assert valid[0]["notif_date"] is None
 
 
 @pytest.mark.parametrize("notification", ["11/01/30", "11/18/23"])

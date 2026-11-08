@@ -1178,7 +1178,9 @@ def test_canonical_view_check_uses_latest_semantically_accepted_generation(tmp_p
 
     db = _seed_semantically_stale_generation_database(tmp_path)
     try:
-        assert rebuild_staged._latest_accepted_house_generations(db) == {2026: "g1"}
+        # Per-row admission: a notification-date quirk in g2's row is not a reason
+        # to fall back to g1; g2 is the latest accepted generation.
+        assert rebuild_staged._latest_accepted_house_generations(db) == {2026: "g2"}
         assert rebuild_staged._canonical_view_diff_counts(db) == (0, 0)
 
         db.conn.execute(
@@ -1200,7 +1202,7 @@ def test_canonical_view_check_uses_latest_semantically_accepted_generation(tmp_p
         db.close()
 
 
-def test_refresh_house_completion_demotes_db_generation_on_unresolved_doc(tmp_path):
+def test_refresh_house_completion_keeps_generation_when_a_notification_date_is_odd(tmp_path):
     from scripts import rebuild_staged
 
     db = _seed_house_inventory_database(tmp_path)
@@ -1236,20 +1238,21 @@ def test_refresh_house_completion_demotes_db_generation_on_unresolved_doc(tmp_pa
             db, house, 2026
         )
 
-        assert unresolved == ["ocr"]
-        assert report_count is None
-        assert house["parse_status"] == "incomplete"
+        # A notification date is not a validity criterion: the filing stays resolved.
+        assert unresolved == []
+        assert report_count == 3
+        assert house["parse_status"] == "complete"
         assert db.conn.execute(
             """
             SELECT parse_status FROM house_archive_generations
             WHERE archive_year = 2026 AND generation_id = 'house-generation'
             """
-        ).fetchone()[0] == "incomplete"
+        ).fetchone()[0] == "complete"
         assert db.source_reports.reconcile(
             "house-generation", "house_pdf", "house"
-        )["found"] == 0
+        )["found"] == 2
         assert db.source_reports.reconcile(
             "house-generation", "gemini_ocr", "house"
-        )["found"] == 0
+        )["found"] == 1
     finally:
         db.close()

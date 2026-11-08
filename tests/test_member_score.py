@@ -272,12 +272,14 @@ def test_episodes_keep_earliest_disclosure_and_count_rows_without_person():
             "transaction_date": pd.to_datetime(["2020-02-03"] * 3),
             "disclosure_date": pd.to_datetime(["2020-03-20", "2020-03-01", "2020-03-01"]),
             "_resolved_symbol": ["AAA"] * 3,
+            "_is_option": [True, True, False],
         }
     )
     episodes, excluded = build_episodes(purchases, MemberResolver(roster))
     assert len(episodes) == 1
     assert episodes.loc[0, "disclosure_date"] == pd.Timestamp("2020-03-01")
     assert episodes.loc[0, "n_filings"] == 2
+    assert episodes.loc[0, "option"]
     assert excluded == {"unmatched_name": 1}
 
 
@@ -382,6 +384,7 @@ def test_stock_signal_adds_buyer_edges_and_ignores_repeats_and_unscored_members(
             "person_id": ["a", "a", "b", "z", "c", "a"],
             "ticker": ["X", "X", "X", "X", "Y", "Y"],
             "q1_entry_close": [10.0, 20.0, 30.0, 50.0, 8.0, 12.0],
+            "option": [False, False, True, False, False, True],
         }
     )
     signal = stock_signal(purchases, table, hyper)
@@ -395,22 +398,81 @@ def test_stock_signal_adds_buyer_edges_and_ignores_repeats_and_unscored_members(
     assert signal.loc["Y", "edge"] == pytest.approx(2.0 + 0.0)  # a: +2.0, c at the baseline: 0
     assert x["entry_ref"] == pytest.approx(np.mean([15.0, 30.0, 50.0]))
     assert list(signal.index) == ["X", "Y"]
+    assert dict((p, o) for p, _, o in x["buyers"]) == {"a": False, "b": True}
+
+
+def test_sales_count_against_the_stock_and_a_buyer_seller_nets_out():
+    hyper = {"mu": 0.0, "tau2": 4.0, "sigma2": 100.0, "between_member_variance_detected": True}
+    table = pd.DataFrame(
+        {"posterior_mean": [2.0, 1.0, 3.0], "posterior_sd": [1.0, 2.0, 1.0]}, index=["a", "b", "c"]
+    )
+    buys = pd.DataFrame(
+        {"person_id": ["a", "c"], "ticker": ["X", "X"], "q1_entry_close": [10.0, 10.0], "option": False}
+    )
+    sales = pd.DataFrame({"person_id": ["b", "c", "a"], "ticker": ["X", "X", "Z"]})
+    signal = stock_signal(buys, table, hyper, sales)
+    x = signal.loc["X"]
+    assert x["edge"] == pytest.approx(2.0 + 3.0 - 1.0 - 3.0)  # c bought and sold: nets to 0
+    assert x["edge_sd"] == pytest.approx(np.sqrt(1.0 + 1.0 + 4.0 + 1.0))  # (A_buy + A_sell) v
+    assert x["n_sellers"] == 2
+    assert [p for p, _, _ in x["sellers"]] == ["b", "c"]
+    assert signal.loc["Z", "edge"] == pytest.approx(-2.0)  # sale-only stock
+    assert np.isnan(signal.loc["Z", "entry_ref"])
+
+
+def _episode_rows(days, person="p", ticker="T"):
+    days = pd.to_datetime(days)
+    return pd.DataFrame(
+        {
+            "person_id": person,
+            "ticker": ticker,
+            "transaction_date": days,
+            "disclosure_date": days + pd.Timedelta(days=5),
+            "q1": np.arange(len(days), dtype=float),
+            "q1_exit": days + pd.Timedelta(days=90),
+            "q1_outcome_available_date": days + pd.Timedelta(days=90),
+            "q1_status": ReturnStatus.OK.value,
+        }
+    )
+
+
+def test_blocks_absorb_episodes_less_than_90_days_after_the_block_start():
+    # 2020-03-25 and 04-02 overlap (one block); 06-23 is exactly 90 days after the start: new block;
+    # 07-01 is within 90 days of that new start.
+    episodes = _episode_rows(["2020-03-25", "2020-04-02", "2020-06-23", "2020-07-01"])
+    units = matured_units(episodes, pd.Timestamp("2021-01-01"))
+    assert units["block"].tolist() == [pd.Timestamp("2020-03-25"), pd.Timestamp("2020-06-23")]
+    assert units["n_episodes"].tolist() == [2, 2]
+    assert units["y"].tolist() == pytest.approx([0.5, 2.5])
+
+
+def test_blocks_are_per_person_and_ticker_and_use_only_matured_episodes():
+    other = _episode_rows(["2020-03-26"], person="q")
+    other2 = _episode_rows(["2020-03-26"], ticker="U")
+    episodes = pd.concat([_episode_rows(["2020-03-25", "2020-04-02"]), other, other2], ignore_index=True)
+    assert len(matured_units(episodes, pd.Timestamp("2021-01-01"))) == 3
+    # at t = 2020-07-01 the 04-02 episode (exit 07-01) is not matured: the block has one episode
+    early = matured_units(episodes, pd.Timestamp("2020-07-01"))
+    assert early.loc[(early["person_id"] == "p") & (early["ticker"] == "T"), "n_episodes"].tolist() == [1]
 
 
 def test_stock_signal_has_no_edge_when_members_cannot_be_told_apart():
     hyper = {"mu": 1.0, "tau2": 0.0, "sigma2": 100.0, "between_member_variance_detected": False}
     table = pd.DataFrame({"posterior_mean": [1.0], "posterior_sd": [np.nan]}, index=["a"])
-    purchases = pd.DataFrame({"person_id": ["a"], "ticker": ["X"], "q1_entry_close": [1.0]})
+    purchases = pd.DataFrame(
+        {"person_id": ["a"], "ticker": ["X"], "q1_entry_close": [1.0], "option": [False]}
+    )
     assert (stock_signal(purchases, table, hyper)["edge"] == 0).all()
 
 
-def test_purchase_is_active_from_disclosure_through_transaction_plus_90_days():
+def test_purchase_is_active_from_disclosure_through_disclosure_plus_90_days():
     tx = pd.Timestamp("2026-01-02")
-    episodes = pd.DataFrame({"transaction_date": [tx], "disclosure_date": [tx + pd.Timedelta(days=20)]})
-    assert active_purchases(episodes, tx + pd.Timedelta(days=19)).empty
-    assert len(active_purchases(episodes, tx + pd.Timedelta(days=20))) == 1
-    assert len(active_purchases(episodes, tx + pd.Timedelta(days=90))) == 1
-    assert active_purchases(episodes, tx + pd.Timedelta(days=91)).empty
+    disclosed = tx + pd.Timedelta(days=60)
+    episodes = pd.DataFrame({"transaction_date": [tx], "disclosure_date": [disclosed]})
+    assert active_purchases(episodes, disclosed - pd.Timedelta(days=1)).empty
+    assert len(active_purchases(episodes, disclosed)) == 1
+    assert len(active_purchases(episodes, disclosed + pd.Timedelta(days=90))) == 1
+    assert active_purchases(episodes, disclosed + pd.Timedelta(days=91)).empty
 
 
 def test_packaged_roster_is_hash_pinned(tmp_path):
@@ -464,3 +526,52 @@ def test_purchase_preparation_reports_why_a_row_is_unusable():
     assert reasons.isna().tolist() == [True, False, False, False, False]
     assert reasons.iloc[1:].tolist() == ["non_equity_ticker", "no_ticker", "non_equity_instrument", "blank_member"]
     assert len(prepare_consensus_purchases(rows)) == 1
+
+
+def test_call_options_count_as_purchases_of_the_underlying_and_puts_are_excluded():
+    from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
+
+    day = pd.Timestamp("2022-03-01")
+    rows = pd.DataFrame(
+        {
+            "transaction_type": "Purchase",
+            "source": "house_pdf",
+            "transaction_date": day,
+            "disclosure_date": day + pd.Timedelta(days=10),
+            "member": "Robert Smith",
+            "ticker": ["AAPL", "AAPL", "AAPL", "AAPL", "AAPL"],
+            "instrument_type": ["option", "call", "put", None, None],
+            "asset_description": [
+                "Apple Inc (AAPL) [OP]",
+                "Apple Inc (AAPL) [OP] Purchased 10 call options",
+                "Apple Inc (AAPL) [OP] put options",
+                "Apple Inc (AAPL) [OP] Puts",
+                "Apple Inc (AAPL) [ST]",
+            ],
+            "amount_midpoint": 50000.0,
+        }
+    )
+    kept = prepare_consensus_purchases(rows, keep_excluded=True, options=True)
+    assert kept["_exclusion_reason"].isna().tolist() == [True, True, False, False, True]
+    assert kept["_exclusion_reason"].dropna().tolist() == ["put_option", "put_option"]
+    assert kept["_is_option"].tolist() == [True, True, False, False, False]
+    plain = prepare_consensus_purchases(rows, keep_excluded=True)
+    assert plain["_exclusion_reason"].tolist()[:3] == ["option"] * 3
+
+
+def test_split_half_correlates_member_early_and_late_means():
+    from analyzer.member_score_eval import split_half
+
+    rng = np.random.default_rng(3)
+    rows = []
+    for i, theta in enumerate(rng.normal(0.0, 3.0, 60)):
+        for j in range(12):
+            day = pd.Timestamp("2016-01-01") + pd.Timedelta(days=100 * j)
+            rows.append(
+                _episode_rows([day], person=f"P{i}", ticker=f"T{j}").assign(q1=theta + rng.normal(0, 5.0))
+            )
+    result = split_half(pd.concat(rows, ignore_index=True))
+    assert result["members"] == 60
+    assert result["pearson"] > 0.3 and result["spearman"] > 0.3
+    assert result["pearson_ci_low"] < result["pearson"] < result["pearson_ci_high"]
+    assert result["implied"] == pytest.approx(9.0 / (9.0 + 25.0 / 6), abs=0.12)

@@ -665,15 +665,17 @@ def fetch_senate_efd(
     _cli_exit(0)
 
 
+def _replay_date(canonical_date: str | None) -> date:
+    if canonical_date:
+        return _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD")
+    return date.today()
+
+
 def _load_member_score_inputs(data_dir: str, roster: str | None, canonical_date: str | None):
     from analyzer.member_score_data import load_priced_episodes, load_roster
 
     people, roster_label = load_roster(Path(roster) if roster else None)
-    replay_date = (
-        _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD")
-        if canonical_date
-        else date.today()
-    )
+    replay_date = _replay_date(canonical_date)
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
         episodes, names, funnel = load_priced_episodes(db, people, replay_date)
@@ -829,12 +831,15 @@ def recommend(
 ):
     """Rank stocks by summed member edge or either positive-only legacy rule (read-only).
 
-    Summed-edge purchases are active through transaction date + 90 days.
+    Summed-edge purchases and sales are active from disclosure through disclosure
+    date + 90 days; a sale counts against the stock. Call-option purchases count as
+    purchases of the underlying, shown as (call). Puts are excluded.
     Legacy rules require three distinct buyers in a 28-day disclosure window.
-    Entry/current price references on the summed-edge list are information only.
+    entry_ref is the buyers' mean Q1 entry close (first close on or after the
+    transaction date); below_entry is current <= entry_ref. Ranking is by edge.
     """
     from analyzer.member_score import active_purchases, score_as_of, stock_signal
-    from analyzer.member_score_data import latest_closes
+    from analyzer.member_score_data import latest_closes, load_roster, load_sale_episodes
     from analyzer.committee_jurisdiction import load_jurisdiction
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
@@ -850,8 +855,11 @@ def recommend(
             table, hyper, _ = score_as_of(episodes, decision)
         except ValueError as error:
             _cli_exit(1, f"Error: cannot score as of {as_of}: {error}")
+        people, _ = load_roster(Path(roster) if roster else None)
+        sale_episodes, sale_funnel = load_sale_episodes(db, people, _replay_date(canonical_date))
         active = active_purchases(episodes, decision)
-        signal = stock_signal(active, table, hyper)
+        active_sales = active_purchases(sale_episodes, decision)
+        signal = stock_signal(active, table, hyper, active_sales)
         latest = latest_closes(db, list(signal.index), decision)
     finally:
         db.close()
@@ -864,30 +872,55 @@ def recommend(
     print(
         f"active purchases {len(active)} of {len(episodes)} episodes: "
         f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}, "
-        f"older than 90 days {int((episodes['transaction_date'] + pd.Timedelta(days=90) < decision).sum())}; "
-        f"stocks {len(signal)}; buyers without a posterior (edge 0): "
+        f"disclosed more than 90 days ago {int((episodes['disclosure_date'] + pd.Timedelta(days=90) < decision).sum())}; "
+        f"stocks with a buyer or seller {len(signal)}; buyers without a posterior (edge 0): "
         f"{len(set(active['person_id']) - set(table.index))}"
+    )
+    print(
+        f"of the active purchases {int(active['option'].sum())} are call options; "
+        f"put purchases excluded: {funnel['excluded_by_reason'].get('put_option', 0)} rows; "
+        f"active sales {len(active_sales)} of {sale_funnel['episodes']} sale episodes "
+        f"(sale rows excluded: {sale_funnel['excluded_by_reason']})"
     )
     if not hyper["between_member_variance_detected"]:
         print("tau^2 == 0: members cannot be told apart, every edge is 0; no ranking printed")
         return
+    bought = (signal["n_scored"] + signal["n_unscored"]) > 0
+    print(
+        f"{int((~bought).sum())} stocks with only active sellers are not listed (nothing to buy; "
+        "their edge is still computed in stock_signal)"
+    )
+    signal = signal.loc[bought]
     signal = signal.assign(current=latest.reindex(signal.index))
     signal = signal.join(classifier.summarize_purchases(active))
     signal["ratio"] = signal["current"] / signal["entry_ref"]
-    signal["buyers"] = [
-        " ".join(f"{names.get(person, person).split(',')[0][:24]}({delta:+.2f})" for person, delta in buyers)
-        for buyers in signal["buyers"]
+    signal["below_entry"] = [
+        "no_current" if pd.isna(current) else "no_entry" if pd.isna(entry) else bool(current <= entry)
+        for current, entry in zip(signal["current"], signal["entry_ref"])
     ]
+
+    def members_text(entries) -> str:
+        return " ".join(
+            f"{names.get(person, person).split(',')[0][:24]}{'(call)' if option else ''}({delta:+.2f})"
+            for person, delta, option in entries
+        )
+
+    signal["buyers"] = [members_text(entries) for entries in signal["buyers"]]
+    signal["sellers"] = [members_text(entries) for entries in signal["sellers"]]
     signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
-        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored",
-               "entry_ref", "current", "ratio", "jurisdiction",
-               "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers"]].to_string(
+        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
+               "entry_ref", "current", "ratio", "below_entry", "jurisdiction",
+               "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers", "sellers"]].to_string(
             index=False, float_format=lambda x: f"{x:.3f}"
         )
     )
-    print("edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers show (m - mu)")
+    print(
+        "edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers and sellers show "
+        "(m - mu); a seller's (m - mu) counts against the stock; below_entry: current <= entry_ref "
+        "(no_current / no_entry when a price is missing)"
+    )
 
 
 @app.command("member-score-eval")
@@ -897,7 +930,7 @@ def member_score_eval(
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
 ):
     """Measure whether member scores carry forward (read-only; no verdict)."""
-    from analyzer.member_score_eval import fama_macbeth, persistence_units, stock_months
+    from analyzer.member_score_eval import fama_macbeth, persistence_units, split_half, stock_months
 
     episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
         data_dir, roster, canonical_date
@@ -907,10 +940,8 @@ def member_score_eval(
     units = persistence_units(episodes)
     stocks = stock_months(episodes)
     checks = [
-        ("1(i) member persistence: unit Q1 on z-score of posterior mean, pp per SD",
+        ("1 member persistence: unit Q1 on z-score of posterior mean, pp per SD",
          fama_macbeth, units, "x_score", True),
-        ("1(ii) member calibration: unit Q1 on (m - mu), pp per pp (1 = scores mean what they say)",
-         fama_macbeth, units, "x_excess", False),
         ("2 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
          fama_macbeth, stocks, "x", False),
         ("2 stock adding-up, stocks with >= 2 distinct buyers",
@@ -929,6 +960,18 @@ def member_score_eval(
             f"MDE {r['mde']:.3f}  (months skipped: small {r['months_too_small']}, "
             f"no score spread {r['months_without_spread']})"
         )
+    try:
+        h = split_half(episodes)
+    except ValueError as error:
+        print(f"3 split-half persistence: not estimable ({error})")
+        return
+    print(
+        f"3 split-half persistence: {h['members']} members with >= 5 units in each half "
+        f"(tau {h['tau2'] ** 0.5:.3f} pp, sigma {h['sigma2'] ** 0.5:.3f} pp)\n"
+        f"    Pearson {h['pearson']:.3f} 95% [{h['pearson_ci_low']:.3f}, {h['pearson_ci_high']:.3f}]  "
+        f"Spearman {h['spearman']:.3f} 95% [{h['spearman_ci_low']:.3f}, {h['spearman_ci_high']:.3f}]  "
+        f"model-implied {h['implied']:.3f}"
+    )
 
 
 @app.command("jurisdiction-eval")

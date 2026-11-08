@@ -304,9 +304,10 @@ def parse_gemini_output(
                 _json_value(row)
             except ValueError as exc:
                 raise GeminiOutputError(f"line {line_number}: invalid ROW JSON") from exc
-            required = {"asset", "type", "date", "notif_date", "amount_raw", "owner", "account", "instrument_type", "raw_cells"}
+            required = {"asset", "type", "date", "notif_date", "amount_raw", "account", "instrument_type", "raw_cells"}
             if not isinstance(row, dict) or not required <= row.keys():
                 raise GeminiOutputError(f"line {line_number}: incomplete ROW")
+            row.setdefault("owner", None)
             cells = row["raw_cells"]
             if isinstance(cells, list):
                 if schema_version != 4 or raw_cell_columns is None:

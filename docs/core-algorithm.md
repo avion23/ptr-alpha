@@ -44,7 +44,7 @@ Hyperparameters come from units matured before t, members with at least two unit
 
 When tau^2 = 0 the data shows no difference between members. The code reports that explicitly and prints no ranking.
 
-Outcome scale: today units are simple excess returns winsorised at the 1st and 99th percentile of matured units. Winsorising caps the large wins the hypothesis treats as evidence; log excess returns without winsorising are the candidate replacement. The choice is open and is decided by the measurement in the handoff, not by preference.
+Outcome scale: today units are simple excess returns winsorised at the 1st and 99th percentile of matured units. Winsorising caps the large wins the hypothesis treats as evidence; log excess returns without winsorising are the candidate replacement. Persistence v2 (2026-11-08) ran the log/no-winsor form; neither form shows persistence (see below).
 
 ## Stock signal (Bayes, additive)
 
@@ -81,23 +81,14 @@ Reported on every evaluation run. They are measurements, not gates.
 1. Member persistence. Each new unit's Q1 regressed on its member's posterior known before the unit's transaction date. Monthly cross-sections, Fama-MacBeth mean slope, Newey-West lag 3. Two forms: per standard deviation of score, and a calibration slope in pp per pp, which is 1 if scores mean what they say.
 2. Adding up. Per month and stock: the buyers' mean Q1 regressed on the summed edge, for all stocks and for stocks with at least two buyers. Slope 1 under the model; a slope that falls with buyer count is what herding looks like.
 
-## Evidence so far (snapshot dd4201cc, 2026-11-06)
+## Results so far
 
-- Hindsight spread exists: tau = 1.37pp per 90 days across 238 scored members, sigma = 14.8pp.
-- Member persistence, old form (scored at disclosure, winsorised): slope -0.128pp per SD, SE 0.198, t -0.64, 127 months, n 11,909. The estimator recovers an injected between-member SD of 2pp with t about 8 on simulated data.
-- Follower return, informational: slope -0.267pp per SD, SE 0.192.
-- Known defects that could hide persistence: 25% of purchase episodes have no price (acquired and delisted names missing, some large caps excluded as non-comparable); 40% of purchase rows have no usable ticker or member; options and sales are not scored; scanned filings are only partly admitted.
-- 22 specifications were run before the member-score module existed; none reached |t| = 2. Count every further variant.
+Latest runs (worklog rows `scoring_verdict_powered` and `persistence_v2`, 2026-11-08, snapshot `aa9996d8`):
 
-## Post-repair registered results (2026-11-07)
+- Hyperparameters at 2026-11-08: mu -0.20pp, tau 1.40pp, sigma 14.5pp per 90 days. The spread between members is about a tenth of the noise in one unit.
+- Member persistence, winsorised form: -0.213pp per score SD, SE 0.177, 95% CI [-0.561, +0.134], 121 months, 12,982 units.
+- Persistence v2 (log excess, no winsorising, past-mean skill): -0.114pp per SD, CI [-0.889, +0.662], 138 months; top minus bottom tercile -0.779pp, CI [-2.111, +0.552].
+- Committee-jurisdiction contrast: +0.82pp per 90 days, CI [-0.43, +2.08].
+- Old tool rule (at least 3 buyers in 28 days ranked by buyers' track record), rebuilt point in time 2019-2026: July version +2.30pp per 90 days (t 2.11), August version +1.27pp (t 0.65).
 
-The five fixed specifications registered with the core validity checks and the single jurisdiction contrast completed on snapshot `ecd9778f657948919eb5d91e0d5d8317`. The four core diagnostics completed on computational start 2 and were not rerun after the later allocation-only memory fix; the jurisdiction contrast completed on start 4 after three unsuccessful empty attempts. These remain historical re-estimations, not fresh-holdout confirmation. **Pre-execution implementation clarification (not a design amendment):** frozen revision D80 already required disclosure and the selected Q1 exit to predate the score date; for an evidenced terminal exit, the evidence-available date must predate the score date too. This is implemented in D80 `src/analyzer/member_score.py` (`_q1_outcomes_matured` and `matured_units`), before outcome evaluation; it is not a criterion inferred or changed from these results. The successful composed evaluation revision included the equivalent exact pair-selection shortcut (`a8ee0400`) plus the shared-map allocation fix (`45a5ff2f`, integrated on `main` as `45b7c851`); neither changed the estimator, frozen inputs/cohort, or threshold, and the synthetic before/after output was identical. No criterion, horizon, cohort, or diagnostic was changed and no variant was added.
-
-| Fixed diagnostic | Estimate (SE) | 95% interval | Units |
-|---|---:|---|---|
-| Member persistence, pp per score SD | -0.190 (0.177) | [-0.537, +0.157] | 13,106 units; 123 months |
-| Member calibration, pp per pp | -6.785 (5.959) | [-18.464, +4.894] | 13,106 units; 123 months |
-| Stock adding-up, all stocks, pp per pp | -5.738 (4.953) | [-15.446, +3.969] | 14,037 units; 123 months |
-| Stock adding-up, at least two buyers, pp per pp | -2.312 (2.423) | [-7.061, +2.436] | 2,567 units; 94 months |
-
-The separate signed jurisdiction contrast was +0.823471 pp/90 days (SE 0.639702; 95% CI [-0.430345, +2.077287]; 7,000 episodes, 177 members, 128 months; MDE 1.791166 pp versus the +1.00 pp threshold). Its uncertainty is conditional on the registered member/month clustering, not issuer- or overlapping-window-robust. All five results are measurements only; there is no hypothesis verdict. The jurisdiction protocol remains the frozen design at `d80c1f4805240b21e2f002be9550ec6688c2e9ec`, SHA-256 `108fcbeca3067c4eb54a4726f62ec953718eb69000eb8a2e6870146effff69b4`; current status is not a design amendment. See the [completed report](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/report.md) and [core result log](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/core-validity-attempt-2.log).
+Known defects that can hide a signal: a third of purchase rows have no ticker; options (most of Pelosi's purchases) and sales are not scored; many delisted names have no prices. These are measurements; none of them blocks `recommend`.

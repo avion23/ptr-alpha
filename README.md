@@ -171,7 +171,7 @@ Common commands:
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule; legacy top 20 cap |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule; legacy top 20 cap |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
-| `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Run the single fixed signed purchase/sale contrast on frozen inputs and write a new result; read the preregistration first |
+| `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Signed purchase/sale committee-jurisdiction contrast; writes a result file |
 | `ptr-alpha follow-member --member "Nancy Pelosi" --as-of 2026-11-01` | Reconstruct open positions and compare cost basis with current prices |
 | `ptr-alpha analyze --year 2026 --mode tickers` | Retained distinct-buyer ticker analysis; not the Bayesian `recommend` signal |
 | `ptr-alpha setups --as-of 2026-10-23` | Separate weighted setups; records a decision receipt by default |
@@ -219,30 +219,14 @@ score using only evidence inside that window.
 
 ## Data quality and validation status
 
-Price coverage is partial. The 2026-11-06 price-coverage assessment reported endpoint prices for 22,870 of 26,067 score episodes (**87.74%**) on a database copy; the 90% target was not met, and independent total-return validation remained incomplete. On a separate ticker-fill copy, person ID, resolved ticker, and price were all available for 57.10% of purchase rows. These are scoped measurements, not a claim that every canonical transaction is scoreable.
-
-The committee-jurisdiction study reported an adjusted Q1 difference of +0.54 percentage points (SE 0.45, t=1.20) for authority-related purchases; a raw sales specification was +1.59 points (SE 0.59, t=2.68). It examined 19 specifications, used current issuer SIC rather than SIC at the trade date, and covered about 82% of episodes. These are exploratory estimates, not an established effect or a verdict on the informedness hypothesis. The offline recommendation flag preserves those study ranges, not a complete legal assessment of committee authority. Four ambiguous source quarters and missing assignments/SIC remain unknown.
-
-The combined signed purchase/sale test is fixed in [`docs/jurisdiction-test.md`](docs/jurisdiction-test.md). Its single registered contrast is complete on the frozen post-repair snapshot. The 2026-11-07 report records all five fixed results:
-
-| Fixed result | Estimate (SE) | 95% interval | Units |
-| --- | ---: | --- | --- |
-| Signed jurisdiction contrast, pp/90 days | +0.823 (0.640) | [-0.430, +2.077] | 7,000 episodes; 177 members; 128 months |
-| Member persistence, pp/score SD | -0.190 (0.177) | [-0.537, +0.157] | 13,106 units; 123 months |
-| Member calibration, pp/pp | -6.785 (5.959) | [-18.464, +4.894] | 13,106 units; 123 months |
-| Stock adding-up, all stocks, pp/pp | -5.738 (4.953) | [-15.446, +3.969] | 14,037 units; 123 months |
-| Stock adding-up, at least two buyers, pp/pp | -2.312 (2.423) | [-7.061, +2.436] | 2,567 units; 94 months |
-
-The jurisdiction MDE is 1.791 pp, above the registered +1.00 pp threshold; its interval includes both zero and that threshold. Uncertainty is conditional on member/month clustering, not issuer- or overlapping-window-robust. All five are historical re-estimations, not fresh-holdout confirmation, and none gives a hypothesis verdict. The core diagnostics completed on computational start 2 and were not rerun after the later allocation-only memory fix; the jurisdiction contrast completed on start 4 after three unsuccessful empty attempts. All six starts are retained in the [run report](file:///home/ubuntu/worktrees/insider-postrepair-evaluation/data/reviews/postrepair-evaluation-20261107/report.md). The frozen statistical protocol remains identified by commit `d80c1f4805240b21e2f002be9550ec6688c2e9ec` and SHA-256 `108fcbeca3067c4eb54a4726f62ec953718eb69000eb8a2e6870146effff69b4`.
-
-The old-list reconstruction reported August and July 90-day SPY-relative point estimates above, but does not establish actual follower profitability. `member-score-eval` separately reports Q1 member persistence/calibration and stock adding-up with uncertainty. None of these reports is an automatic hypothesis verdict.
+Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results-so-far) and `worklog.csv`. Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
 
 ## Documentation
 
 - [`docs/core-algorithm.md`](docs/core-algorithm.md): member posterior, stock signal, and walk-forward validity checks.
 - [`docs/house-data-parsing.md`](docs/house-data-parsing.md): current House parser and persistence behavior.
 - [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md): current ingestion risk register.
-- [`docs/adr/001-refactoring.md`](docs/adr/001-refactoring.md): historical refactoring decision record.
+- [`docs/decision-receipts.md`](docs/decision-receipts.md): receipts written by `analyze` and `setups`.
 
 ## Tests
 

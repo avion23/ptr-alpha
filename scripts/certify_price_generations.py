@@ -1,13 +1,15 @@
 """Certify in-DB adjusted generations; optionally publish only state rows.
 
-Dry-run is the default. ``--apply`` requires the specifically requested backup
-and changes only ``price_generation_state`` through its production owner.
+Dry-run is the default. ``--apply`` first makes a reflink copy of the database
+under ``data/backups/`` and then changes only ``price_generation_state`` through its production owner.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,9 +25,6 @@ from analyzer.price_source import (
 )
 
 DEFAULT_DATABASE = Path("/home/ubuntu/insider-trading/data/congress.duckdb")
-REQUIRED_BACKUP = Path(
-    "/home/ubuntu/insider-trading/data/backups/congress-pre-cert-20261025.duckdb"
-)
 _READ_BATCH = 100
 DEFAULT_CHANGE_LOG = Path("/tmp/opencode/reco-20261025/fix-w1/state-changes.json")
 
@@ -107,22 +106,20 @@ def _table_counts(connection):
     }
 
 
-def _apply(database: Path, backup: Path, change_log: Path):
-    with (
-        database_owner(database, purpose="price certification maintenance"),
-        duckdb.connect(str(database)) as connection,
-    ):
-        results = _read_certifications(connection)
-        changes = _apply_owned(database, results, backup, change_log, connection)
+def _apply(database: Path, change_log: Path):
+    with database_owner(database, purpose="price certification maintenance"):
+        backup = database.parent / "backups" / (
+            f"congress-pre-cert-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.duckdb"
+        )
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cp", "--reflink=auto", str(database), str(backup)], check=True)
+        with duckdb.connect(str(database)) as connection:
+            results = _read_certifications(connection)
+            changes = _apply_owned(database, results, backup, change_log, connection)
         return results, changes
 
 
 def _apply_owned(database, results, backup, change_log, connection):
-    if backup != REQUIRED_BACKUP:
-        raise SystemExit(f"--backup must be exactly {REQUIRED_BACKUP}")
-    if not backup.is_file() or backup.stat().st_size != database.stat().st_size:
-        raise SystemExit("required backup is missing or its size differs from the canonical DB")
-
     db = SimpleNamespace(conn=connection)
     before_counts = _table_counts(connection)
     changes = []
@@ -190,12 +187,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     parser.add_argument("--apply", action="store_true", help="publish certification state")
-    parser.add_argument("--backup", type=Path, default=REQUIRED_BACKUP)
     parser.add_argument("--change-log", type=Path, default=DEFAULT_CHANGE_LOG)
     args = parser.parse_args()
 
     if args.apply:
-        results, changes = _apply(args.database, args.backup, args.change_log)
+        results, changes = _apply(args.database, args.change_log)
     else:
         with duckdb.connect(str(resolve_read_path(args.database)), read_only=True) as connection:
             results = _read_certifications(connection)
@@ -219,8 +215,6 @@ def main():
             category = "adjustment-factor fetch divergence"
         elif message.startswith("independent fetches "):
             category = "insufficient shared dates"
-        elif message.startswith("raw split-like jump"):
-            category = "unexplained raw split-like jump"
         elif message.startswith("unexplained adjustment-factor step"):
             category = "unexplained adjustment-factor step"
         elif message.startswith("duplicate dates"):

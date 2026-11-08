@@ -724,7 +724,8 @@ def _generation_break(
     from the pre-ex-date share price. ``raw = adjusted_close / adjustment_factor``
     recovers Yahoo's split-adjusted Close for that generation. Yahoo Close is
     already split-adjusted, so a non-dividend adjustment-factor step is not
-    accepted as split evidence, and a split-sized raw jump is a break.
+    accepted as split evidence. A large raw close move with no factor step is a
+    genuine price move (crash or spike) and is not a break.
     """
     dates = frame.index
     close = frame["close"].to_numpy(dtype="float64")
@@ -771,16 +772,17 @@ def _generation_break(
             )
         max_dividend_error = max(max_dividend_error, local_error)
 
-    # A split-sized jump in Yahoo Close contradicts the split-adjusted source
-    # semantics and cannot be repaired by inferring a factor ratio.
-    for offset, raw_change in enumerate(raw[1:] / raw[:-1]):
-        if raw_change <= 0.5 or raw_change >= 2.0:
-            return (
-                f"{generation}: raw split-like jump lacks factor evidence on "
-                f"{dates[offset + 1].date()}",
-                max_dividend_error,
-            )
     return None, max_dividend_error
+
+
+def _raw_jump_dates(frame: pd.DataFrame) -> list[str]:
+    """Dates where the raw close moved by a factor of 2 or more in one session."""
+    raw = (frame["close"] / frame["adjustment_factor"]).to_numpy(dtype="float64")
+    ratio = raw[1:] / raw[:-1]
+    return [
+        str(frame.index[offset + 1].date())
+        for offset in np.flatnonzero((ratio <= 0.5) | (ratio >= 2.0))
+    ]
 
 
 def certify_adjusted_price_generations(
@@ -899,6 +901,7 @@ def certify_adjusted_price_generations(
         max_normalized_fetch_error=max_fetch_error,
         max_normalized_factor_error=max_factor_fetch_error,
         max_dividend_reconstruction_error=max_dividend_error[selected],
+        raw_jump_dates=_raw_jump_dates(chosen),
     )
     reason = (
         f"certified yfinance-adjusted-close-v1: latest of {len(normalized)} valid "

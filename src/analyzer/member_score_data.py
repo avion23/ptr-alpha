@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Mapping
 from datetime import date
 from importlib import resources
 from pathlib import Path
@@ -33,8 +32,6 @@ from analyzer.persistence.price_repository import (
     ComparablePriceWindow,
     ComparableWindowEvidence,
     PriceRepository,
-    TerminalClose,
-    TerminalEventEvidence,
     WindowUnavailable,
 )
 from analyzer.price_index import historical_price_exclusion
@@ -74,17 +71,10 @@ def _price_selections(
     episodes: pd.DataFrame,
     prices: pd.DataFrame,
     initial: pd.DataFrame,
-    terminal_events: Mapping[str, TerminalEventEvidence] | None,
-) -> tuple[dict, set[tuple[str, pd.Timestamp]]]:
+) -> dict:
     """Select bounded, locally certified windows for unresolved Q1 episodes."""
-    if terminal_events is not None and not isinstance(terminal_events, Mapping):
-        raise TypeError("terminal_events must map ticker symbols to TerminalEventEvidence")
-    events = {
-        str(ticker).strip().upper(): evidence
-        for ticker, evidence in (terminal_events or {}).items()
-    }
     selections: dict = {}
-    requested: dict[int, tuple[str, pd.Timestamp, pd.Timestamp, TerminalClose | None]] = {}
+    requested: dict[int, tuple[str, pd.Timestamp, pd.Timestamp]] = {}
     spy = prices.loc[
         prices["ticker"].eq("SPY")
         & prices["comparability_status"].eq("comparable")
@@ -100,73 +90,39 @@ def _price_selections(
         selection = selections.setdefault(index, {})
         identity_issue = historical_price_exclusion(row["ticker"], row["transaction_date"])
         if identity_issue:
-            selection.update(
-                terminal_status="historical_issuer_unavailable",
-                window_status="historical_issuer_unavailable",
-            )
+            selection["window_status"] = "historical_issuer_unavailable"
             continue
 
         entry, scheduled_exit = return_window(row["transaction_date"], StartRule.ON_OR_AFTER)
-        terminal: TerminalClose | None = None
-        evidence = events.get(str(row["ticker"]).strip().upper())
-        if evidence is None:
-            selection["terminal_status"] = "no_event_evidence"
-        else:
-            result = repository.get_terminal_close(
-                row["ticker"],
-                entry_date=entry.date(),
-                horizon_end=(pd.Timestamp(row["transaction_date"]) + pd.Timedelta(days=90)).date(),
-                event_evidence=evidence,
-            )
-            if isinstance(result, TerminalClose):
-                terminal = result
-                selection["terminal_status"] = "evidence_accepted_pending_window_proof"
-            else:
-                selection["terminal_status"] = result.value
-
-        selected_exit = pd.Timestamp(terminal.exit_date) if terminal else scheduled_exit
         expired = pd.notna(latest_spy) and scheduled_exit <= latest_spy
-        if terminal is not None or expired:
-            requested[index] = (row["ticker"], entry, selected_exit, terminal)
+        if expired:
+            requested[index] = (row["ticker"], entry, scheduled_exit)
         else:
             selection["window_status"] = "outcome_not_yet_observable"
 
     if not requested:
-        return selections, set()
+        return selections
 
-    tickers = sorted({ticker for ticker, _, _, _ in requested.values()})
-    start = min(entry.date() for _, entry, _, _ in requested.values())
-    end = max(exit_date.date() for _, _, exit_date, _ in requested.values())
+    tickers = sorted({ticker for ticker, _, _ in requested.values()})
+    start = min(entry.date() for _, entry, _ in requested.values())
+    end = max(exit_date.date() for _, _, exit_date in requested.values())
     evidence = repository.prepare_comparable_windows(tickers, start, end)
     if isinstance(evidence, WindowUnavailable):
         for selection in selections.values():
             if selection.get("window_status") != "historical_issuer_unavailable":
                 selection.setdefault("window_status", evidence.reason.value)
-                if selection.get("terminal_status") == "evidence_accepted_pending_window_proof":
-                    selection["terminal_status"] = f"window_{evidence.reason.value}"
-        return selections, set()
+        return selections
     if not isinstance(evidence, ComparableWindowEvidence):
         raise TypeError("prepare_comparable_windows returned an unsupported result")
 
-    terminal_spy_sessions = set()
-    for index, (ticker, entry, exit_date, terminal) in requested.items():
+    for index, (ticker, entry, exit_date) in requested.items():
         selection = selections[index]
         window = repository.get_comparable_window(
             ticker, entry_date=entry.date(), exit_date=exit_date.date(), evidence=evidence
         )
         if not isinstance(window, ComparablePriceWindow):
             selection["window_status"] = window.reason.value
-            if terminal is not None:
-                selection["terminal_status"] = f"window_{window.reason.value}"
             continue
-        if terminal is not None and (
-            window.generation_id != terminal.generation_id
-            or window.exit_close != terminal.close
-        ):
-            selection["window_status"] = "terminal_generation_mismatch"
-            selection["terminal_status"] = "terminal_generation_mismatch"
-            continue
-
         endpoint_closes = {
             (ticker, entry.value): (
                 window.entry_close,
@@ -187,24 +143,11 @@ def _price_selections(
             endpoint_closes=endpoint_closes,
             window_status="certified",
         )
-        if terminal is not None:
-            selection.update(
-                terminal=True,
-                terminal_status="accepted",
-                terminal_kind=terminal.event_kind.value,
-                terminal_event_date=pd.Timestamp(terminal.event_date),
-                terminal_evidence_available_date=pd.Timestamp(
-                    terminal.evidence_available_date
-                ),
-                terminal_source=terminal.evidence_source,
-                terminal_reference=terminal.evidence_reference,
-            )
-            terminal_spy_sessions.add(("SPY", exit_date))
 
-    return selections, terminal_spy_sessions
+    return selections
 
 
-def price_episodes(db, episodes: pd.DataFrame, terminal_events=None) -> pd.DataFrame:
+def price_episodes(db, episodes: pd.DataFrame) -> pd.DataFrame:
     """Attach the shared Q1 outcome and endpoint metadata to prepared episodes."""
     if episodes.empty:
         return add_returns(episodes, {})
@@ -213,11 +156,7 @@ def price_episodes(db, episodes: pd.DataFrame, terminal_events=None) -> pd.DataF
     keys = return_keys(episodes)
     closes = endpoint_closes(prices, keys)
     initial = add_returns(episodes, closes)
-    selections, terminal_spy_sessions = _price_selections(
-        db, episodes, prices, initial, terminal_events
-    )
-    if terminal_spy_sessions:
-        closes = endpoint_closes(prices, keys | terminal_spy_sessions)
+    selections = _price_selections(db, episodes, prices, initial)
     recovered = [
         index for index, selection in selections.items() if selection.get("endpoint_closes")
     ]
@@ -231,8 +170,6 @@ def price_episodes(db, episodes: pd.DataFrame, terminal_events=None) -> pd.DataF
         for column in updated:
             priced.loc[updated.index, column] = updated[column]
     for index, selection in selections.items():
-        if "terminal_status" in selection:
-            priced.at[index, "q1_terminal_status"] = selection["terminal_status"]
         if "window_status" in selection:
             priced.at[index, "q1_window_status"] = selection["window_status"]
         if selection.get("window_status") != "certified":
@@ -245,8 +182,6 @@ def price_episodes(db, episodes: pd.DataFrame, terminal_events=None) -> pd.DataF
         else:
             continue
         priced.at[index, "q1_window_status"] = detail
-        if selection.get("terminal"):
-            priced.at[index, "q1_terminal_status"] = detail
     return priced
 
 
@@ -255,8 +190,6 @@ def load_priced_episodes(
     db,
     people: list[dict],
     canonical_date: date,
-    *,
-    terminal_events: Mapping[str, TerminalEventEvidence] | None = None,
 ):
     """Return (priced episodes, person names, row funnel) from a read-only db.
 
@@ -296,7 +229,7 @@ def load_priced_episodes(
         "episodes": len(episodes),
     }
 
-    priced = price_episodes(db, episodes, terminal_events)
+    priced = price_episodes(db, episodes)
     return priced, names, funnel
 
 

@@ -2,7 +2,7 @@
 
 Project rules. The global agent guidelines still apply; where they conflict, this file wins for this repository.
 
-Start here: read `worklog.csv`, then `docs/handoff-20261106.md` (state of every branch and the integration order), then `docs/core-algorithm.md` (the scoring model).
+Start here: read `worklog.csv`, then `docs/core-algorithm.md` (the scoring model). Then run `recommend --as-of <today>` and look at the output: it is the product.
 
 ## Purpose
 
@@ -10,9 +10,11 @@ The owner wants to find Congress members whose disclosed trades look informed an
 
 1. Every member gets a score from the track record of their own trades. More lucrative past trades mean a higher posterior that the member trades on information (Bayes: prior over members, likelihood from realised excess returns, posterior per member).
 2. A stock's signal is the sum of the scores of the members who bought it. Several good members buying the same stock add up.
-3. The output is a ranked list of stocks. The entry-price rule is decided later; one candidate is to buy only while the price is at or below what the members paid.
+3. The output is a ranked list of stocks with each one's current price next to the price the members paid. The owner's entry rule: buy while the current price is at or below what the members paid. The ~45-day disclosure delay is acceptable; the owner has traded this way successfully.
 
 The owner's hypothesis is that a member who trades on inside information does so continuously. If the data does not show a member's score carrying forward to that member's later trades, either the data or code has a mistake, or the hypothesis is wrong. Work is aimed at telling those apart.
+
+Validity measurements inform the ranking. They never suppress it. `recommend` always prints a ranked list; a weak or negative measurement is printed next to the list, never used to withhold it. Do not add thresholds (minimum t-statistics, MDE or power targets, minimum buyer counts, sealed holdout dates, promotion rules) that decide whether output may be shown.
 
 Everything else serves the chain: filings -> rows -> ticker, member, price -> member score -> stock signal -> recommendation. Before starting work, say which link it improves.
 
@@ -22,9 +24,9 @@ Everything else serves the chain: filings -> rows -> ticker, member, price -> me
 - Electronic House filings (doc id starts `20`, 5,692 filings) have a text layer. The deterministic parser reads them. No model call is needed.
 - Scanned House filings (doc id starts `8` or `9`, 2,029 filings) are images, often handwritten. Tesseract and Docling do not read them (measured 2026-11-06: 9 accepted of 4,176 attempts). They need a vision model. Recent years have few: 56 scanned of 451 filings in 2026.
 - The pipeline's vision lane calls Z.AI `glm-5.3-flash` over the Z.AI API (`python -m analyzer.cli pipeline`). In code and in the database this lane is named `glm`; in prose call it "the Z.AI vision lane", because "GLM" alone also reads as the chat model of the same name.
-- Admission is per row. A transcribed row with no finding from the deterministic validators is admitted; a row with a finding is left out and does not block its siblings. A filing with no admitted row stays `needs_review` with the specific reason. Rows admitted this way are identified by the parse run's `parser_version` (`row-validated-v1:...`). This lands with branch `row-admission`; until it is merged, `main` still holds whole filings behind a document review.
+- Admission is per row. A transcribed row with no finding from the deterministic validators is admitted; a row with a finding is left out and does not block its siblings. A filing with no admitted row stays `needs_review` with the specific reason. Rows admitted this way are identified by the parse run's `parser_version` (`row-validated-v1:...`). This is on `main`.
 - Canonical data lives in `data/congress.duckdb`. One writer at a time (owner lock). Readers use the snapshot named in `data/congress.duckdb.published.json`.
-- A trade is usable for scoring only with a person id, a resolved ticker and a price series. The share of purchases that have all three is the main data-quality number (57.1% on a copy with the ticker fills, 2026-11-06).
+- A trade is usable for scoring only with a person id, a resolved ticker and a price series. The share of purchases that have all three is the main data-quality number. On 2026-11-08 (snapshot `aa9996d8`) `member-score` reported 63,230 purchase rows, 20,046 of them without a ticker, and 28,825 usable episodes.
 
 ## How to work
 
@@ -54,7 +56,7 @@ The model is specified in `docs/core-algorithm.md`. In short:
 - Returns after public disclosure are not the yardstick for the member score (owner decision 2026-11-06).
 - Walk-forward only. A score used at time t may use only trades disclosed before t whose outcome window closed before t.
 - One implementation of the return calculation, one of the member score, one of the stock signal.
-- Validity is measured, not assumed: every evaluation run reports whether a member's score predicts that member's own later purchases. Fix the specification before reading data, report every variant tried, and give uncertainty over months or members, not rows.
+- Validity is measured, not assumed: every evaluation run reports whether a member's score predicts that member's own later purchases. Report every variant tried and give uncertainty over months or members, not rows. Exploring variants is allowed; hiding the ones that failed is not.
 
 ## Verify
 

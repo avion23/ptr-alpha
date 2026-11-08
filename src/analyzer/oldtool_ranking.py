@@ -81,6 +81,7 @@ def rank_oldtool_tickers(
     score_origin: Literal["member_history", "ticker_history"],
     score_filter: ScoreFilter | str,
     top_n: int = 20,
+    min_buyers: int = MIN_BUYERS,
 ) -> pd.DataFrame:
     """Rank tickers from point-in-time purchases and precomputed outcomes.
 
@@ -105,8 +106,8 @@ def rank_oldtool_tickers(
     ticker-history fallback returns early without those factors. August uses
     1095 days, complete windows only, anchors at ``as_of`` and has neutral
     factors. July clusters 14-day episodes by adjacent disclosure gaps; August
-    measures each gap from the episode's first disclosure. Both use three or
-    more distinct buyers, prior strength 20 and 90-day outcomes.
+    measures each gap from the episode's first disclosure. Both default to three or
+    more distinct buyers (``min_buyers``), prior strength 20 and 90-day outcomes.
 
     ``score_origin`` is mandatory: ``member_history`` forbids fallback and
     ``ticker_history`` explicitly allows the source fallback. ``score_filter``
@@ -125,6 +126,8 @@ def rank_oldtool_tickers(
         raise ValueError(f"legacy ranking requires {LEGACY_HORIZON_DAYS}-day outcomes")
     if top_n < 0:
         raise ValueError("top_n must be nonnegative")
+    if min_buyers < 1:
+        raise ValueError("min_buyers must be at least 1")
 
     as_of = pd.Timestamp(as_of)
     if pd.isna(as_of) or as_of.tz is not None:
@@ -177,10 +180,17 @@ def rank_oldtool_tickers(
         candidate_window_start = anchor - pd.Timedelta(days=BUYER_WINDOW_DAYS)
         recent = purchases.loc[purchases["disclosure_date"] > candidate_window_start]
 
+    window = {
+        "window_purchases": len(recent),
+        "window_tickers": int(recent["ticker"].nunique()),
+        "window_latest_disclosure": recent["disclosure_date"].max() if len(recent) else pd.NaT,
+        "window_start": candidate_window_start,
+        "removed_by_positive_filter": 0,
+    }
     results = []
     for ticker, ticker_purchases in recent.groupby("ticker", sort=True):
         buyers = tuple(sorted(ticker_purchases["person_id"].unique()))
-        if len(buyers) < MIN_BUYERS:
+        if len(buyers) < min_buyers:
             continue
 
         rated_buyers = tuple(buyer for buyer in buyers if buyer in member_scores)
@@ -221,6 +231,7 @@ def rank_oldtool_tickers(
             size_factor, owner_factor = _legacy_factors(ticker_purchases, apply_factors)
         signal_score = round(raw_score * size_factor * owner_factor, 2)
         if positive_raw_filter and raw_score <= 0:
+            window["removed_by_positive_filter"] += 1
             continue
 
         results.append(
@@ -263,13 +274,16 @@ def rank_oldtool_tickers(
         )
 
     if not results:
-        return pd.DataFrame(columns=_RESULT_COLUMNS)
-    return (
-        pd.DataFrame(results, columns=_RESULT_COLUMNS)
-        .sort_values(["signal_score", "ticker"], ascending=[False, True])
-        .head(top_n)
-        .reset_index(drop=True)
-    )
+        out = pd.DataFrame(columns=_RESULT_COLUMNS)
+    else:
+        out = (
+            pd.DataFrame(results, columns=_RESULT_COLUMNS)
+            .sort_values(["signal_score", "ticker"], ascending=[False, True])
+            .head(top_n)
+            .reset_index(drop=True)
+        )
+    out.attrs.update(window)
+    return out
 
 
 def _clean_purchases(purchases: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:

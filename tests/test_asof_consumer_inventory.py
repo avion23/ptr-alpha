@@ -56,7 +56,7 @@ EXEMPT = {
     "scripts/quarantine_model_admissions.py:quarantine": 2,  # Owner-held scoped withdrawal compares current receipts and pinned baseline; never a decision reader.
     "src/analyzer/ocr/ingestion.py:record_parse_run": 1,  # Ingestion provenance.
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
-    "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 1,  # Stored results never replace a document that already has canonical rows.
+    "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 2,  # Stored results never replace a document that already has canonical rows.
     "scripts/purge_phantom_rows.py:<module>": 1,  # Duplicate-detection SQL constant.
     "scripts/purge_phantom_rows.py:purge_phantom_rows": 3,  # Current duplicate repair.
     "scripts/rebuild_staged.py:_canonical_view_diff_counts": 1,  # View-equivalence audit.

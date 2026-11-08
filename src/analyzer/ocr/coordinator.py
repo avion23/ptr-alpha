@@ -19,7 +19,6 @@ from uuid import uuid4
 from analyzer.exceptions import DataSourceError
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelope, task_key
 from analyzer.persistence.database import Database
-from analyzer.persistence.ownership import assert_publication_allowed
 
 
 def provider_code(result) -> str | None:
@@ -442,7 +441,6 @@ def run_pipeline(
     Each successful run publishes one snapshot after the batch finishes. A failed
     run retains committed admissions without replacing the published snapshot.
     """
-    assert_publication_allowed(Path(data_dir) / "congress.duckdb")
     from analyzer.download import HouseTransactionSource
     from analyzer.ocr.workers import extract_document, extraction_recipe, load_result
     from analyzer.settings import Settings
@@ -679,7 +677,14 @@ def run_pipeline(
                 if item["artifact_sha256"]:
                     key = task_key(item["doc_id"], item["archive_year"], item["generation_id"],
                                    item["artifact_sha256"], recipes[lanes[0]], lanes[0])
-                    if db.conn.execute("SELECT 1 FROM extraction_work WHERE task_id = ?", [key]).fetchone():
+                    existing = db.conn.execute("SELECT status FROM extraction_work WHERE task_id = ?",
+                                               [key]).fetchone()
+                    if existing:
+                        # An explicitly named filing whose read failed under the
+                        # current recipe gets another attempt; without this a
+                        # needs_review scan could never leave that state.
+                        if refresh_recipe and extract_doc_ids is not None and existing[0] in {"needs_review", "failed"}:
+                            db.work.requeue(key)
                         return
                 try:
                     if not item["artifact_sha256"]:

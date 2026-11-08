@@ -52,7 +52,6 @@ EXEMPT = {
     "src/analyzer/ocr/ingestion.py:_insert_transactions": 1,  # Ingestion no-txs row retirement.
     "src/analyzer/ocr/ingestion.py:_replace_accepted_ocr_rows": 5,  # Persistence/deduplication/history repair.
     "src/analyzer/ocr/ingestion.py:_verified_final_admission": 1,  # Owner-held exact current SQL rowset verification inside admission transaction.
-    "scripts/quarantine_model_admissions.py:quarantine": 2,  # Owner-held scoped withdrawal compares current receipts and pinned baseline; never a decision reader.
     "src/analyzer/ocr/ingestion.py:record_parse_run": 1,  # Ingestion provenance.
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 2,  # Stored results never replace a document that already has canonical rows.

@@ -35,7 +35,8 @@ are independent given alpha_k (herding overcounts), purchases are rare so
 non-purchases carry no evidence, and the linear tilt is valid while |sum| << s0.
 With A_buy and A_sell the stocks x members 0/1 matrices of active purchases and
 active sales (one entry per member-stock), m and v the member posterior mean and
-variance vectors: edge = (A_buy - A_sell) @ (m - mu), edge_var = (A_buy + A_sell) @ v,
+variance vectors: edge = A_buy @ (m - mu) - A_sell @ max(m - mu, 0) (only an
+above-average seller counts), edge_var = A_buy @ v + A_sell @ (v where m > mu),
 expected_excess = mu + edge, p_above_baseline = Phi(edge / sqrt(sigma^2 + edge_var))
 is the probability that alpha_k exceeds the baseline a0 = mu. A member who both
 bought and sold k nets to zero in the edge. A purchase or sale is active at as_of
@@ -549,8 +550,11 @@ def stock_signal(
     informative = hyper["between_member_variance_detected"]
     delta = np.where(scored, known["posterior_mean"] - hyper["mu"], 0.0)
     variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
-    edge = (buy - sell) @ delta
-    edge_var = (buy + sell) @ variance
+    # A sale is evidence against the stock only when the seller is better than
+    # average; a below-average member's sale carries no positive information.
+    sell_delta = np.maximum(delta, 0.0)
+    edge = buy @ delta - sell @ sell_delta
+    edge_var = buy @ variance + sell @ np.where(sell_delta > 0, variance, 0.0)
     n_scored = buy @ scored.astype(float)
     entry = (
         purchases.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()

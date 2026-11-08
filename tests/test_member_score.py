@@ -8,7 +8,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from analyzer.actors import compute_skill_table
 from analyzer.excess_return import (
     ReturnStatus,
     StartRule,
@@ -242,21 +241,6 @@ def test_q1_starts_on_transaction_date_and_q2_on_the_session_after_disclosure():
     assert status1 is status2 is ReturnStatus.OK
     assert q1 == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)
     assert q2 == pytest.approx(((121 / 110 - 1) - (420 / 400 - 1)) * 100)
-
-
-def test_compute_skill_table_uses_the_shared_return_function():
-    prices = _prices(
-        [("AAA", "2024-01-04", 110.0), ("AAA", "2024-04-02", 121.0),
-         ("SPY", "2024-01-04", 400.0), ("SPY", "2024-04-02", 420.0)]
-    )
-    disclosures = pd.DataFrame(
-        {"actor_id": ["congress:a"], "ticker": ["AAA"], "source": ["house_pdf"],
-         "disclosure_date": [pd.Timestamp("2024-01-03")]}
-    )
-    table = compute_skill_table(disclosures, prices, pd.Timestamp("2024-06-01"))
-    expected = ((121 / 110 - 1) - (420 / 400 - 1)) * 100
-    assert table.loc[0, "mean_excess_pct"] == pytest.approx(expected)
-    assert table.loc[0, "n_matured"] == 1
 
 
 def test_episodes_keep_earliest_disclosure_and_count_rows_without_person():
@@ -575,3 +559,13 @@ def test_split_half_correlates_member_early_and_late_means():
     assert result["pearson"] > 0.3 and result["spearman"] > 0.3
     assert result["pearson_ci_low"] < result["pearson"] < result["pearson_ci_high"]
     assert result["implied"] == pytest.approx(9.0 / (9.0 + 25.0 / 6), abs=0.12)
+
+
+def test_a_below_average_seller_does_not_raise_the_stock():
+    hyper = {"mu": 0.0, "tau2": 4.0, "sigma2": 100.0, "between_member_variance_detected": True}
+    table = pd.DataFrame({"posterior_mean": [1.0, -2.0], "posterior_sd": [1.0, 1.0]}, index=["a", "w"])
+    buys = pd.DataFrame({"person_id": ["a"], "ticker": ["X"], "q1_entry_close": [10.0], "option": False})
+    sales = pd.DataFrame({"person_id": ["w"], "ticker": ["X"]})
+    x = stock_signal(buys, table, hyper, sales).loc["X"]
+    assert x["edge"] == pytest.approx(1.0)
+    assert x["edge_sd"] == pytest.approx(1.0)

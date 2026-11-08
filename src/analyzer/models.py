@@ -35,12 +35,6 @@ class TransactionType(StrEnum):
     EXCHANGE = "Exchange"
 
 
-class AnalysisMode(StrEnum):
-    MEMBER_SIGNALS = "member_signals"
-    TOP_SIGNALS = "top_signals"
-    MEMBER_RANKINGS = "member_rankings"
-
-
 class FilingType(StrEnum):
     PTR = "P"
     AMENDMENT = "A"
@@ -58,11 +52,3 @@ class DownloadResult(BaseModel):
     status: DownloadStatus
     error_message: str = ""
     status_code: int = 0
-
-
-# NOTE: A Transaction value object (frozen dataclass matching the DB schema)
-# was considered but is intentionally deferred.  The entire codebase passes
-# transactions as pd.DataFrame — from datasources.py through pipeline.py
-# to analysis.py — and introducing a typed value object would require a
-# large-scale refactor across all modules.  The DataFrame convention is
-# documented here as the intentional representation.

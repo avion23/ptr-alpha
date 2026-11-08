@@ -24,7 +24,7 @@ from analyzer.vision_engines import (
     VisionBConfig,
     VisionBUnavailable,
 )
-from scripts import glm_stage, ocr_zero_rows as operational_ocr_zero_rows
+from scripts import glm_stage
 from analyzer.ocr import ingestion as ocr_zero_rows
 from analyzer.ocr.common import PROMPT_SHA256
 
@@ -690,43 +690,6 @@ def stage_one(data_dir, year, doc_id, output):
     return glm_stage.stage_batch(
         year, 5, data_dir=data_dir, read_fn=read_fn_from_outputs({doc_id: output})
     )
-
-
-def test_operational_legacy_writer_archives_concurrent_record(data_dir, monkeypatch):
-    seed_year(data_dir, 2024, ["legacy-writer"])
-    pdf = glm_stage.default_pdf_path(data_dir, 2024, "legacy-writer")
-    original = glm_stage.build_staging_record(
-        "legacy-writer", 2024, pdf, None, read_fn=lambda *_: GLM_OUTPUT_ONE_ROW,
-        data_dir=data_dir,
-    )
-    replacement = glm_stage.build_staging_record(
-        "legacy-writer", 2024, pdf, None, read_fn=lambda *_: GLM_OUTPUT_NO_TXS,
-        data_dir=data_dir,
-    )
-    original_bytes = []
-
-    def publish_while_legacy_reads(*_args, **_kwargs):
-        glm_stage.write_staging_record(data_dir, original)
-        original_bytes.append(
-            glm_stage.staging_record_path(data_dir, 2024, "legacy-writer").read_bytes()
-        )
-        return replacement
-
-    monkeypatch.setattr(
-        operational_ocr_zero_rows.time, "sleep", lambda *_args: None
-    )
-    monkeypatch.setattr(glm_stage, "build_staging_record", publish_while_legacy_reads)
-    operational_ocr_zero_rows._run_visionb_staging(
-        [("legacy-writer", 2024, pdf)], None, data_dir=data_dir
-    )
-
-    (attempt_number, archived_path), = glm_stage.archived_attempts(
-        data_dir, 2024, "legacy-writer"
-    )
-    assert attempt_number == 0 and archived_path.read_bytes() == original_bytes[0]
-    assert glm_stage.load_staging_record(data_dir, 2024, "legacy-writer")[
-        "parse_status"
-    ] == "no_txs"
 
 
 def test_staging_status_counts(data_dir):

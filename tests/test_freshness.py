@@ -2,8 +2,7 @@
 showed was measured nowhere (writers exited 0 while canonical starved)."""
 
 import duckdb
-from datetime import date, datetime, timedelta, timezone
-import json
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 from unittest import TestCase
@@ -12,10 +11,8 @@ from analyzer.freshness import (
     end_to_end_checks,
     dividends_freshness,
     dividends_populated,
-    form4_freshness,
     monitoring_checks,
     price_freshness,
-    receipts_freshness,
 )
 from analyzer.persistence.price_repository import previous_nyse_session
 
@@ -102,7 +99,7 @@ class DividendsPopulatedTest(TestCase):
         population = next(c for c in checks if c.name == "dividends.populated")
         self.assertEqual("UNKNOWN", population.mark)
         self.assertFalse(population.ok)
-        self.assertEqual(4, len(checks), "other end-product checks still run")
+        self.assertEqual(2, len(checks), "other end-product checks still run")
 
     def test_dividends_freshness_is_unknown_without_completeness_proof(self):
         check = dividends_freshness()
@@ -117,55 +114,12 @@ class DividendsPopulatedTest(TestCase):
         self.assertIn("table absent", check.detail)
 
 
-class Form4FreshnessTest(TestCase):
-    def test_recent_disclosure_passes(self):
-        con = duckdb.connect(":memory:")
-        con.execute(
-            "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
-        )
-        con.execute(
-            "INSERT INTO canonical_transactions VALUES ('form4', ?)",
-            [date.today() - timedelta(days=2)],
-        )
-        self.assertTrue(form4_freshness(con).ok)
-
-    def test_silence_fails(self):
-        con = duckdb.connect(":memory:")
-        con.execute(
-            "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
-        )
-        self.assertFalse(form4_freshness(con).ok)
-
-
-class ReceiptsFreshnessTest(TestCase):
-    def test_recent_receipt_passes(self):
-        path = self._ledger(datetime.now(timezone.utc))
-        self.assertTrue(receipts_freshness(path).ok)
-
-    def test_old_receipt_fails(self):
-        path = self._ledger(datetime.now(timezone.utc) - timedelta(days=30))
-        self.assertFalse(receipts_freshness(path).ok)
-
-    def test_missing_ledger_fails_closed(self):
-        self.assertFalse(receipts_freshness(None).ok)
-
-    @staticmethod
-    def _ledger(published) -> str:
-        import tempfile
-
-        handle = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
-        handle.write(json.dumps({"published_at": published.isoformat()}) + "\n")
-        handle.close()
-        return handle.name
-
-
 class EndToEndChecksTest(TestCase):
     def test_never_raises_on_unexpected_schema(self):
         con = duckdb.connect(":memory:")  # no tables at all
-        checks = end_to_end_checks(con, receipts_path=None)
+        checks = end_to_end_checks(con)
         self.assertEqual(
-            ["prices.freshness", "dividends.populated", "form4.freshness",
-             "receipts.freshness"],
+            ["prices.freshness", "dividends.populated"],
             [c.name for c in checks],
         )
         self.assertTrue(all(not c.ok for c in checks))
@@ -179,31 +133,5 @@ class EndToEndChecksTest(TestCase):
             "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
         )
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
-        con.execute(
-            "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
-        )
-        con.execute(
-            "INSERT INTO canonical_transactions VALUES ('form4', ?)",
-            [date.today() - timedelta(days=1)],
-        )
-        checks = {
-            c.name: c
-            for c in end_to_end_checks(
-                con, receipts_path=self._passing_ledger()
-            )
-        }
+        checks = {c.name: c for c in end_to_end_checks(con)}
         self.assertTrue(all(c.ok for c in checks.values()), dict(checks))
-
-    @staticmethod
-    def _passing_ledger() -> str:
-        import tempfile
-
-        handle = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
-        handle.write(
-            json.dumps(
-                {"published_at": datetime.now(timezone.utc).isoformat()}
-            )
-            + "\n"
-        )
-        handle.close()
-        return handle.name

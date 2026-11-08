@@ -8,7 +8,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from analyzer import actors, pipeline, positions
+from analyzer import freshness
 from analyzer.persistence import database
 from analyzer.persistence.database import Database
 
@@ -178,58 +178,15 @@ def test_live_bytes_equal_independent_main_implementation(tmp_path):
         db.close()
 
 
-@pytest.mark.parametrize("consumer", ["analysis", "consensus", "freshness", "holdings", "skill", "targeted_skill"])
-def test_omitted_dated_consumer_reads_historical_rows(tmp_path, monkeypatch, consumer):
+def test_freshness_metrics_read_historical_rows_at_cutoff(tmp_path):
     db = Database(tmp_path / "db.duckdb")
     seed(db)
     cutoff = date(2026, 9, 21)
-    source = SimpleNamespace(db=db)
     try:
-        if consumer == "analysis":
-            with pytest.raises(pipeline.DataSourceError, match="No trading data"):
-                pipeline.prepare_analysis_data(source, None, 2026, (30,), cutoff)
-        elif consumer == "consensus":
-            assert pipeline.prepare_live_consensus_data(source, cutoff, days_back=None).empty
-        elif consumer == "freshness":
-            result = pipeline.source_freshness_metrics(source, cutoff)
-            assert result.recent_disclosures.sum() == 0
-            assert result.latest_disclosure_date.isna().all()
-        elif consumer == "holdings":
-            original = positions.load_member_trades
-
-            def checked(*args, **kwargs):
-                assert db._canonical_as_of == cutoff
-                result = original(*args, **kwargs)
-                assert result.empty
-                return result
-            monkeypatch.setattr(positions, "load_member_trades", checked)
-            assert positions.holdings_candidates(db, "Jane Doe", cutoff).empty
-        elif consumer == "targeted_skill":
-            # An accepted identity ensures the targeted repository read runs;
-            # the delayed filing for that SAME identity must not be included.
-            seed(db, doc="anchor", accepted="2026-08-04", ticker="AAPL")
-            original = db.transactions.get_skill_history
-            calls = []
-
-            def checked(*args, **kwargs):
-                result = original(*args, **kwargs)
-                calls.append(result.doc_id.tolist())
-                assert result.doc_id.tolist() == ["anchor"]
-                return result
-            monkeypatch.setattr(db.transactions, "get_skill_history", checked)
-            assert actors.load_skill_table(db, cutoff, {actors.actor_id("congress", "Jane Doe")}).empty
-            assert calls == [["anchor"]]
-        else:
-            original = db.get_transactions_by_date_range
-
-            def checked(*args, **kwargs):
-                assert db._canonical_as_of == cutoff
-                result = original(*args, **kwargs)
-                assert result.empty
-                return result
-            monkeypatch.setattr(db, "get_transactions_by_date_range", checked)
-            assert actors.load_skill_table(db, cutoff).empty
-        assert len(db.get_transactions(2026)) == (2 if consumer == "targeted_skill" else 1)
+        result = freshness.source_freshness_metrics(SimpleNamespace(db=db), cutoff)
+        assert result.recent_disclosures.sum() == 0
+        assert result.latest_disclosure_date.isna().all()
+        assert len(db.get_transactions(2026)) == 1
     finally:
         db.close()
 
@@ -295,80 +252,3 @@ def test_real_ticker_backfill_preserves_pre_correction_value(tmp_path, monkeypat
     finally:
         db.close()
 
-
-def test_follow_member_as_of_excludes_delayed_filing(tmp_path, monkeypatch):
-    from analyzer import cli
-    from typer.testing import CliRunner
-
-    path = tmp_path / "congress.duckdb"
-    db = Database(path)
-    seed(db)
-    db.close()
-    result = CliRunner().invoke(cli.app, ["follow-member", "--member", "Jane Doe",
-                                         "--as-of", "2026-09-21", "--data-dir", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    assert "No canonical transactions" in result.output
-
-
-def test_skill_cutoff_is_disclosure_cutoff_not_acceptance_cutoff(tmp_path, monkeypatch):
-    script = load_script("backtest_assumptions")
-    db = Database(tmp_path / "db.duckdb")
-    try:
-        seed(db, promoted="2022-12-01", created="2022-12-02", accepted="2023-06-01",
-             disclosure="2022-12-03")
-        seed(db, doc="new-disclosure", promoted="2023-01-01", created="2023-01-02",
-             accepted="2023-01-03", disclosure="2023-01-03", ticker="MSFT")
-        monkeypatch.setattr(script, "next_session_close", lambda *args: (date(2022, 12, 5), 100))
-        monkeypatch.setattr(script, "fwd_excess", lambda *args: (0, 0, 5.0))
-        assert script.skill_episodes(db, date(2023, 1, 15)) == []
-        later = script.skill_episodes(db, date(2023, 7, 15))
-        assert [r["ticker"] for r in later] == ["JPM"]
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("consumer", ["backtest", "portfolio", "kelly"])
-def test_historical_simulators_load_each_decision_not_end_date(tmp_path, monkeypatch, consumer):
-    from analyzer import cli
-    import typer
-
-    db = Database(tmp_path / "db.duckdb")
-    seed(db, promoted="2023-04-21", created="2023-04-22", accepted="2023-06-16",
-         disclosure="2023-06-15")
-    dates = pd.bdate_range("2022-01-01", "2026-01-01")
-    prices = pd.DataFrame({"JPM": 100.0, "SPY": 100.0}, index=dates)
-    monkeypatch.setattr(db, "get_prices", lambda *args, **kwargs: prices)
-    source = SimpleNamespace(db=db)
-    calls = []
-
-    def recommendations(frame, decision, **kwargs):
-        decision = pd.Timestamp(decision)
-        visible = pd.Timestamp("2023-06-16") <= decision <= pd.Timestamp("2023-06-15") + pd.Timedelta(days=28)
-        assert frame.ticker.tolist() == (["JPM"] if visible else [])
-        calls.append(decision)
-        return pd.DataFrame()
-
-    monkeypatch.setattr(pipeline.analysis, "backtest_recommendations", recommendations)
-    try:
-        if consumer == "backtest":
-            monkeypatch.setattr(pipeline, "create_snapshot", lambda *args, **kwargs: None)
-            monkeypatch.setattr(pipeline, "_benchmark_return", lambda *args: None)
-            params = pipeline.BacktestParams(date(2023, 5, 1), date(2023, 7, 1), frequency_days=61)
-            pipeline.run_backtest_pipeline(params, source, SimpleNamespace(get_prices=lambda *args: prices))
-        elif consumer == "portfolio":
-            with pytest.raises(typer.Exit):
-                cli._load_portfolio_inputs(SimpleNamespace(transaction_source=source), None,
-                                           date(2023, 7, 1), 28, 3, 5, 61, date(2023, 5, 1))
-        else:
-            script = load_script("run_kelly_backtest")
-
-            def portfolios(frame, decisions, **kwargs):
-                assert len(decisions) == 1
-                decision = decisions[0]
-                assert db._canonical_as_of == pd.Timestamp(decision).date()
-                return recommendations(frame, decision)
-            monkeypatch.setattr(script, "build_portfolios_from_backtest", portfolios)
-            assert script._run(source, pd.DataFrame()) == 2
-        assert min(calls) < pd.Timestamp("2023-06-01") < max(calls)
-    finally:
-        db.close()

@@ -1,13 +1,11 @@
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
 
 import duckdb
 import pandas as pd
 import pytest
 
 from analyzer.persistence.database import Database
-from analyzer.pipeline import eligible_events
 from analyzer.price_source import (
     _merge_price_generation,
     _set_generation_state,
@@ -18,9 +16,7 @@ from analyzer.price_source import (
     price_generation_state,
     price_generation_schema_exists,
     publish_price_generation_certification,
-    resolve_setup_quotes,
 )
-from analyzer.setups import score
 
 
 def test_generation_absence_is_not_a_failed_database_read():
@@ -40,113 +36,6 @@ def test_generation_absence_is_not_a_failed_database_read():
     with pytest.raises(duckdb.Error):
         price_generation_schema_exists(db)
 
-
-def _setup_quote_candidate(ticker, as_of):
-    return {
-        "ticker": ticker,
-        "actor_id": "officer:CEO",
-        "kind": "officer",
-        "corroboration": False,
-        "entry_ref": 101.0,
-        "event_date": as_of,
-        "disclosure_date": as_of,
-        "position_evidence": True,
-        "as_of": as_of,
-    }
-
-
-def _add_served_quote(db, ticker, status, day, close):
-    dates = pd.to_datetime([day])
-    values = pd.Series([close], index=dates)
-    _store_generation(
-        db,
-        ticker,
-        "served",
-        values,
-        pd.Series(1.0, index=dates),
-        "adjusted-close-v1",
-    )
-    _set_generation_state(db, ticker, "served", status)
-
-
-def test_certified_newer_setup_quote_ranks_but_unknown_generation_stays_stale():
-    db = Database(":memory:")
-    as_of = date(2026, 10, 26)
-    base_day = pd.Timestamp("2026-10-16")
-    try:
-        ensure_price_generation_schema(db)
-        db.upsert_prices(
-            pd.DataFrame(
-                {"CERT": [100.0], "UNKNOWN": [100.0]}, index=[base_day]
-            )
-        )
-        _add_served_quote(db, "CERT", "comparable", "2026-10-23", 100.0)
-        _add_served_quote(db, "UNKNOWN", "unknown", "2026-10-23", 100.0)
-
-        quotes = resolve_setup_quotes(db, ["CERT", "UNKNOWN"], as_of)
-        assert quotes == {
-            "CERT": (100.0, date(2026, 10, 23)),
-            "UNKNOWN": (100.0, date(2026, 10, 16)),
-        }
-        candidates = pd.DataFrame([
-            _setup_quote_candidate("CERT", as_of),
-            _setup_quote_candidate("UNKNOWN", as_of),
-        ])
-        ranked, blocked = score(
-            candidates, {"officer:CEO": 1.0}, quotes, enable_13f_corroboration=False
-        )
-        assert ranked.ticker.tolist() == ["CERT"]
-        assert blocked.to_dict("records") == [
-            {"ticker": "UNKNOWN", "actor_id": "officer:CEO", "reason": "stale quote"}
-        ]
-    finally:
-        db.close()
-
-
-def test_served_setup_quote_still_obeys_future_guard():
-    db = Database(":memory:")
-    decision_date = date(2026, 10, 22)
-    try:
-        ensure_price_generation_schema(db)
-        db.upsert_prices(pd.DataFrame(
-            {"AAA": [100.0]}, index=pd.to_datetime(["2026-10-16"])
-        ))
-        _add_served_quote(db, "AAA", "comparable", "2026-10-24", 100.0)
-        quotes = resolve_setup_quotes(db, ["AAA"], date(2026, 10, 26))
-        ranked, blocked = score(
-            pd.DataFrame([_setup_quote_candidate("AAA", decision_date)]),
-            {"officer:CEO": 1.0}, quotes, enable_13f_corroboration=False,
-        )
-        assert ranked.empty
-        assert blocked.iloc[0].reason == "future quote"
-    finally:
-        db.close()
-
-
-def test_fresh_base_setup_quotes_keep_value_and_tie_ordering():
-    db = Database(":memory:")
-    as_of = date(2026, 10, 26)
-    try:
-        ensure_price_generation_schema(db)
-        db.upsert_prices(pd.DataFrame(
-            {"AAA": [100.0], "BBB": [100.0]},
-            index=pd.to_datetime(["2026-10-26"]),
-        ))
-        _add_served_quote(db, "AAA", "comparable", "2026-10-26", 200.0)
-        _add_served_quote(db, "BBB", "comparable", "2026-10-26", 200.0)
-        quotes = resolve_setup_quotes(db, ["BBB", "AAA"], as_of)
-        ranked, blocked = score(
-            pd.DataFrame([
-                _setup_quote_candidate("BBB", as_of),
-                _setup_quote_candidate("AAA", as_of),
-            ]),
-            {"officer:CEO": 1.0}, quotes, enable_13f_corroboration=False,
-        )
-        assert ranked.ticker.tolist() == ["AAA", "BBB"]
-        assert ranked.current.tolist() == [100.0, 100.0]
-        assert blocked.empty
-    finally:
-        db.close()
 
 
 def _certification_fetch(closes, factors=None):
@@ -571,76 +460,6 @@ def test_merge_does_not_mark_metadata_free_history_comparable(tmp_path: Path):
     finally:
         db.close()
 
-
-def _form4_trade(transaction_day: str, disclosure_day: str) -> pd.DataFrame:
-    return pd.DataFrame([{
-        "member": "Jane Doe",
-        "ticker": "AAPL",
-        "transaction_date": pd.Timestamp(transaction_day),
-        "disclosure_date": pd.Timestamp(disclosure_day),
-        "transaction_type": "Purchase",
-        "instrument_type": "Common Stock",
-        "source": "form4",
-        "amount_midpoint": 2000.0,
-        "asset_description": "Common Stock; 10 shares @ $200; is_10b5_1=false",
-    }])
-
-
-def _events_with_factor(db, factor):
-    dates = pd.date_range("2024-01-02", periods=4, freq="B")
-    prices = pd.DataFrame({"AAPL": [98.0, 99.0, 100.0, 100.0]}, index=dates)
-    db.upsert_prices(prices)
-    generation = "split-dividend-gen"
-    factors = pd.Series([factor] * len(dates), index=dates, dtype=float)
-    _store_generation(db, "AAPL", generation, prices.AAPL, factors, "adjusted-close-v1")
-    _set_generation_state(db, "AAPL", generation, "comparable")
-    trades = _form4_trade("2024-01-02", "2024-01-05")
-    with patch.object(db, "get_transactions_by_date_range", return_value=trades):
-        return eligible_events(db, date(2024, 1, 5), days_back=None)
-
-
-def test_form4_reference_normalizes_to_split_dividend_basis_and_passes_gate(tmp_path: Path):
-    db = Database(tmp_path / "prices.duckdb")
-    try:
-        ensure_price_generation_schema(db)
-        # 2:1 split (0.5) and 2% dividend adjustment (0.98) in Adj Close / Close.
-        events = _events_with_factor(db, 0.49)
-        event = events.iloc[0]
-        assert event.filed_entry_ref == 200.0
-        assert abs(event.normalized_entry_ref - 98.0) < 1e-10
-        assert event.entry_ref == event.normalized_entry_ref
-        assert event.comparability_status == "comparable"
-        assert event.price_generation_id == "split-dividend-gen"
-
-        ranked, blocked = score(
-            events,
-            {"officer:JANE DOE": 1.0},
-            {"AAPL": (100.0, "2024-01-05")},
-        )
-        assert ranked.ticker.tolist() == ["AAPL"]
-        assert blocked.empty
-    finally:
-        db.close()
-
-
-def test_missing_action_factor_blocks_with_explicit_unknown_reason(tmp_path: Path):
-    db = Database(tmp_path / "prices.duckdb")
-    try:
-        ensure_price_generation_schema(db)
-        events = _events_with_factor(db, float("nan"))
-        event = events.iloc[0]
-        assert event.comparability_status == "unknown"
-        assert pd.isna(event.entry_ref)
-        assert "price comparability unknown" in event.blocked_reason
-        ranked, blocked = score(
-            events,
-            {"officer:JANE DOE": 1.0},
-            {"AAPL": (100.0, "2024-01-05")},
-        )
-        assert ranked.empty
-        assert blocked.iloc[0].reason == event.blocked_reason
-    finally:
-        db.close()
 
 
 def test_batched_generation_evidence_preserves_exact_stored_identity(tmp_path):

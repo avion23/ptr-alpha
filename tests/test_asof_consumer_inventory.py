@@ -66,7 +66,6 @@ EXEMPT = {
     "scripts/rebuild_staged.py:repair_audit_gaps": 9,  # Current ingestion repair.
     "scripts/rebuild_staged.py:_verify_shared_database_audits": 2,  # Staged chronology and source identity only.
     "scripts/rebuild_staged.py:_verify_senate_phase": 4,  # Senate generation/report reconciliation only.
-    "scripts/reconcile_blotter.py:get_congressional": 1,  # Current blotter reconciliation, no as-of API.
     "scripts/reconcile_untickered.py:_canonical_rows": 1,  # Current untickered reconciliation.
     "scripts/evaluate_ticker_identity.py:official_pairs": 1,  # Fixed published-snapshot quality benchmark, not a trading decision.
     "scripts/evaluate_ticker_identity.py:download_roster": 1,  # Snapshot name inventory for roster alias downloads only.
@@ -76,7 +75,6 @@ EXEMPT = {
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "scripts/reparse_all.py:_persisted_house_generation_counts": 1,  # Ingestion reconciliation.
-    "src/analyzer/actors.py:_load_actor_members": 1,  # Caller-owned: scoped load_skill_table; name monitored.
     "src/analyzer/persistence/database.py:Database._init_canonical_transactions_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/database.py:Database._init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.
@@ -90,18 +88,10 @@ EXEMPT = {
     "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 7,  # Persistence/history maintenance.
     "src/analyzer/download.py:HouseTransactionSource.get_transactions": 1,  # Caller-owned source forwarding.
     "src/analyzer/download.py:preserve_existing_fields": 1,  # Reparse repair preserves existing fields.
-    "src/analyzer/form13f.py:ThirteenFSource.get_transactions": 1,  # Caller-owned source forwarding.
-    "src/analyzer/form4.py:Form4Source.get_transactions": 1,  # Caller-owned source forwarding.
-    "src/analyzer/freshness.py:form4_freshness": 1,  # Monitoring aggregate: newest form4 disclosure date, not decision selection.
     "src/analyzer/freshness.py:house_ingestion_freshness": 1,  # Monitoring aggregate: newest House disclosure date, not decision selection.
     "src/analyzer/house_refresh.py:complete_house_refresh": 1,  # Refresh reporting and generation finalization, not decision selection.
     "src/analyzer/house_refresh.py:house_refresh_counts": 2,  # Refresh before/after population counts, not decision selection.
     "src/analyzer/persistence/parse_run_repository.py:ParseRunRepository.upsert": 1,  # Ingestion timestamp provenance.
-    "src/analyzer/pipeline.py:_analysis_transactions": 1,  # Caller-owned: scoped prepare_analysis_data.
-    "src/analyzer/positions.py:_distinct_member_names": 2,  # Caller-owned identity expansion, batched _member_variants; name monitored.
-    "src/analyzer/positions.py:_unpromoted_transaction_source": 1,  # Caller-owned SQL source; only _load_unpromoted_rows uses it; cutoff selects created/retired versions, absent scope uses current rows.
-    "src/analyzer/positions.py:_load_unpromoted_rows": 2,  # Caller-owned raw loader; batch is @canonical_decision, and historical load_member_trades callers are scoped and monitored below.
-    "src/analyzer/positions.py:load_member_trades": 4,  # Caller-owned member loader; historical callers are @canonical_decision or CLI canonical_as_of; loader name remains monitored.
     "src/analyzer/persistence/price_repository.py:PriceRepository.get_entry_prices": 2,  # Caller-owned repository loader.
     "src/analyzer/row_history.py:accept_corrections": 2,  # Acceptance-history maintenance itself.
     "src/analyzer/senate_efd.py:SenateEFDSource.get_transactions": 1,  # Caller-owned source forwarding.

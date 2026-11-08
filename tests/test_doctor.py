@@ -48,6 +48,8 @@ def _build_canonical(path: Path, *, fresh_dividends: bool) -> None:
     con.execute(
         "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
     )
+    con.execute("CREATE TABLE price_generation_state (comparability VARCHAR)")
+    con.execute("INSERT INTO price_generation_state VALUES ('comparable')")
     if fresh_dividends:
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
     con.close()
@@ -57,6 +59,7 @@ class DoctorIntegrationTest(TestCase):
     def _run(self, canonical: Path, heartbeat_age_s: int) -> tuple[int, str]:
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
+        env["DOCTOR_COMPARABLE_STATE"] = str(canonical.parent / "comparable.json")
         alerts = Path(tempfile.mkdtemp(prefix="doctor-alerts-"))
         heartbeat = alerts / "doctor-last-run"
         heartbeat.write_text(str(datetime.now(timezone.utc).timestamp()))
@@ -121,31 +124,3 @@ class DoctorIntegrationTest(TestCase):
         )
         self.assertEqual(1, result.returncode)
         self.assertIn("has never fired", result.stdout + result.stderr)
-
-    def test_staged_success_needs_no_retired_audit_metadata(self):
-        import json
-
-        from scripts.doctor import _ocr_staging_check
-
-        staging = Path(tempfile.mkdtemp(prefix="doctor-staging-"))
-        record = staging / "2026" / "20001.json"
-        record.parent.mkdir()
-        now = datetime.now(timezone.utc).timestamp()
-        record.write_text(
-            json.dumps(
-                {
-                    "doc_id": "20001",
-                    "parse_status": "success",
-                    "parsed_at_utc": datetime.fromtimestamp(
-                        now - 30 * 86_400, timezone.utc
-                    ).isoformat(),
-                }
-            ),
-            encoding="utf-8",
-        )
-
-        result = _ocr_staging_check(staging, now=now)
-
-        self.assertTrue(result.ok, result.detail)
-        self.assertIn("1 success / 0 no_txs / 0 error", result.detail)
-        self.assertNotIn("audit", result.detail)

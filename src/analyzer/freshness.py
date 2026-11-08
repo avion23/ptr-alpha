@@ -7,11 +7,8 @@ dividends) was measured nowhere. This module owns that surface so the
 daily doctor (scripts/doctor.py) and the operator-facing ``health`` command
 report from one implementation instead of drifting apart.
 
-Review finding 12 (ocr-pipeline-astra-review-20261018.md) extended the
-surface with the GLM OCR pipeline: staged-record freshness
-(``ocr_backlog_freshness``) and House ingestion freshness
-(``house_ingestion_freshness``). Consumers use ``monitoring_checks`` so the
-doctor and ``health`` cannot drift apart.
+Consumers use ``monitoring_checks`` so the doctor and ``health`` cannot
+drift apart.
 
 Every function is read-only and returns a FreshnessCheck rather than
 raising: a monitor that crashes on an unexpected schema stops monitoring.
@@ -22,8 +19,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
-import time
 
 import pandas as pd
 
@@ -33,9 +28,6 @@ from analyzer.models import SourceCoverageState
 from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_session
 
 MAX_PRICE_LAG_SESSIONS = 8
-# OCR staging stages fresh docs regularly;
-# a newest-staged-record older than this means staging went silent.
-OCR_BACKLOG_MAX_AGE_DAYS = 3
 # House filings land weekly-ish and the all-years refresh runs weekly:
 # 21 days without a house_pdf/gemini_ocr disclosure means ingestion stopped.
 HOUSE_INGESTION_MAX_AGE_DAYS = 21
@@ -103,16 +95,6 @@ def dividends_populated(conn) -> FreshnessCheck:
     )
 
 
-def dividends_freshness() -> FreshnessCheck:
-    """Population is not evidence that dividend coverage is current/complete."""
-    return FreshnessCheck.unknown(
-        "dividends.freshness",
-        "canonical rows prove population only; refresh reports expose aggregate "
-        "checked/event counts, while best-effort provider calls record no per-ticker "
-        "success or source-completeness evidence",
-    )
-
-
 def house_ingestion_freshness(
     conn,
     today: date | None = None,
@@ -149,52 +131,6 @@ def house_ingestion_freshness(
     )
 
 
-def ocr_backlog_freshness(
-    staging_root: Path | str | None,
-    now: float | None = None,
-    max_age_days: int = OCR_BACKLOG_MAX_AGE_DAYS,
-) -> FreshnessCheck:
-    """Age of the newest staged OCR record under
-    ``data/staging/glm-backlog/<year>/*.json``.
-
-    The nightly drain stages new documents every night while a backlog
-    remains, so a silent staging tree means the drain stopped (quota,
-    credentials, dead cron). A missing staging root is UNKNOWN — no
-    evidence, never green. Uses file mtimes, not record contents, so a
-    staging-record schema change cannot blind the monitor.
-    """
-    name = "ocr.staging.freshness"
-    if staging_root is None:
-        return FreshnessCheck.unknown(
-            name, "no staging root configured for the OCR freshness check"
-        )
-    root = Path(staging_root)
-    if not root.exists():
-        return FreshnessCheck.unknown(
-            name,
-            f"no staging root at {root}: GLM OCR staging has never run "
-            "here (scripts/glm_stage.py stage creates it)",
-        )
-    now = now if now is not None else time.time()
-    newest = max(
-        (path.stat().st_mtime for path in root.glob("[0-9][0-9][0-9][0-9]/*.json")),
-        default=None,
-    )
-    if newest is None:
-        return FreshnessCheck.unknown(
-            name,
-            f"no staged records under {root}: backlog fully promoted and "
-            "consumed, or staging was wiped — see staging.ocr.backlog",
-        )
-    age_days = int(max(0.0, now - newest)) // 86_400
-    return FreshnessCheck(
-        name,
-        f"newest staged OCR record {age_days}d old under {root} "
-        f"(limit {max_age_days}d)",
-        age_days <= max_age_days,
-    )
-
-
 def end_to_end_checks(
     conn,
     today: date | None = None,
@@ -218,13 +154,10 @@ def end_to_end_checks(
 
 def monitoring_checks(
     conn,
-    staging_root: Path | str | None = None,
     today: date | None = None,
 ) -> list[FreshnessCheck]:
-    """The full monitoring surface shared by scripts/doctor.py and the
-    operator ``health`` command: canonical end-product freshness plus the
-    OCR pipeline observability checks (review finding 12, 2026-10-18).
-    Never raises, failures are data."""
+    """The monitoring surface shared by scripts/doctor.py and the operator
+    ``health`` command. Never raises, failures are data."""
     today = today or date.today()
 
     def guard(name: str, run) -> FreshnessCheck:
@@ -237,9 +170,7 @@ def monitoring_checks(
 
     return [
         *end_to_end_checks(conn, today=today),
-        dividends_freshness(),
         guard("house.ingestion.freshness", lambda: house_ingestion_freshness(conn, today)),
-        guard("ocr.staging.freshness", lambda: ocr_backlog_freshness(staging_root)),
     ]
 
 

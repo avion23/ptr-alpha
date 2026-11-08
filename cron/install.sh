@@ -25,7 +25,7 @@ if (( ! apply )); then
     exit 0
 fi
 
-backup="/tmp/opencode/crontab.backup-$(date -u +%Y%m%dT%H%M%S)"
+backup="$repo/data/logs/crontab.backup-$(date -u +%Y%m%dT%H%M%S)"
 mkdir -p "$(dirname "$backup")"
 printf '%s\n' "$current" >"$backup"
 printf '%s\n' "$candidate" | crontab -

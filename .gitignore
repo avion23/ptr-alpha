@@ -80,3 +80,4 @@ uv.lock
 .opencode/ralph-loop.local.md
 .worktrees/
 .venv-marker/
+staging/

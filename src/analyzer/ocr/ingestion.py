@@ -2155,14 +2155,6 @@ def _replace_accepted_ocr_rows(
                       transaction_date IS NULL
                       OR disclosure_date IS NULL
                       OR transaction_date > disclosure_date
-                      OR (
-                          notification_date IS NOT NULL
-                          AND notification_date < transaction_date
-                      )
-                      OR chamber IS NULL OR TRIM(chamber) = ''
-                      OR source_record_id IS NULL OR TRIM(source_record_id) = ''
-                      OR source_row_id IS NULL OR TRIM(source_row_id) = ''
-                      OR official_filing_date IS NULL
                   )
                 """,
                 [str(doc_id), ingestion_generation, artifact_sha256],

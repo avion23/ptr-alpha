@@ -144,7 +144,7 @@ def test_changed_recipe_stored_subset_cannot_replace_canonical_rows(env, monkeyp
     assert not dispatched
 
 
-def test_quarantine_on_one_task_blocks_another_tasks_stored_reading(env):
+def test_a_withdrawn_decision_on_one_task_never_blocks_another_tasks_stored_reading(env):
     db, root = env
     original = register(db, root, "quarantined")
     original_result = result(original, [row("AAPL")])
@@ -173,10 +173,10 @@ def test_quarantine_on_one_task_blocks_another_tasks_stored_reading(env):
 
     coordinator.run_pipeline(root, [2025], database=db, replay_only=True)
 
-    assert canonical_rows(db, "quarantined") == []
+    assert len(canonical_rows(db, "quarantined")) == 1
     assert db.conn.execute(
-        "SELECT COUNT(*) FROM transactions WHERE doc_id='quarantined'"
-    ).fetchone()[0] == 0
+        "SELECT ticker FROM canonical_transactions WHERE doc_id='quarantined'"
+    ).fetchall() == [("MSFT",)]
 
 
 def test_replay_selects_candidate_with_most_rows_that_pass_validation(env):

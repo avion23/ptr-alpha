@@ -595,30 +595,6 @@ class Database:
                             OR (
                                 parse_run.status = 'success'
                                 AND COALESCE(parse_run.transaction_count, 0) > 0
-                                AND NOT EXISTS (
-                                    SELECT 1
-                                    FROM transactions tx_invalid
-                                    WHERE tx_invalid.doc_id = artifact.doc_id
-                                      AND tx_invalid.artifact_sha256 = artifact.artifact_sha256
-                                      AND tx_invalid.ingestion_generation = artifact.generation_id
-                                       AND tx_invalid.source = {_HOUSE_PARSE_SOURCE}
-                                      AND (
-                                          tx_invalid.transaction_date IS NULL
-                                          OR tx_invalid.disclosure_date IS NULL
-                                          OR tx_invalid.transaction_date > tx_invalid.disclosure_date
-                                          OR (
-                                              tx_invalid.notification_date IS NOT NULL
-                                              AND tx_invalid.notification_date < tx_invalid.transaction_date
-                                          )
-                                          OR tx_invalid.chamber IS NULL
-                                          OR TRIM(tx_invalid.chamber) = ''
-                                          OR tx_invalid.source_record_id IS NULL
-                                          OR TRIM(tx_invalid.source_record_id) = ''
-                                          OR tx_invalid.source_row_id IS NULL
-                                          OR TRIM(tx_invalid.source_row_id) = ''
-                                          OR tx_invalid.official_filing_date IS NULL
-                                      )
-                                )
                             )
                         )
                   )
@@ -654,8 +630,8 @@ class Database:
                         -- to an accepted (source, artifact, generation,
                         -- parse_run) rowset identity: an accepted parse run of
                         -- the row's own source family whose transaction_count
-                        -- matches exactly the family's live rowset, with every
-                        -- family row valid. Rows from unaccepted or superseded
+                        -- matches exactly the family's live rowset; each row is
+                        -- then judged on its own dates. Rows from unaccepted or superseded
                         -- runs stay in transactions/transaction_versions and
                         -- the parse-run records (audit surfaces) but are never
                         -- canonical -- regardless of their engines_attempted
@@ -680,43 +656,18 @@ class Database:
                                           = t.ingestion_generation
                                       AND tx_count.source = t.source
                               )
-                              AND NOT EXISTS (
-                                    SELECT 1
-                                    FROM transactions tx_invalid
-                                    WHERE tx_invalid.doc_id = t.doc_id
-                                      AND tx_invalid.artifact_sha256
-                                          IS NOT DISTINCT FROM t.artifact_sha256
-                                      AND tx_invalid.ingestion_generation
-                                          = t.ingestion_generation
-                                      AND tx_invalid.source = t.source
-                                      AND (
-                                          tx_invalid.transaction_date IS NULL
-                                          OR tx_invalid.disclosure_date IS NULL
-                                          OR tx_invalid.transaction_date > tx_invalid.disclosure_date
-                                          OR (
-                                              tx_invalid.notification_date IS NOT NULL
-                                              AND tx_invalid.notification_date < tx_invalid.transaction_date
-                                          )
-                                          OR tx_invalid.chamber IS NULL
-                                          OR TRIM(tx_invalid.chamber) = ''
-                                          OR tx_invalid.source_record_id IS NULL
-                                          OR TRIM(tx_invalid.source_record_id) = ''
-                                          OR tx_invalid.source_row_id IS NULL
-                                          OR TRIM(tx_invalid.source_row_id) = ''
-                                          -- Deterministic house rows are backfilled
-                                          -- with official_filing_date =
-                                          -- disclosure_date at write time and the
-                                          -- parse-time gate never required the
-                                          -- field, so a preserved legacy rowset can
-                                          -- legitimately lack it. Only OCR rowsets
-                                          -- (the untrusted family) must be fully
-                                          -- field-valid to be admitted.
-                                          OR (t.source = 'gemini_ocr'
-                                              AND tx_invalid.official_filing_date
-                                                  IS NULL)
-                                      )
-                              )
                         )
+                        -- Row admission is per row: a sibling with an impossible
+                        -- date never hides this row (owner rule, per-row admission).
+                        AND t.transaction_date IS NOT NULL
+                        AND t.disclosure_date IS NOT NULL
+                        AND t.transaction_date <= t.disclosure_date
+                        -- Deterministic house rows are backfilled with
+                        -- official_filing_date = disclosure_date at write time and
+                        -- the parse-time gate never required the field, so a
+                        -- preserved legacy rowset can legitimately lack it. Only OCR
+                        -- rows (the untrusted family) must carry it.
+                        AND (t.source <> 'gemini_ocr' OR t.official_filing_date IS NOT NULL)
                         )
                         OR (
                             t.ingestion_generation IS NOT NULL
@@ -795,25 +746,17 @@ class Database:
                                 AND {watermark} >= t.created_at
                                 AND parse_run.parsed_at < {boundary}
                                 AND NOT EXISTS (
-                                    SELECT 1 FROM asof_transactions invalid_row
-                                    WHERE invalid_row.doc_id = t.doc_id
-                                      AND invalid_row.ingestion_generation = t.ingestion_generation
-                                      AND invalid_row.artifact_sha256 = t.artifact_sha256
-                                      AND invalid_row.source = t.source
-                                      AND (invalid_row.created_at IS NULL
-                                           OR invalid_row.created_at > {watermark}
-                                           OR invalid_row.transaction_date IS NULL
-                                           OR invalid_row.disclosure_date IS NULL
-                                           OR invalid_row.transaction_date > invalid_row.disclosure_date
-                                           OR invalid_row.notification_date < invalid_row.transaction_date
-                                           OR invalid_row.chamber IS NULL OR TRIM(invalid_row.chamber) = ''
-                                           OR invalid_row.source_record_id IS NULL OR TRIM(invalid_row.source_record_id) = ''
-                                           OR invalid_row.source_row_id IS NULL OR TRIM(invalid_row.source_row_id) = ''
-                                           -- Family-scoped like the live binding: preserved deterministic
-                                            -- house rows may lack official_filing_date;
-                                            -- OCR rowsets must be fully field-valid.
-                                            OR (t.source = 'gemini_ocr'
-                                                AND invalid_row.official_filing_date IS NULL))))
+                                    SELECT 1 FROM asof_transactions newer_row
+                                    WHERE newer_row.doc_id = t.doc_id
+                                      AND newer_row.ingestion_generation = t.ingestion_generation
+                                      AND newer_row.artifact_sha256 = t.artifact_sha256
+                                      AND newer_row.source = t.source
+                                      AND (newer_row.created_at IS NULL
+                                           OR newer_row.created_at > {watermark}))
+                                AND t.transaction_date IS NOT NULL
+                                AND t.disclosure_date IS NOT NULL
+                                AND t.transaction_date <= t.disclosure_date
+                                AND (t.source <> 'gemini_ocr' OR t.official_filing_date IS NOT NULL))
                    )
             """
             body += row_acceptance
@@ -1192,28 +1135,7 @@ class Database:
                         OR (
                             parse_run.status = 'success'
                             AND COALESCE(parse_run.transaction_count, 0) > 0
-                              AND NOT EXISTS (
-                                  SELECT 1
-                                  FROM transactions t
-                                  WHERE t.doc_id = a.doc_id
-                                    AND t.artifact_sha256 = a.artifact_sha256
-                                    AND t.ingestion_generation = a.generation_id
-                                    AND t.source = {_HOUSE_PARSE_SOURCE}
-                                    AND (
-                                        t.transaction_date IS NULL
-                                        OR t.disclosure_date IS NULL
-                                        OR t.transaction_date > t.disclosure_date
-                                        OR (
-                                            t.notification_date IS NOT NULL
-                                            AND t.notification_date < t.transaction_date
-                                        )
-                                        OR t.chamber IS NULL OR TRIM(t.chamber) = ''
-                                        OR t.source_record_id IS NULL OR TRIM(t.source_record_id) = ''
-                                        OR t.source_row_id IS NULL OR TRIM(t.source_row_id) = ''
-                                        OR t.official_filing_date IS NULL
-                                    )
-                              )
-                          )
+                        )
                       )
                 )
               )

@@ -3,7 +3,18 @@
 import pandas as pd
 import pytest
 
-from analyzer.member_ranking.buyer_scoring import _equity_transaction_row
+from analyzer.member_ranking.buyer_scoring import equity_rejection_reason
+
+
+def _equity_transaction_row(row):
+    return equity_rejection_reason(
+        row.get("ticker_origin"),
+        row.get("source"),
+        row.get("raw_asset_class"),
+        row.get("asset_description"),
+        row.get("raw_asset_description"),
+        row.get("instrument_type"),
+    ) is None
 
 
 def _row(description, instrument=None, ticker="VST"):

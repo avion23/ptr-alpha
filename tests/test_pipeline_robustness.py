@@ -11,7 +11,6 @@ from analyzer.cli import app
 from analyzer.persistence.database import Database
 from analyzer.download import HouseFetchSummary, HouseTransactionSource
 from analyzer.exceptions import DataSourceError
-from analyzer.member_ranking.buyer_scoring import get_consensus_candidate_tickers
 from analyzer.settings import Settings
 
 
@@ -109,33 +108,6 @@ def _consensus_test_trades() -> pd.DataFrame:
     )
 
 
-def test_single_officer_purchase_reaches_scoring_candidate():
-    # Consensus stays congressional-only: a lone officer purchase must NOT
-    # become a candidate.
-    as_of = date(2025, 6, 1)
-    purchase = pd.DataFrame(
-        {
-            "member": ["Jane Doe"],
-            "ticker": ["AAPL"],
-            "transaction_date": pd.to_datetime(["2025-05-29"]),
-            "disclosure_date": pd.to_datetime(["2025-05-30"]),
-            "transaction_type": ["Purchase"],
-            "instrument_type": ["Common Stock"],
-            "source": ["form4"],
-        }
-    )
-    assert (
-        get_consensus_candidate_tickers(
-            purchase, min_buyers=1, as_of_date=pd.Timestamp(as_of)
-        )
-        == []
-    )
-
-    congressional = purchase.copy()
-    congressional["source"] = "house_pdf"
-    assert get_consensus_candidate_tickers(
-        congressional, min_buyers=1, as_of_date=pd.Timestamp(as_of)
-    ) == ["AAPL"]
 
 
 

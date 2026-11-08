@@ -68,6 +68,7 @@ EXEMPT = {
     "scripts/rebuild_staged.py:_verify_senate_phase": 4,  # Senate generation/report reconciliation only.
     "scripts/reconcile_untickered.py:_canonical_rows": 1,  # Current untickered reconciliation.
     "scripts/evaluate_ticker_identity.py:official_pairs": 1,  # Fixed published-snapshot quality benchmark, not a trading decision.
+    "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
     "scripts/evaluate_ticker_identity.py:download_roster": 1,  # Snapshot name inventory for roster alias downloads only.
     "scripts/evaluate_ticker_identity.py:write_enrichment": 1,  # Derived view on a new scratch reflink; source rows untouched.
     "scripts/evaluate_ticker_identity.py:enrich": 5,  # Full-snapshot coverage/preservation audit, never a point-in-time score.

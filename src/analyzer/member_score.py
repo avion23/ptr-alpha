@@ -404,6 +404,11 @@ def score_trades(trades: pd.DataFrame, as_of_dates: pd.Series) -> pd.DataFrame:
             scored["hyper_sigma2"] = hyper["sigma2"]
             scored["winsor_low"], scored["winsor_high"] = limits
             pieces.append(scored)
+    if not pieces:
+        raise ValueError(
+            "no months scored: the decision dates produced no calendar months "
+            "or no price-comparable episodes existed before the earliest decision date"
+        )
     return pd.concat(pieces).loc[decided.index]
 
 

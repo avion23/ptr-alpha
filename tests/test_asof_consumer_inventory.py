@@ -47,7 +47,6 @@ EXEMPT = {
     "scripts/audit_generation.py:check_source_row_ids": 4,  # Stored identity audit.
     "scripts/backfill_tickers.py:_backfill_owned": 3,  # Owner-held current repair with row archival.
     "scripts/cleanup_tickers.py:_cleanup_owned": 8,  # Owner-held current ticker repair and counts.
-    "scripts/ocr_triage.py:load_unresolved_artifacts": 1,  # Current OCR work queue.
     "src/analyzer/ocr/ingestion.py:record_failed_ocr_attempt": 1,  # Ingestion provenance.
     "src/analyzer/ocr/ingestion.py:get_ocr_work_items": 3,  # Current OCR work queue.
     "src/analyzer/ocr/ingestion.py:_insert_transactions": 1,  # Ingestion no-txs row retirement.

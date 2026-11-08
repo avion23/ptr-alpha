@@ -2170,7 +2170,7 @@ def recommend(
         f"active purchases {len(active)} of {len(episodes)} episodes: "
         f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}, "
         f"disclosed more than 90 days ago {int((episodes['disclosure_date'] + pd.Timedelta(days=90) < decision).sum())}; "
-        f"stocks {len(signal)}; buyers without a posterior (edge 0): "
+        f"stocks with a buyer or seller {len(signal)}; buyers without a posterior (edge 0): "
         f"{len(set(active['person_id']) - set(table.index))}"
     )
     print(
@@ -2182,6 +2182,12 @@ def recommend(
     if not hyper["between_member_variance_detected"]:
         print("tau^2 == 0: members cannot be told apart, every edge is 0; no ranking printed")
         return
+    bought = (signal["n_scored"] + signal["n_unscored"]) > 0
+    print(
+        f"{int((~bought).sum())} stocks with only active sellers are not listed (nothing to buy; "
+        "their edge is still computed in stock_signal)"
+    )
+    signal = signal.loc[bought]
     signal = signal.assign(current=latest.reindex(signal.index))
     signal = signal.join(classifier.summarize_purchases(active))
     signal["ratio"] = signal["current"] / signal["entry_ref"]
@@ -2190,14 +2196,14 @@ def recommend(
         for current, entry in zip(signal["current"], signal["entry_ref"])
     ]
 
-    def members_text(entries, sign: str) -> str:
+    def members_text(entries) -> str:
         return " ".join(
-            f"{names.get(person, person).split(',')[0][:24]}{'(call)' if option else ''}({sign}{abs(delta):.2f})"
+            f"{names.get(person, person).split(',')[0][:24]}{'(call)' if option else ''}({delta:+.2f})"
             for person, delta, option in entries
         )
 
-    signal["buyers"] = [members_text(entries, "+") for entries in signal["buyers"]]
-    signal["sellers"] = [members_text(entries, "-") for entries in signal["sellers"]]
+    signal["buyers"] = [members_text(entries) for entries in signal["buyers"]]
+    signal["sellers"] = [members_text(entries) for entries in signal["sellers"]]
     signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
@@ -2209,7 +2215,7 @@ def recommend(
     )
     print(
         "edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers and sellers show "
-        "(m - mu) (sellers' edge counts against); below_entry: current <= entry_ref "
+        "(m - mu); a seller's (m - mu) counts against the stock; below_entry: current <= entry_ref "
         "(no_current / no_entry when a price is missing)"
     )
 

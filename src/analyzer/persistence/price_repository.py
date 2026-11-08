@@ -670,7 +670,7 @@ class PriceRepository:
         # Local imports avoid a module-level cycle through price_source/database.
         from analyzer.price_source import (
             _PRICE_BASIS,
-            certify_adjusted_price_generations,
+            certify_generations_jointly,
         )
 
         state = evidence._states.get(symbol)
@@ -810,7 +810,7 @@ class PriceRepository:
         certifications = {}
         selected = None
         for pair in ordered_pairs:
-            pair_certification = certify_adjusted_price_generations(
+            pair_certification = certify_generations_jointly(
                 {generation: frames[generation] for generation in pair}, actions
             )
             certifications[pair] = pair_certification

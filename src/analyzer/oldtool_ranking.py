@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 MIN_BUYERS = 3
-BUYER_WINDOW_DAYS = 28
+BUYER_WINDOW_DAYS = 90
 PRIOR_STRENGTH = 20
 BUYER_RECENCY_DECAY = 0.03
 LEGACY_HORIZON_DAYS = 90
@@ -101,7 +101,7 @@ def rank_oldtool_tickers(
 
     July's source used raw member keys; both variants use Bioguide ids here as
     an explicit port adaptation. July uses calendar-year history, allows known
-    partial windows, anchors its 28-day buyer window at the latest supplied
+    partial windows, anchors its 90-day buyer window at the latest supplied
     disclosure and applies size/owner factors to member-history scores; its
     ticker-history fallback returns early without those factors. August uses
     1095 days, complete windows only, anchors at ``as_of`` and has neutral

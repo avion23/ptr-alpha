@@ -845,7 +845,7 @@ def recommend(
     Summed-edge purchases and sales are active from disclosure through disclosure
     date + 90 days; a sale counts against the stock. Call-option purchases count as
     purchases of the underlying, shown as (call). Puts are excluded.
-    Legacy rules rank tickers with two or more distinct buyers in a 28-day disclosure window
+    Legacy rules rank tickers with two or more distinct buyers in a 90-day disclosure window
     (num_buyers shown; falls back to single-buyer tickers, labelled, when none).
     entry_ref is the buyers' mean Q1 entry close (first close on or after the
     transaction date); below_entry is current <= entry_ref. Ranking is by edge.

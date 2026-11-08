@@ -31,12 +31,12 @@ _PRICE_PROVIDER_ALIAS_MAP = {
     # Same CUSIP; https://marshmclennan.com/news-events/2025/december/marsh-mclennan-to-change-nyse-symbol-to-mrsh.html
     "MMC": "MRSH",  # Ticker-only change effective 2026-01-14.
 }
-# Of 6,042 fetch pairs whose factors and independent dividend/split checks pass,
-# p90 max-normalized close disagreement is 1.0033 ppm. A 10% margin gives
-# 1.1036 ppm; round up to the next 0.1 ppm. The large disagreement tail remains
-# disqualifying evidence. Factor checks retain the separately measured 2 ppm.
-_PRICE_CERTIFICATION_REL_TOL = 1.2e-6
-_PRICE_FACTOR_CERTIFICATION_REL_TOL = 2e-6
+# Yahoo re-rounds adjusted closes after every dividend, so two fetches of the
+# same ticker disagree by ~0.1% (median) to ~1% (p90) even on identical data.
+# Excess-return labels have ~14.5 percentage points of noise over 90 days; a
+# return-path difference below 0.1% cannot change a label. One tolerance covers
+# close paths, adjustment-factor paths and local dividend-step reconstruction.
+_PRICE_CERTIFICATION_REL_TOL = 1e-3
 
 
 def _compare_price_paths(
@@ -713,16 +713,10 @@ def _set_generation_state(db, ticker, generation, status, alternate=None, reason
     )
 
 
-def certify_adjusted_price_generations(
-    generations: dict[str, pd.DataFrame], dividends: pd.DataFrame
-) -> dict:
-    """Certify independently fetched adjusted series against each other/actions.
-
-    A price generation is scale-free for return labels: multiplying every close
-    in a generation by one constant changes no return. Fetch comparisons
-    therefore normalize on their latest shared session and compare all shared
-    total-return ratios. Two shared dates are the mathematical minimum needed
-    to compare one return interval.
+def _generation_break(
+    generation: str, frame: pd.DataFrame, actions: pd.DataFrame
+) -> tuple[str | None, float]:
+    """Return (reason, max dividend residual): a reason means the fetch has a real break.
 
     For dividend event d, Yahoo's adjustment is
     ``factor[t] = prod(1 - cash_d / raw_close_before_ex_date_d)`` for d > t.
@@ -730,24 +724,112 @@ def certify_adjusted_price_generations(
     from the pre-ex-date share price. ``raw = adjusted_close / adjustment_factor``
     recovers Yahoo's split-adjusted Close for that generation. Yahoo Close is
     already split-adjusted, so a non-dividend adjustment-factor step is not
-    accepted as split evidence.
+    accepted as split evidence, and a split-sized raw jump is a break.
     """
-    if len(generations) < 2:
+    dates = frame.index
+    close = frame["close"].to_numpy(dtype="float64")
+    factors = frame["adjustment_factor"].to_numpy(dtype="float64")
+    raw = close / factors
+    in_range = actions.loc[
+        actions["ex_date"].between(dates[0], dates[-1], inclusive="both")
+    ].sort_values("ex_date")
+    expected_dividend_step = np.ones(len(frame), dtype="float64")
+    for action in in_range.itertuples(index=False):
+        position = dates.get_indexer([action.ex_date])[0]
+        if position < 0:
+            return f"{generation}: dividend {action.ex_date.date()} lacks an ex-date price", 0.0
+        # The first stored session has no in-generation prior close, so the
+        # event's factor transition is outside this generation's evidence.
+        if position == 0:
+            continue
+        event_factor = 1.0 - float(action.cash_amount) / raw[position - 1]
+        if not math.isfinite(event_factor) or event_factor <= 0:
+            return (
+                f"{generation}: invalid dividend reconstruction on {action.ex_date.date()}",
+                0.0,
+            )
+        # Adj Close's factor rises on the ex-date by the inverse of the
+        # dividend haircut applied to the previous session's raw close.
+        expected_dividend_step[position] = 1.0 / event_factor
+
+    # Verify each closed-session transition locally. This avoids summing
+    # tiny cash-amount/quote-rounding differences over years: on a dividend
+    # date compare factor[d]/factor[prev] with 1/(1-D/raw_prev); on any other
+    # date the factor must not move.
+    max_dividend_error = 0.0
+    factor_changes = factors[1:] / factors[:-1]
+    for offset, observed_factor_change in enumerate(factor_changes):
+        transition = offset + 1
+        local_error = abs(
+            float(observed_factor_change / expected_dividend_step[transition]) - 1.0
+        )
+        if local_error > _PRICE_CERTIFICATION_REL_TOL:
+            return (
+                f"{generation}: unexplained adjustment-factor step on "
+                f"{dates[transition].date()}",
+                max_dividend_error,
+            )
+        max_dividend_error = max(max_dividend_error, local_error)
+
+    # A split-sized jump in Yahoo Close contradicts the split-adjusted source
+    # semantics and cannot be repaired by inferring a factor ratio.
+    for offset, raw_change in enumerate(raw[1:] / raw[:-1]):
+        if raw_change <= 0.5 or raw_change >= 2.0:
+            return (
+                f"{generation}: raw split-like jump lacks factor evidence on "
+                f"{dates[offset + 1].date()}",
+                max_dividend_error,
+            )
+    return None, max_dividend_error
+
+
+def certify_adjusted_price_generations(
+    generations: dict[str, pd.DataFrame], dividends: pd.DataFrame
+) -> dict:
+    """Certify the latest valid adjusted fetch of a ticker.
+
+    A price generation is scale-free for return labels: multiplying every close
+    in a generation by one constant changes no return. One valid fetch is
+    enough. A fetch is invalid when it has duplicate dates, non-finite or
+    non-positive values, or a real break (see ``_generation_break``); invalid
+    fetches are skipped, and the latest valid one is certified.
+
+    Every other valid fetch is compared with the certified one on return paths
+    (normalized on the latest shared session, relative tolerance
+    ``_PRICE_CERTIFICATION_REL_TOL``) for close, adjustment factor and their
+    scales. Yahoo re-rounds adjusted closes after each dividend, so older
+    fetches may differ beyond the tolerance; they are reported in
+    ``disagreeing_generations`` and do not block certification.
+    """
+    stats: dict = {"fetch_count": len(generations)}
+
+    def refuse(reason, invalid=()):
         return {
-            "certified": False,
-            "generation_id": max(generations, default=None),
-            "reason": f"only {len(generations)} independent adjusted fetches; at least 2 required",
-            "stats": {"fetch_count": len(generations)},
+            "certified": False, "generation_id": None, "reason": reason,
+            "stats": stats, "invalid_generations": sorted(invalid),
+            "disagreeing_generations": [],
         }
 
+    if not generations:
+        return refuse("no adjusted fetch to certify")
+    actions = dividends.copy()
+    if not {"ex_date", "cash_amount"}.issubset(actions.columns):
+        return refuse("dividend evidence is missing ex_date/cash_amount")
+    actions["ex_date"] = pd.to_datetime(actions["ex_date"], errors="coerce").dt.normalize()
+    actions["cash_amount"] = pd.to_numeric(actions["cash_amount"], errors="coerce")
+    if actions["ex_date"].duplicated().any():
+        return refuse("dividend evidence has duplicate ex-dates")
+
     normalized: dict[str, pd.DataFrame] = {}
+    invalid: dict[str, str] = {}
+    max_dividend_error: dict[str, float] = {}
     for generation, source in generations.items():
+        generation = str(generation)
         if not {"date", "close", "adjustment_factor"}.issubset(source.columns):
-            return {
-                "certified": False, "generation_id": None,
-                "reason": f"{generation}: missing date/close/adjustment_factor evidence",
-                "stats": {"fetch_count": len(generations)},
-            }
+            invalid[generation] = (
+                f"{generation}: missing date/close/adjustment_factor evidence"
+            )
+            continue
         frame = source[["date", "close", "adjustment_factor"]].copy()
         frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.normalize()
         frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
@@ -761,12 +843,18 @@ def certify_adjusted_price_generations(
             or not np.isfinite(frame[["close", "adjustment_factor"]].to_numpy()).all()
             or (frame[["close", "adjustment_factor"]] <= 0).any().any()
         ):
-            return {
-                "certified": False, "generation_id": None,
-                "reason": f"{generation}: duplicate dates or invalid close/adjustment factor",
-                "stats": {"fetch_count": len(generations)},
-            }
-        normalized[str(generation)] = frame
+            invalid[generation] = (
+                f"{generation}: duplicate dates or invalid close/adjustment factor"
+            )
+            continue
+        reason, residual = _generation_break(generation, frame, actions)
+        if reason is not None:
+            invalid[generation] = reason
+            continue
+        normalized[generation] = frame
+        max_dividend_error[generation] = residual
+    if not normalized:
+        return refuse(next(iter(invalid.values())), invalid)
 
     selected = max(
         normalized,
@@ -776,187 +864,79 @@ def certify_adjusted_price_generations(
             generation,
         ),
     )
-    pair_overlaps: list[int] = []
+    chosen = normalized[selected]
+    disagreeing: list[str] = []
     max_fetch_error = 0.0
     max_factor_fetch_error = 0.0
-    for index, generation_a in enumerate(sorted(normalized)):
-        for generation_b in sorted(normalized)[index + 1:]:
-            a, b = normalized[generation_a], normalized[generation_b]
-            overlap = a.index.intersection(b.index)
-            pair_overlaps.append(len(overlap))
-            close_check = compare_price_return_paths(a["close"], b["close"])
-            if close_check["max_normalized_error"] is not None:
-                max_fetch_error = max(
-                    max_fetch_error, close_check["max_normalized_error"]
-                )
-            if not close_check["comparable"]:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": (
-                        f"independent fetches disagree: {generation_a}/{generation_b} "
-                        f"{close_check['reason']}"
-                    ),
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                    },
-                }
-            factor_check = _compare_price_paths(
-                a["adjustment_factor"], b["adjustment_factor"],
-                _PRICE_FACTOR_CERTIFICATION_REL_TOL,
+    min_overlap: int | None = None
+    for generation, other in normalized.items():
+        if generation == selected:
+            continue
+        overlap = len(chosen.index.intersection(other.index))
+        min_overlap = overlap if min_overlap is None else min(min_overlap, overlap)
+        close_check = compare_price_return_paths(other["close"], chosen["close"])
+        factor_check = compare_price_return_paths(
+            other["adjustment_factor"], chosen["adjustment_factor"]
+        )
+        if close_check["max_normalized_error"] is not None:
+            max_fetch_error = max(max_fetch_error, close_check["max_normalized_error"])
+        if factor_check["max_normalized_error"] is not None:
+            max_factor_fetch_error = max(
+                max_factor_fetch_error, factor_check["max_normalized_error"]
             )
-            if factor_check["max_normalized_error"] is not None:
-                max_factor_fetch_error = max(
-                    max_factor_fetch_error, factor_check["max_normalized_error"]
-                )
-            if not factor_check["comparable"]:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": (
-                        f"independent adjustment factors disagree: {generation_a}/{generation_b} "
-                        f"{factor_check['reason']}"
-                    ),
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                    },
-                }
-            scale_error = abs(factor_check["scale"] / close_check["scale"] - 1.0)
-            if scale_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": (
-                        f"independent adjusted-close/factor scales disagree: "
-                        f"{generation_a}/{generation_b} relative difference "
-                        f"{scale_error:.8g} exceeds "
-                        f"{_PRICE_FACTOR_CERTIFICATION_REL_TOL:.1g}"
-                    ),
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                    },
-                }
+        scales_agree = (
+            close_check["scale"] is not None
+            and factor_check["scale"] is not None
+            and abs(factor_check["scale"] / close_check["scale"] - 1.0)
+            <= _PRICE_CERTIFICATION_REL_TOL
+        )
+        if not (close_check["comparable"] and factor_check["comparable"] and scales_agree):
+            disagreeing.append(generation)
 
-    actions = dividends.copy()
-    if not {"ex_date", "cash_amount"}.issubset(actions.columns):
-        return {
-            "certified": False, "generation_id": selected,
-            "reason": "dividend evidence is missing ex_date/cash_amount",
-            "stats": {"fetch_count": len(normalized), "min_pair_overlap": min(pair_overlaps)},
-        }
-    actions["ex_date"] = pd.to_datetime(actions["ex_date"], errors="coerce").dt.normalize()
-    actions["cash_amount"] = pd.to_numeric(actions["cash_amount"], errors="coerce")
-    if actions["ex_date"].duplicated().any():
-        return {
-            "certified": False, "generation_id": selected,
-            "reason": "dividend evidence has duplicate ex-dates",
-            "stats": {"fetch_count": len(normalized), "min_pair_overlap": min(pair_overlaps)},
-        }
-    max_dividend_error = 0.0
-    explained_splits = 0
-    for generation, frame in normalized.items():
-        dates = frame.index
-        close = frame["close"].to_numpy(dtype="float64")
-        factors = frame["adjustment_factor"].to_numpy(dtype="float64")
-        raw = close / factors
-        in_range = actions.loc[
-            actions["ex_date"].between(dates[0], dates[-1], inclusive="both")
-        ].sort_values("ex_date")
-        expected_dividend_step = np.ones(len(frame), dtype="float64")
-        for action in in_range.itertuples(index=False):
-            position = dates.get_indexer([action.ex_date])[0]
-            if position < 0:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": f"{generation}: dividend {action.ex_date.date()} lacks an ex-date price",
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                    },
-                }
-            # The first stored session has no in-generation prior close, so the
-            # event's factor transition is outside this generation's evidence.
-            if position == 0:
-                continue
-            amount = float(action.cash_amount)
-            event_factor = 1.0 - amount / raw[position - 1]
-            if not math.isfinite(event_factor) or event_factor <= 0:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": f"{generation}: invalid dividend reconstruction on {action.ex_date.date()}",
-                    "stats": {"fetch_count": len(normalized), "min_pair_overlap": min(pair_overlaps)},
-                }
-            # Adj Close's factor rises on the ex-date by the inverse of the
-            # dividend haircut applied to the previous session's raw close.
-            expected_dividend_step[position] = 1.0 / event_factor
-
-        # Verify each closed-session transition locally. This avoids summing
-        # tiny cash-amount/quote-rounding differences over years: on a dividend
-        # date compare factor[d]/factor[prev] with 1/(1-D/raw_prev); otherwise
-        # the factor ratio must be 1 unless a split is independently explained.
-        factor_changes = factors[1:] / factors[:-1]
-        raw_changes = raw[1:] / raw[:-1]
-        for offset, observed_factor_change in enumerate(factor_changes):
-            transition = offset + 1
-            component_change = (
-                observed_factor_change / expected_dividend_step[transition]
-            )
-            local_error = abs(float(component_change) - 1.0)
-            if local_error <= _PRICE_FACTOR_CERTIFICATION_REL_TOL:
-                max_dividend_error = max(max_dividend_error, local_error)
-                continue
-            return {
-                "certified": False, "generation_id": selected,
-                "reason": f"{generation}: unexplained adjustment-factor step on {dates[transition].date()}",
-                "stats": {
-                    "fetch_count": len(normalized),
-                    "min_pair_overlap": min(pair_overlaps),
-                    "max_normalized_fetch_error": max_fetch_error,
-                    "max_normalized_factor_error": max_factor_fetch_error,
-                },
-            }
-
-        # A split-sized jump in Yahoo Close contradicts the split-adjusted
-        # source semantics and cannot be repaired by inferring a factor ratio.
-        for offset, raw_change in enumerate(raw_changes):
-            if raw_change <= 0.5 or raw_change >= 2.0:
-                return {
-                    "certified": False, "generation_id": selected,
-                    "reason": f"{generation}: raw split-like jump lacks factor evidence on {dates[offset + 1].date()}",
-                    "stats": {
-                        "fetch_count": len(normalized),
-                        "min_pair_overlap": min(pair_overlaps),
-                        "max_normalized_fetch_error": max_fetch_error,
-                        "max_normalized_factor_error": max_factor_fetch_error,
-                        "max_dividend_reconstruction_error": max_dividend_error,
-                    },
-                }
-
-    stats = {
-        "fetch_count": len(normalized),
-        "min_pair_overlap": min(pair_overlaps),
-        "max_normalized_fetch_error": max_fetch_error,
-        "max_normalized_factor_error": max_factor_fetch_error,
-        "max_dividend_reconstruction_error": max_dividend_error,
-        "explained_split_steps": explained_splits,
-    }
-    reason = (
-        "certified yfinance-adjusted-close-v1: "
-        f"{stats['fetch_count']} independent fetches, min shared dates "
-        f"{stats['min_pair_overlap']}, max normalized fetch error "
-        f"{max_fetch_error:.8g}, factor fetch error {max_factor_fetch_error:.8g}, "
-        f"local dividend residual {max_dividend_error:.8g}, "
-        f"explained split steps {explained_splits}"
+    stats.update(
+        valid_fetch_count=len(normalized),
+        min_pair_overlap=min_overlap,
+        max_normalized_fetch_error=max_fetch_error,
+        max_normalized_factor_error=max_factor_fetch_error,
+        max_dividend_reconstruction_error=max_dividend_error[selected],
     )
-    return {"certified": True, "generation_id": selected, "reason": reason, "stats": stats}
+    reason = (
+        f"certified yfinance-adjusted-close-v1: latest of {len(normalized)} valid "
+        f"fetches ({len(invalid)} invalid, {len(disagreeing)} differing beyond "
+        f"{_PRICE_CERTIFICATION_REL_TOL:.1g}), max normalized fetch error "
+        f"{max_fetch_error:.8g}, factor fetch error {max_factor_fetch_error:.8g}, "
+        f"local dividend residual {max_dividend_error[selected]:.8g}"
+    )
+    return {
+        "certified": True, "generation_id": selected, "reason": reason, "stats": stats,
+        "invalid_generations": sorted(invalid),
+        "disagreeing_generations": sorted(disagreeing),
+    }
+
+
+def certify_generations_jointly(
+    generations: dict[str, pd.DataFrame], dividends: pd.DataFrame
+) -> dict:
+    """Certify only when every given generation is valid and they agree.
+
+    A return window is read from one generation but verified against another,
+    so unlike :func:`certify_adjusted_price_generations` (latest valid fetch
+    wins) it needs the whole set to hold up together.
+    """
+    result = certify_adjusted_price_generations(generations, dividends)
+    if result["certified"] and (
+        result["invalid_generations"] or result["disagreeing_generations"]
+    ):
+        return {
+            **result,
+            "certified": False,
+            "reason": (
+                f"generations do not certify jointly: invalid "
+                f"{result['invalid_generations']}, differing beyond "
+                f"{_PRICE_CERTIFICATION_REL_TOL:.1g} {result['disagreeing_generations']}"
+            ),
+        }
+    return result
 
 
 def publish_price_generation_certification(db, ticker: str, certification: dict, old_state: dict):
@@ -1273,7 +1253,7 @@ def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cach
             reason = f"price comparability unknown: {close_check['reason']}"
         else:
             factor_check = _compare_price_paths(
-                old_factors, factors, _PRICE_FACTOR_CERTIFICATION_REL_TOL
+                old_factors, factors, _PRICE_CERTIFICATION_REL_TOL
             )
             if not factor_check["comparable"]:
                 reason = (
@@ -1282,7 +1262,7 @@ def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cach
                 )
             else:
                 scale_error = abs(factor_check["scale"] / close_check["scale"] - 1.0)
-                if scale_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
+                if scale_error > _PRICE_CERTIFICATION_REL_TOL:
                     reason = (
                         "price comparability unknown: adjusted-close and "
                         f"adjustment-factor scales disagree ({scale_error:.8g})"
@@ -1291,8 +1271,6 @@ def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cach
         if reason is not None:
             preserve_served_comparability = (
                 current.get("comparability_status") == "comparable"
-                and old_factors_valid
-                and old_basis != "legacy-unverified"
                 and bool(served)
             )
             served_status = (

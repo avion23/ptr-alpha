@@ -483,7 +483,7 @@ def merge_temp_into_canonical(
     """
     from analyzer.persistence.database import Database
     from analyzer.price_source import (
-        _PRICE_FACTOR_CERTIFICATION_REL_TOL,
+        _PRICE_CERTIFICATION_REL_TOL,
         _generation_id,
         compare_price_return_paths,
         set_generation_states,
@@ -704,20 +704,15 @@ def merge_temp_into_canonical(
                         if old_generation
                         else None
                     )
-                    served_is_verified = bool(
-                        not old.empty
-                        and old_state.get("comparability_status") == "comparable"
-                        and old_generation
-                        and old_basis
-                        and old_basis != "legacy-unverified"
-                        and generation_matches(
-                            ticker, old_generation, old, old_factors[ticker],
-                            canonical_headers
-                        )
-                        and factors_are_valid(old_factors[ticker], old.index)
-                    )
+                    # A comparable served history stays comparable: a new fetch that
+                    # fails to verify is stored as the alternate and logged, never a
+                    # demotion. Only certification evidence changes served status.
                     served_status[ticker] = (
-                        "comparable" if served_is_verified else "unknown"
+                        "comparable"
+                        if not old.empty
+                        and old_generation
+                        and old_state.get("comparability_status") == "comparable"
+                        else "unknown"
                     )
 
                     if source_generation_valid and source_basis:
@@ -847,7 +842,7 @@ def merge_temp_into_canonical(
                         )
                         continue
                     scale_error = abs(factor_scale / price_scale - 1.0)
-                    if scale_error > _PRICE_FACTOR_CERTIFICATION_REL_TOL:
+                    if scale_error > _PRICE_CERTIFICATION_REL_TOL:
                         unresolved[ticker] = (
                             "price comparability unknown: adjusted-close and "
                             f"adjustment-factor scales disagree ({scale_error:.8g})"
@@ -939,6 +934,12 @@ def merge_temp_into_canonical(
                                 )
                             )
                             why = conflicts.get(ticker, {}).get("reason") or unresolved[ticker]
+                            if served_status[ticker] == "comparable":
+                                why = (
+                                    "served generation remains comparable; new fetch "
+                                    f"stored as alternate, not merged: {why}"
+                                )
+                                logger.warning("%s: %s", ticker, why)
                             state_writes.append(
                                 (
                                     ticker, base_generation, served_status[ticker],

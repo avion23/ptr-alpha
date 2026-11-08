@@ -156,6 +156,20 @@ Ownership and publication do not replace source binding or row validation. The r
 
 `consolidate_transactions()` joins parsed document IDs to House metadata, assigns member/disclosure identity, normalizes dates, and rejects impossible rows.
 
+Canonical admission is per row. A row is canonical when its filing has an
+accepted parse run of the row's source family whose `transaction_count` matches
+the stored rowset, and the row's own dates are possible (both dates present,
+transaction on or before disclosure; OCR rows also carry `official_filing_date`).
+A sibling row with an impossible date hides that row only. A notification date
+earlier than the trade, or after the filing, is a filer or reader typo in a field
+nothing downstream uses: the claim is cleared and the row kept. A filing is
+resolved by any accepted run with a matching count; a filing whose only read
+failed stays `needs_review` until it is named again
+(`pipeline --refresh-recipe --extract-doc-id ...`, selection in
+`scripts/reread_targets.py`), which queues one more attempt. A fresh validated
+read of a filing whose canonical rows are legacy first-generation OCR rows
+(no ingestion generation, no chamber) replaces them.
+
 For reparses, `preserve_existing_fields()` can carry forward an existing ticker or raw amount only when the old value is unambiguous for the transaction identity. It does not guess across conflicting historical rows.
 
 `Database.replace_transactions_for_docs()` is the persistence boundary:

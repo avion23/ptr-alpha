@@ -18,8 +18,6 @@ from analyzer.member_score import add_returns, episode_counts, matured_units
 from analyzer.models import TransactionType
 from analyzer.persistence.price_repository import (
     PriceRepository,
-    TerminalEventEvidence,
-    TerminalEventKind,
     nyse_sessions,
 )
 from analyzer.price_source import _PRICE_BASIS
@@ -64,26 +62,17 @@ def _add_generation(conn, ticker, generation, days, *, scale=1.0, state=None):
         )
 
 
-def _fixture_prices(conn, ticker, end, *, status="unknown", terminal_day=None, later_day=None):
+def _fixture_prices(conn, ticker, end, *, status="unknown"):
     start = date(2024, 1, 2)
     sessions = list(nyse_sessions(start, end).date)
-    if terminal_day and terminal_day not in sessions:
-        sessions.append(terminal_day)
-        sessions.sort()
-    if later_day and later_day not in sessions:
-        sessions.append(later_day)
-        sessions.sort()
     _add_generation(conn, ticker, "g1", sessions, scale=1.0)
     _add_generation(conn, ticker, "g2", sessions, scale=5.0, state=status)
 
     spy_sessions = list(nyse_sessions(start, end).date)
-    if terminal_day and terminal_day not in spy_sessions:
-        spy_sessions.append(terminal_day)
-        spy_sessions.sort()
     _add_generation(conn, "SPY", "spy", spy_sessions, scale=10.0, state="comparable")
 
 
-def _load_episodes(monkeypatch, conn, episodes, terminal_events=None):
+def _load_episodes(monkeypatch, conn, episodes):
     trades = pd.DataFrame(
         {
             "transaction_type": [TransactionType.PURCHASE.value] * len(episodes),
@@ -108,9 +97,7 @@ def _load_episodes(monkeypatch, conn, episodes, terminal_events=None):
         ),
     )
     monkeypatch.setattr(member_score_data, "build_episodes", lambda *args: (episodes.copy(), {}))
-    return member_score_data.load_priced_episodes(
-        Database(), [], date(2026, 1, 1), terminal_events=terminal_events
-    )[0]
+    return member_score_data.load_priced_episodes(Database(), [], date(2026, 1, 1))[0]
 
 
 def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
@@ -142,167 +129,12 @@ def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
         assert calls == 1
         assert result["q1_status"].tolist() == ["ok", "ok"]
         assert result["q1_window_status"].tolist() == ["certified", "certified"]
-        assert result["q1_terminal_status"].tolist() == ["no_event_evidence"] * 2
         assert result["q1_exit"].tolist() == [pd.Timestamp("2024-04-01"), pd.Timestamp("2024-04-02")]
         assert result["q1_outcome_available_date"].tolist() == result["q1_exit"].tolist()
         assert conn.execute(
             "SELECT ticker, served_generation, comparability "
             "FROM price_generation_state ORDER BY ticker"
         ).fetchall() == before
-    finally:
-        conn.close()
-
-
-def test_explicit_terminal_event_sets_actual_exit_and_uses_spy_same_session(monkeypatch):
-    conn = _connection()
-    try:
-        last_trade = date(2024, 2, 14)
-        _fixture_prices(conn, "OLD", last_trade, status="comparable", terminal_day=last_trade)
-        episodes = pd.DataFrame(
-            {"ticker": ["OLD"], "transaction_date": pd.to_datetime(["2024-01-02"])}
-        )
-        event = TerminalEventEvidence(
-            kind=TerminalEventKind.ACQUISITION,
-            event_date=date(2024, 2, 15),
-            last_trade_date=last_trade,
-            evidence_available_date=date(2024, 2, 15),
-            source="issuer-test",
-            reference="release-1",
-        )
-
-        result = _load_episodes(monkeypatch, conn, episodes, {"OLD": event})
-
-        assert result.loc[0, "q1_status"] == "ok"
-        assert result.loc[0, "q1_exit"] == pd.Timestamp(last_trade)
-        assert result.loc[0, "q1_outcome_available_date"] == pd.Timestamp("2024-02-15")
-        assert result.loc[0, "q1_terminal"]
-        assert result.loc[0, "q1_terminal_status"] == "accepted"
-        assert result.loc[0, "q1_terminal_kind"] == "acquisition"
-        assert result.loc[0, "q1_terminal_source"] == "issuer-test"
-
-        dates = [pd.Timestamp("2024-01-02"), pd.Timestamp(last_trade)]
-        spy = conn.execute(
-            "SELECT close FROM price_generation_values "
-            "WHERE ticker='SPY' AND generation='spy' AND date=?",
-            [last_trade],
-        ).fetchone()[0]
-        entry_spy = conn.execute(
-            "SELECT close FROM price_generation_values "
-            "WHERE ticker='SPY' AND generation='spy' AND date=?",
-            [dates[0].date()],
-        ).fetchone()[0]
-        stock_entry = conn.execute(
-            "SELECT close FROM price_generation_values "
-            "WHERE ticker='OLD' AND generation='g2' AND date=?",
-            [dates[0].date()],
-        ).fetchone()[0]
-        stock_exit = conn.execute(
-            "SELECT close FROM price_generation_values "
-            "WHERE ticker='OLD' AND generation='g2' AND date=?",
-            [last_trade],
-        ).fetchone()[0]
-        expected = ((stock_exit / stock_entry - 1) - (spy / entry_spy - 1)) * 100
-        assert result.loc[0, "q1"] == pytest.approx(expected)
-    finally:
-        conn.close()
-
-
-def test_stale_post_event_price_does_not_create_a_terminal_exit(monkeypatch):
-    conn = _connection()
-    try:
-        last_trade = date(2024, 2, 14)
-        later_quote = date(2024, 2, 16)
-        _fixture_prices(
-            conn,
-            "OLD",
-            later_quote,
-            status="comparable",
-            terminal_day=last_trade,
-            later_day=later_quote,
-        )
-        episodes = pd.DataFrame(
-            {"ticker": ["OLD"], "transaction_date": pd.to_datetime(["2024-01-02"])}
-        )
-        event = TerminalEventEvidence(
-            kind=TerminalEventKind.ACQUISITION,
-            event_date=date(2024, 2, 15),
-            last_trade_date=last_trade,
-            evidence_available_date=date(2024, 2, 15),
-            source="issuer-test",
-            reference="release-1",
-        )
-
-        result = _load_episodes(monkeypatch, conn, episodes, {"OLD": event})
-
-        assert result.loc[0, "q1_status"] == "missing_price"
-        assert result.loc[0, "q1_exit"] == pd.Timestamp("2024-04-01")
-        assert not result.loc[0, "q1_terminal"]
-        assert result.loc[0, "q1_terminal_status"] == "event_evidence_conflicts_with_prices"
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize(
-    ("available_date", "expected_available", "too_early", "first_available"),
-    [
-        (date(2024, 2, 7), date(2024, 2, 9), date(2024, 2, 9), date(2024, 2, 10)),
-        (date(2024, 2, 15), date(2024, 2, 15), date(2024, 2, 15), date(2024, 2, 16)),
-        (date(2024, 2, 20), date(2024, 2, 20), date(2024, 2, 20), date(2024, 2, 21)),
-    ],
-)
-def test_terminal_q1_waits_for_public_evidence_availability(
-    monkeypatch, available_date, expected_available, too_early, first_available
-):
-    conn = _connection()
-    try:
-        last_trade = date(2024, 2, 9)
-        event_date = date(2024, 2, 15)
-        _fixture_prices(conn, "OLD", last_trade, status="comparable", terminal_day=last_trade)
-        episodes = pd.DataFrame(
-            {
-                "person_id": ["p1"],
-                "ticker": ["OLD"],
-                "transaction_date": pd.to_datetime(["2024-01-02"]),
-                "disclosure_date": pd.to_datetime(["2024-01-02"]),
-            }
-        )
-        event = TerminalEventEvidence(
-            kind=TerminalEventKind.ACQUISITION,
-            event_date=event_date,
-            last_trade_date=last_trade,
-            evidence_available_date=available_date,
-            source="issuer-test",
-            reference="release-1",
-        )
-
-        result = _load_episodes(monkeypatch, conn, episodes, {"OLD": event})
-        assert result.loc[0, "q1_status"] == "ok"
-        assert result.loc[0, "q1_exit"] == pd.Timestamp(last_trade)
-        assert result.loc[0, "q1_terminal_event_date"] == pd.Timestamp(event_date)
-        assert result.loc[0, "q1_terminal_evidence_available_date"] == pd.Timestamp(
-            available_date
-        )
-        assert result.loc[0, "q1_outcome_available_date"] == pd.Timestamp(expected_available)
-
-        before_available = matured_units(result, pd.Timestamp(too_early))
-        assert before_available.empty
-        assert episode_counts(result, pd.Timestamp(too_early))["not_matured"] == 1
-        assert episode_counts(result, pd.Timestamp(too_early))["usable"] == 0
-
-        after_available = matured_units(result, pd.Timestamp(first_available))
-        assert len(after_available) == 1
-        assert episode_counts(result, pd.Timestamp(first_available))["usable"] == 1
-
-        missing_date = result.copy()
-        missing_date.loc[0, "q1_outcome_available_date"] = pd.NaT
-        assert matured_units(missing_date, pd.Timestamp("2024-03-01")).empty
-        assert episode_counts(missing_date, pd.Timestamp("2024-03-01"))["not_matured"] == 1
-
-        missing_column = result.drop(columns="q1_outcome_available_date")
-        with pytest.raises(KeyError, match="q1_outcome_available_date"):
-            matured_units(missing_column, pd.Timestamp("2024-03-01"))
-        with pytest.raises(KeyError, match="q1_outcome_available_date"):
-            episode_counts(missing_column, pd.Timestamp("2024-03-01"))
     finally:
         conn.close()
 
@@ -409,8 +241,8 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
         closes[("SPY", entry.value)] = close(400)
         closes[("SPY", exit_date.value)] = close(420)
 
-    terminal_date = pd.Timestamp("2024-02-14")
-    closes[("SPY", terminal_date.value)] = close(405)
+    late_exit = pd.Timestamp("2024-02-14")
+    closes[("SPY", late_exit.value)] = close(405)
     selections = {
         0: {
             "endpoint_closes": {
@@ -421,19 +253,12 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
         },
         1: {
             "entry_date": windows[1][0],
-            "exit_date": terminal_date,
+            "exit_date": late_exit,
             "endpoint_closes": {
                 ("BBB", windows[1][0].value): close(95),
-                ("BBB", terminal_date.value): close(125),
+                ("BBB", late_exit.value): close(125),
             },
-            "terminal": True,
-            "terminal_status": "accepted",
             "window_status": "certified",
-            "terminal_kind": "acquisition",
-            "terminal_event_date": pd.Timestamp("2024-02-15"),
-            "terminal_evidence_available_date": pd.Timestamp("2024-02-16"),
-            "terminal_source": "issuer-test",
-            "terminal_reference": "release-1",
         },
         2: {
             "endpoint_closes": {
@@ -451,7 +276,6 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
         },
         5: {
             "window_status": "historical_issuer_unavailable",
-            "terminal_status": "historical_issuer_unavailable",
         },
     }
     # Exercise the missing-benchmark path for CCC while leaving its stock closes available.
@@ -490,8 +314,8 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
     ]
     assert actual.loc[0, "q1_entry_close"] == 90.0
     assert actual.loc[0, "q1_exit_close"] == 130.0
-    assert actual.loc[1, "q1_exit"] == terminal_date
-    assert actual.loc[1, "q1_outcome_available_date"] == pd.Timestamp("2024-02-16")
+    assert actual.loc[1, "q1_exit"] == late_exit
+    assert actual.loc[1, "q1_outcome_available_date"] == late_exit
 
 
 def test_q2_after_disclosure_start_rule_is_unchanged():

@@ -225,6 +225,14 @@ def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] |
                  db.conn.execute("""SELECT 1 FROM canonical_transactions
                     WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
     if canonical:
+        # The first-generation reads carry no ingestion generation and no chamber;
+        # a fresh audited read may land additively beside them (they stay invisible
+        # to house queries). Any real generation-bound row keeps the refusal.
+        legacy_only = db.conn.execute("""SELECT COUNT(*) = COUNT(*) FILTER (
+                WHERE ingestion_generation IS NULL AND chamber IS NULL)
+            FROM canonical_transactions WHERE doc_id = ?""", [doc_id]).fetchone()[0]
+        if legacy_only:
+            return None
         return "document already has canonical rows; stored results never replace them"
     return None
 

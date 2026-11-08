@@ -41,6 +41,12 @@ class WorkRepository:
             (task_id, envelope, lane, status, priority) VALUES (?, ?, ?, 'pending', ?)
             ON CONFLICT DO NOTHING""", [work.task_id, _json(work.to_dict()), work.lane.value, priority])
 
+    def requeue(self, task_id: str) -> None:
+        """Queue another attempt of a task whose last attempt ended without admission."""
+        self.conn.execute("""UPDATE extraction_work SET status = 'pending', lease_until = NULL,
+            retry_at = NULL, detail = NULL, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ? AND status IN ('needs_review', 'failed')""", [task_id])
+
     def register_blocked(self, task_id: str, detail: str, *, scope: dict, priority=0):
         """Account for official scope lacking an artifact; not an extraction envelope."""
         if not task_id or not detail:

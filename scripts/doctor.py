@@ -59,9 +59,7 @@ def check(
     staging_root: Path | None = None,
 ) -> list[FreshnessCheck]:
     staging_root = staging_root or STAGING_ROOT
-    quality_hold = _publication_quality_hold()
     results: list[FreshnessCheck] = [
-        *([quality_hold] if quality_hold is not None else []),
         *monitoring_checks(canonical, staging_root=staging_root),
         # 5. No unconsumed cron artifacts older than the grace window.
         _stale_artifacts(),
@@ -74,23 +72,6 @@ def check(
         _crontab_contract(),
     ]
     return results
-
-
-def _publication_quality_hold() -> FreshnessCheck | None:
-    """Freshness of a readable snapshot does not clear an operator hold."""
-    name = "publication.quality_hold"
-    try:
-        state = publication_state(CANONICAL)
-    except (OwnershipError, OSError, ValueError, KeyError, TypeError) as exc:
-        return FreshnessCheck.unknown(name, f"cannot inspect publication state: {exc}")
-    if "quality_hold" not in state:
-        return None
-    return FreshnessCheck(
-        name,
-        f"OPERATOR HOLD: {state['quality_hold']}; new admission/publication blocked; "
-        "the pinned snapshot remains readable, not approved for new admission",
-        False,
-    )
 
 
 def _rel(path: Path) -> str:

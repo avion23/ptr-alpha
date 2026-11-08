@@ -298,3 +298,31 @@ def test_annotated_cells_that_agree_with_the_typed_value_produce_no_finding(type
 ])
 def test_cells_that_disagree_or_cannot_be_read_still_produce_a_finding(typed, cells, reason):
     assert cell_findings(typed, cells) == [reason]
+
+
+def test_an_explicitly_named_failed_read_is_attempted_again(env, monkeypatch):
+    """A scan whose only read failed validation must be able to leave needs_review."""
+    db, root = env
+    work = register(db, root, "retry", ExtractionLane.GLM)
+    assert ingest(db, bundle(work, [BAD]), root) == "needs_review"
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+
+    def read_again(claimed, spool_dir):
+        return workers._publish(bundle(claimed, [row()]), spool_dir)
+
+    monkeypatch.setattr(workers, "extract_document", read_again)
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1,
+                             refresh_recipe=True, extract_doc_ids=["retry"])
+    assert db.conn.execute("SELECT status FROM extraction_work WHERE task_id=?", [work.task_id]).fetchone() == ("accepted",)
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='retry'").fetchone() == (1,)
+
+
+def test_a_failed_read_is_not_retried_without_being_named(env, monkeypatch):
+    db, root = env
+    work = register(db, root, "stay", ExtractionLane.GLM)
+    assert ingest(db, bundle(work, [BAD]), root) == "needs_review"
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+    dispatched = []
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
+    assert not dispatched

@@ -64,7 +64,9 @@ def test_recommend_legacy_rules_use_disclosure_labels_and_positive_filter(tmp_pa
         assert len(summarized) == 1
         assert len(summarized[0]) == 3
     else:
-        assert "No positive-scoring ticker" in result.output
+        assert "No ticker with a positive score" in result.output
+        assert "positive-only filter removed 1 tickers" in result.output
+        assert "window: 3 purchases, 1 tickers, latest disclosure 2026-08-31" in result.output
         assert "signal_score_raw" not in result.output
         assert not summarized
     assert not (tmp_path / "congress.duckdb.snapshots").exists()
@@ -76,3 +78,37 @@ def test_recommend_rejects_unknown_rule_without_opening_data(tmp_path):
     ])
     assert result.exit_code == 2
     assert not (tmp_path / "congress.duckdb").exists()
+
+
+@pytest.mark.parametrize("buyers,label", [(2, False), (1, True)])
+def test_recommend_oldtool_never_gated_by_buyer_minimum(tmp_path, monkeypatch, buyers, label):
+    people = [{"id": person, "name": {"last": person}} for person in ("A", "B", "C")]
+    purchases = pd.DataFrame([
+        {"person_id": person, "ticker": "EX", "disclosure_date": pd.Timestamp("2026-08-31"),
+         "amount_midpoint": 5000, "owner_code": "SP"}
+        for person in ("A", "B", "C")[:buyers]
+    ])
+    track = pd.DataFrame([
+        {"person_id": person, "ticker": "HIST", "disclosure_date": pd.Timestamp("2026-01-02"),
+         "outcome": 5.0, "outcome_available_date": pd.Timestamp("2026-04-02"),
+         "window_complete": True, "entry_price": 10.0}
+        for person in ("A", "B", "C")
+    ])
+    classifier = SimpleNamespace(summarize_purchases=lambda selected: pd.DataFrame(
+        {"jurisdiction": ["within"], "jurisdiction_within_buyers": [1], "jurisdiction_unknown_buyers": [0]},
+        index=pd.Index(["EX"], name="ticker")))
+    monkeypatch.setattr("analyzer.member_score_data.load_roster", lambda *_: (people, "synthetic roster"))
+    monkeypatch.setattr("analyzer.committee_jurisdiction.load_jurisdiction",
+                        lambda: (classifier, {"sic_basis": "synthetic"}))
+    monkeypatch.setattr("analyzer.oldtool_data.load_oldtool_inputs",
+                        lambda *_: (purchases, track, {"counts": {}}))
+    with Database(tmp_path / "congress.duckdb"):
+        pass
+    result = CliRunner().invoke(cli.app, [
+        "recommend", "--rule", "oldtool-july", "--as-of", "2026-08-31", "--canonical-date", "2026-09-01",
+        "--data-dir", str(tmp_path),
+    ])
+    assert result.exit_code == 0, result.output
+    assert "EX" in result.output
+    assert ("showing top single-buyer tickers" in result.output) is label
+    assert f"window: {buyers} purchases, 1 tickers" in result.output

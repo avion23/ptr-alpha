@@ -31,7 +31,8 @@ class ParentDatabase:
         self.work = WorkRepository(self.conn)
         self.work.init_schema()
         self.conn.execute(
-            "CREATE TABLE canonical_transactions (doc_id VARCHAR, source VARCHAR)"
+            "CREATE TABLE canonical_transactions (doc_id VARCHAR, source VARCHAR, "
+            "chamber VARCHAR, ingestion_generation VARCHAR)"
         )
         self.conn.execute(
             """CREATE TABLE house_pdf_artifacts (
@@ -378,7 +379,7 @@ def test_existing_canonical_or_quarantined_document_is_refused_before_publish(
         result = _prepared(work, artifact_hash)
         if blocker == "canonical":
             db.conn.execute(
-                "INSERT INTO canonical_transactions VALUES (?, 'house_pdf')",
+                "INSERT INTO canonical_transactions VALUES (?, 'house_pdf', 'house', 'generation-1')",
                 [work.doc_id],
             )
         else:
@@ -481,3 +482,17 @@ def test_a_second_manual_task_for_same_artifact_is_rejected(tmp_path, monkeypatc
             ingest_manual_result(db, tmp_path, second, result)
 
         assert db.snapshots == 0
+
+
+def test_first_generation_rows_do_not_block_but_generation_bound_rows_do():
+    from analyzer.ocr.coordinator import _stored_result_blocker
+
+    with ParentDatabase() as db:
+        db.conn.execute(
+            "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', NULL, NULL)"
+        )
+        assert _stored_result_blocker(db, "1") is None
+        db.conn.execute(
+            "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', 'house', 'g1')"
+        )
+        assert "canonical rows" in _stored_result_blocker(db, "1")

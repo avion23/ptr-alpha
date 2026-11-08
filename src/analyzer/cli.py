@@ -781,12 +781,17 @@ def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
             db, people, frame_date, decision,
             "july" if variant is LegacyVariant.JULY_12657CA7 else "august",
         )
-        ranked = rank_oldtool_tickers(
+        # No minimum-buyer gate suppresses output: rank every buyer count, then label.
+        ranked_all = rank_oldtool_tickers(
             purchases, track, as_of=decision, variant=variant,
             return_basis=ReturnBasis.LEGACY_DISCLOSURE_ON_OR_AFTER, return_horizon_days=90,
             score_origin="ticker_history", score_filter=ScoreFilter.POSITIVE_ONLY,
-            top_n=min(top, 20),
+            top_n=10**9, min_buyers=1,
         )
+        window = ranked_all.attrs
+        multi = ranked_all.loc[ranked_all["num_buyers"] >= 2]
+        single_only = multi.empty
+        ranked = (ranked_all if single_only else multi).head(min(top, 20)).reset_index(drop=True)
         if not ranked.empty:
             start = ranked["candidate_window_start"].iloc[0]
             recent = purchases.loc[
@@ -801,13 +806,19 @@ def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
     print(f"snapshot: {snapshot_path}")
     print(roster_label)
     print(f"jurisdiction: {jurisdiction_provenance['sic_basis']}; transaction-quarter assignments; unknown is not outside")
-    print(f"as of: {decision.date()}; rule: {variant.value}; positive raw scores only; legacy top-20 cap")
+    print(f"as of: {decision.date()}; rule: {variant.value}; positive raw scores only; legacy top-20 cap; tickers with >=2 distinct buyers")
     print("Training return: first close on or after disclosure, not Q1 or strictly-after-disclosure Q2.")
     print("Port adaptations: Bioguide identity and current purchase eligibility; July original had no positive filter.")
     print(json.dumps(metadata, default=str))
+    latest = window["window_latest_disclosure"]
+    print(f"window: {window['window_purchases']} purchases, {window['window_tickers']} tickers, "
+          f"latest disclosure {latest.date() if pd.notna(latest) else 'none'}; "
+          f"positive-only filter removed {window['removed_by_positive_filter']} tickers")
     if ranked.empty:
-        print("No positive-scoring ticker has at least three qualifying distinct buyers.")
+        print("No ticker with a positive score and a qualifying buyer in the window.")
         return
+    if single_only:
+        print("No ticker has >=2 distinct buyers; showing top single-buyer tickers by score (num_buyers=1).")
     names = {person["id"]: person["name"].get("official_full") or person["name"]["last"] for person in people}
     ranked["buyers"] = ranked["buyers"].map(lambda buyers: "; ".join(names.get(person, person) for person in buyers))
     print(ranked[["ticker", "signal_score", "signal_score_raw", "num_buyers", "scored_buyers",
@@ -834,7 +845,8 @@ def recommend(
     Summed-edge purchases and sales are active from disclosure through disclosure
     date + 90 days; a sale counts against the stock. Call-option purchases count as
     purchases of the underlying, shown as (call). Puts are excluded.
-    Legacy rules require three distinct buyers in a 28-day disclosure window.
+    Legacy rules rank tickers with two or more distinct buyers in a 28-day disclosure window
+    (num_buyers shown; falls back to single-buyer tickers, labelled, when none).
     entry_ref is the buyers' mean Q1 entry close (first close on or after the
     transaction date); below_entry is current <= entry_ref. Ranking is by edge.
     """

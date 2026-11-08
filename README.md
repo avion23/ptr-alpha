@@ -66,7 +66,7 @@ edge = A (m - mu)
 
 where `A` marks active member-stock purchases and `m` is the member posterior mean. The summed-edge rule ranks by this edge and reports uncertainty plus entry/current price references. The price references are informational; the entry-price rule is undecided. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
 
-`recommend` also accepts `--rule oldtool-july` and `--rule oldtool-august`. Each reconstructs its corresponding historical member-track-record ranking with at least three distinct buyers in a 28-day public-disclosure window, positive scores only, and a top-20 cap. The two variants retain their different training windows. The port uses Bioguide identity and current purchase eligibility; its output prints those adaptations and the legacy label convention. The July port applies a positive-only filter even though that filter was absent from its original version.
+`recommend` also accepts `--rule oldtool-july` and `--rule oldtool-august`. Each reconstructs its corresponding historical member-track-record ranking over a 28-day public-disclosure window. It ranks every ticker with at least two distinct buyers and a positive score, shows `num_buyers` so three-or-more-buyer names are visible, and prints the window size (purchases, tickers, latest disclosure) and how many tickers the positive-only filter removed. If no ticker has two buyers it prints the top single-buyer tickers, labelled as such. Top-20 cap. The two variants retain their different training windows. The port uses Bioguide identity and current purchase eligibility; its output prints those adaptations and the legacy label convention. The July port applies a positive-only filter even though that filter was absent from its original version.
 
 Legacy ranking labels start at the first close **on or after disclosure**. That is neither Q1 (the member's own purchase, starting on or after transaction date) nor Q2 (a hypothetical follower, starting strictly after disclosure). The legacy buyer-history average is not a summed posterior edge or a profit forecast.
 
@@ -157,8 +157,8 @@ Common commands:
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
 | `ptr-alpha recommend --as-of 2026-11-01 --rule summed-edge --top 25` | Default: rank active stocks by summed member posterior edge |
-| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule; legacy top 20 cap |
-| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule; legacy top 20 cap |
+| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule (>=2 buyers); legacy top 20 cap |
+| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule (>=2 buyers); legacy top 20 cap |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
 | `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Signed purchase/sale committee-jurisdiction contrast; writes a result file |
 | `ptr-alpha pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |

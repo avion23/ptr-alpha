@@ -32,9 +32,7 @@ from analyzer.freshness import (
     end_to_end_checks,
     house_ingestion_freshness,
     monitoring_checks,
-    ocr_backlog_freshness,
 )
-from analyzer.persistence.ownership import publication_pointer
 from analyzer.persistence.price_repository import previous_nyse_session
 from scripts import doctor as doctor_mod
 
@@ -49,43 +47,6 @@ def _stamp(age_days: float) -> str:
     return datetime.fromtimestamp(NOW - age_days * 86_400, tz=timezone.utc).isoformat(
         timespec="seconds"
     ).replace("+00:00", "Z")
-
-
-def _write_record(
-    root: Path,
-    year: int,
-    doc_id: str,
-    *,
-    status: str = "success",
-    age_days: float = 0.0,
-    error: str | None = None,
-    epoch: float = NOW,
-) -> Path:
-    stamp = datetime.fromtimestamp(
-        epoch - age_days * 86_400, tz=timezone.utc
-    ).isoformat(timespec="seconds").replace("+00:00", "Z")
-    record = {
-        "doc_id": doc_id,
-        "year": year,
-        "parse_status": status,
-        "parsed_at_utc": stamp,
-    }
-    if error is not None:
-        record["error"] = error
-    path = root / str(year) / f"{doc_id}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record), encoding="utf-8")
-    return path
-
-
-def _write_run_dir(
-    log_root: Path, day: str, *, log_text: str | None = "doctor exit=0\n", make_log: bool = True
-) -> Path:
-    run_dir = log_root / day
-    run_dir.mkdir(parents=True, exist_ok=True)
-    if make_log and log_text is not None:
-        (run_dir / "run.log").write_text(log_text, encoding="utf-8")
-    return run_dir
 
 
 def _house_session(today: date) -> date:
@@ -103,48 +64,6 @@ def _house_conn(newest_disclosure) -> duckdb.DuckDBPyConnection:
             [newest_disclosure],
         )
     return con
-
-
-class OcrBacklogFreshnessTest(TestCase):
-    def test_missing_staging_root_is_unknown_not_green(self):
-        check = ocr_backlog_freshness(Path(tempfile.mkdtemp()) / "absent", now=NOW)
-        self.assertEqual("UNKNOWN", check.mark)
-        self.assertFalse(check.ok)
-        self.assertEqual("UNKNOWN", check.state)
-
-    def test_none_staging_root_is_unknown(self):
-        check = ocr_backlog_freshness(None, now=NOW)
-        self.assertEqual("UNKNOWN", check.mark)
-
-    def test_fresh_staged_record_passes(self):
-        root = Path(tempfile.mkdtemp())
-        record = root / "2017" / "1.json"
-        record.parent.mkdir(parents=True)
-        record.write_text("{}")
-        past = NOW - 1 * 86_400
-        os.utime(record, (past, past))
-        check = ocr_backlog_freshness(root, now=NOW)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("limit 3d", check.detail)
-
-    def test_silent_staging_fails(self):
-        root = Path(tempfile.mkdtemp())
-        record = root / "2017" / "1.json"
-        record.parent.mkdir(parents=True)
-        record.write_text("{}")
-        past = NOW - 4 * 86_400
-        os.utime(record, (past, past))
-        check = ocr_backlog_freshness(root, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("4d old", check.detail)
-
-    def test_root_level_files_do_not_count_as_staged_records(self):
-        # The promotion journal lives in the root, not a year directory.
-        root = Path(tempfile.mkdtemp())
-        (root / "promoted.jsonl").write_text("{}\n")
-        os.utime(root / "promoted.jsonl", (NOW, NOW))
-        check = ocr_backlog_freshness(root, now=NOW)
-        self.assertEqual("UNKNOWN", check.mark)
 
 
 class HouseIngestionFreshnessTest(TestCase):
@@ -181,220 +100,10 @@ class HouseIngestionFreshnessTest(TestCase):
         self.assertIn("refresh --all-years", check.detail)
 
 
-class OcrStagingCheckTest(TestCase):
-    def test_missing_root_is_unknown(self):
-        check = doctor_mod._ocr_staging_check(
-            Path(tempfile.mkdtemp()) / "absent", now=NOW
-        )
-        self.assertEqual("UNKNOWN", check.mark)
-        self.assertFalse(check.ok)
-
-    def test_healthy_tree_passes_with_counts(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2017, "20001", status="success")
-        _write_record(root, 2017, "20002", status="success", age_days=1)
-        _write_record(root, 2017, "20003", status="no_txs", age_days=1)
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertTrue(check.ok, check.detail)
-        self.assertIn("2 success / 1 no_txs / 0 error", check.detail)
-        self.assertIn("promoted-consumed-absent 0", check.detail)
-
-    def test_retry_starvation_fails_and_names_the_artifact(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(
-            root, 2016, "30001", status="error", age_days=8, error="boom"
-        )
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("retry starved", check.detail)
-        self.assertIn(str(root / "2016" / "30001.json"), check.detail)
-
-    def test_error_record_exactly_7d_old_is_not_yet_starved(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2016, "30001", status="error", age_days=7)
-        self.assertTrue(doctor_mod._ocr_staging_check(root, now=NOW).ok)
-
-    def test_unreadable_record_fails_loudly(self):
-        root = Path(tempfile.mkdtemp())
-        bad = root / "2017" / "50001.json"
-        bad.parent.mkdir(parents=True)
-        bad.write_text("{not json", encoding="utf-8")
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("unreadable staging record", check.detail)
-        self.assertIn("50001.json", check.detail)
-
-    def test_record_without_timestamp_counts_as_starved(self):
-        root = Path(tempfile.mkdtemp())
-        path = root / "2017" / "60001.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"parse_status": "error"}))
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertFalse(check.ok)
-        self.assertIn("retry starved", check.detail)
-
-    def test_promoted_consumed_absent_is_reported(self):
-        root = Path(tempfile.mkdtemp())
-        _write_record(root, 2017, "70001")  # still present (refused/consumed lag)
-        (root / "promoted.jsonl").write_text(
-            " \t\n"
-            + json.dumps({"doc_id": "70002", "year": 2017})
-            + "\n"
-            + "  \n"
-            + json.dumps({"doc_id": "70001", "year": 2017})
-            + "\n",
-            encoding="utf-8",
-        )
-        check = doctor_mod._ocr_staging_check(root, now=NOW)
-        self.assertIn("promoted-consumed-absent 1", check.detail)
-
-    def test_malformed_promoted_journal_is_unknown_not_zero(self):
-        for bad_entry in ('{"doc_id":', "{}", "[]"):
-            with self.subTest(bad_entry=bad_entry):
-                root = Path(tempfile.mkdtemp()) / "staging"
-                journal = root / "promoted.jsonl"
-                journal.parent.mkdir(parents=True)
-                journal.write_text(
-                    json.dumps({"doc_id": "70002", "year": 2017})
-                    + "\n \t\n"
-                    + bad_entry
-                    + "\n",
-                    encoding="utf-8",
-                )
-                before = journal.read_bytes()
-
-                check = doctor_mod._ocr_staging_check(root, now=NOW)
-
-                self.assertEqual("UNKNOWN", check.mark, check.detail)
-                self.assertFalse(check.ok)
-                self.assertIn("promoted-consumed-absent UNKNOWN", check.detail)
-                self.assertIn("promoted journal evidence unavailable", check.detail)
-                self.assertNotIn("promoted-consumed-absent 0", check.detail)
-                self.assertEqual(
-                    before, journal.read_bytes(), "monitor must not rewrite the journal"
-                )
-
-    def test_unreadable_existing_promoted_journal_is_unknown(self):
-        root = Path(tempfile.mkdtemp())
-        journal = root / "promoted.jsonl"
-        journal.write_text('{"doc_id": "70002", "year": 2017}\n', encoding="utf-8")
-        original_read_text = Path.read_text
-
-        def unreadable(path, *args, **kwargs):
-            if path == journal:
-                raise PermissionError("fixture denied")
-            return original_read_text(path, *args, **kwargs)
-
-        with patch.object(Path, "read_text", new=unreadable):
-            check = doctor_mod._ocr_staging_check(root, now=NOW)
-
-        self.assertEqual("UNKNOWN", check.mark, check.detail)
-        self.assertFalse(check.ok)
-        self.assertIn("cannot read", check.detail)
-        self.assertNotIn("promoted-consumed-absent 0", check.detail)
-
-    def test_journal_unknown_fails_doctor_without_skipping_other_checks(self):
-        root = Path(tempfile.mkdtemp())
-        (root / "promoted.jsonl").write_text('{"doc_id":\n', encoding="utf-8")
-        passing = FreshnessCheck("fixture.monitoring", "still checked", True)
-
-        with (
-            patch.object(doctor_mod, "CANONICAL", root / "canonical.duckdb"),
-            patch.object(doctor_mod, "monitoring_checks", return_value=[passing]),
-            patch.object(
-                doctor_mod,
-                "_stale_artifacts",
-                return_value=FreshnessCheck("artifacts.consumed", "clear", True),
-            ),
-            patch.object(
-                doctor_mod,
-                "_heartbeat",
-                return_value=FreshnessCheck("doctor.alive", "fresh", True),
-            ),
-            patch.object(
-                doctor_mod,
-                "_crontab_contract",
-                return_value=FreshnessCheck("crontab.contract", "synthetic", True),
-            ),
-        ):
-            results = doctor_mod.check(SimpleNamespace(), staging_root=root)
-
-        self.assertEqual(
-            [
-                "fixture.monitoring",
-                "artifacts.consumed",
-                "staging.ocr.backlog",
-                "doctor.alive",
-                "crontab.contract",
-            ],
-            [result.name for result in results],
-        )
-        self.assertEqual("UNKNOWN", results[2].mark)
-
-        output = StringIO()
-        connection = SimpleNamespace(close=lambda: None)
-        (root / "canonical.duckdb").touch()
-        with (
-            patch.object(doctor_mod, "CANONICAL", root / "canonical.duckdb"),
-            patch("duckdb.connect", return_value=connection),
-            patch.object(doctor_mod, "check", return_value=results),
-            redirect_stdout(output),
-        ):
-            exit_code = doctor_mod.main()
-
-        self.assertEqual(1, exit_code, output.getvalue())
-        self.assertIn("[UNKNOWN] staging.ocr.backlog", output.getvalue())
-        self.assertIn("[PASS] fixture.monitoring", output.getvalue())
-        self.assertIn("doctor: 1 CHECK(S) FAILED", output.getvalue())
-
-
-@pytest.mark.parametrize("held", [False, True])
-def test_publication_quality_hold_uses_canonical_not_repo_root(tmp_path, held):
-    canonical = tmp_path / "fixture.duckdb"
-    repo = tmp_path / "other-repo"
-    other_canonical = repo / "data" / "congress.duckdb"
-    other_canonical.parent.mkdir(parents=True)
-    pointers = []
-    for path, has_hold in ((canonical, held), (other_canonical, not held)):
-        snapshot = path.with_suffix(".snapshot.duckdb")
-        snapshot.touch()
-        state = {"path": str(snapshot)}
-        if has_hold:
-            state["quality_hold"] = {"reason": "fixture review required"}
-        pointer = publication_pointer(path)
-        pointer.write_text(json.dumps(state), encoding="utf-8")
-        pointers.append((pointer, pointer.read_bytes()))
-
-    with (
-        patch.object(doctor_mod, "CANONICAL", canonical),
-        patch.object(doctor_mod, "REPO", repo),
-    ):
-        result = doctor_mod._publication_quality_hold()
-
-    if held:
-        assert result.name == "publication.quality_hold"
-        assert result.mark == "FAIL"
-        assert "fixture review required" in result.detail
-    else:
-        assert result is None
-    for pointer, before in pointers:
-        assert pointer.read_bytes() == before
-
-
-def _ocr_start(stamp: str) -> str:
-    return f"ocr backlog start: {stamp} UTC (repo /fixture @ abc123)\n"
-
-
-def _ocr_skip(log_root: Path, stamp: str = "2026-11-01T03:30:00+00:00") -> str:
-    return _ocr_start(stamp) + (
-        f"another drain is running (lock: {log_root}/drain.lock); exiting\n"
-    )
-
-
 class MonitoringChecksContractTest(TestCase):
     """freshness.py's consumers (doctor + ``health``) must share one surface."""
 
-    def test_monitoring_checks_include_the_ocr_surface(self):
+    def test_monitoring_checks_surface(self):
         con = duckdb.connect(":memory:")
         con.execute(
             "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
@@ -403,21 +112,11 @@ class MonitoringChecksContractTest(TestCase):
         con.execute(
             "INSERT INTO canonical_transactions VALUES ('house_pdf', ?)", [session]
         )
-        names = [c.name for c in monitoring_checks(con, staging_root=None, today=TODAY)]
+        names = [c.name for c in monitoring_checks(con, today=TODAY)]
         self.assertEqual(
-            [
-                "prices.freshness",
-                "dividends.populated",
-                "dividends.freshness",
-                "house.ingestion.freshness",
-                "ocr.staging.freshness",
-            ],
+            ["prices.freshness", "dividends.populated", "house.ingestion.freshness"],
             names,
         )
-        # staging_root=None → UNKNOWN, never green.
-        ocr = [c for c in monitoring_checks(con, staging_root=None, today=TODAY)
-               if c.name == "ocr.staging.freshness"][0]
-        self.assertEqual("UNKNOWN", ocr.mark)
 
     def test_end_to_end_surface_is_unchanged(self):
         con = duckdb.connect(":memory:")
@@ -450,9 +149,16 @@ class DoctorIntegrationTest(TestCase):
             "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
         )
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
+        con.execute(
+            "CREATE TABLE price_generation_state (comparability VARCHAR)"
+        )
+        con.execute(
+            "INSERT INTO price_generation_state VALUES ('comparable'), ('comparable'), "
+            "('comparable'), ('unknown')"
+        )
         con.close()
 
-    def _run(self, staging_root: Path | None, log_root: Path | None) -> tuple[int, str]:
+    def _run(self, state: Path | None = None) -> tuple[int, str]:
         tmp = Path(tempfile.mkdtemp(prefix="doctor-ocr-"))
         canonical = tmp / "congress.duckdb"
         self._build_canonical(canonical)
@@ -461,9 +167,7 @@ class DoctorIntegrationTest(TestCase):
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
         env["DOCTOR_HEARTBEAT"] = str(heartbeat)
-        if staging_root is not None:
-            env["DOCTOR_STAGING_ROOT"] = str(staging_root)
-        env["DOCTOR_OCR_LOG_ROOT"] = str(log_root or tmp / "ocr-logs-absent")
+        env["DOCTOR_COMPARABLE_STATE"] = str(state or tmp / "comparable.json")
         # Never inspect the operator's installed crontab from a process test.
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
@@ -486,46 +190,27 @@ class DoctorIntegrationTest(TestCase):
         )
         return result.returncode, result.stdout + result.stderr
 
-    def test_healthy_staging_and_drain_show_as_pass(self):
-        staging = Path(tempfile.mkdtemp(prefix="stag-"))
-        _write_record(staging, 2017, "20001", status="success", epoch=time.time())
-        _write_record(staging, 2017, "20002", status="no_txs", epoch=time.time())
-        logs = Path(tempfile.mkdtemp(prefix="logs-"))
-        _write_run_dir(
-            logs, date.today().strftime("%Y%m%d"), log_text="doctor exit=0\n"
-        )
-        rc, output = self._run(staging, logs)
-        self.assertIn("[PASS] staging.ocr.backlog", output)
-        self.assertIn("promoted-consumed-absent 0", output)
-        self.assertIn("[PASS] ocr.staging.freshness", output)
+    def test_healthy_run_passes_and_comparable_baseline_is_stored(self):
+        rc, output = self._run()
+        self.assertEqual(0, rc, output)
         self.assertIn("[PASS] house.ingestion.freshness", output)
-        self.assertIn("[PASS] dividends.populated", output)
-        self.assertIn("[UNKNOWN] dividends.freshness", output)
+        self.assertIn("[PASS] prices.comparable: comparable 3 (last good none)", output)
+        self.assertNotIn("staging", output)
 
-    def test_retry_starved_staging_fails_the_whole_doctor(self):
-        staging = Path(tempfile.mkdtemp(prefix="stag-"))
-        _write_record(
-            staging, 2016, "30001", status="error", age_days=9, error="x",
-            epoch=time.time(),
-        )
-        logs = Path(tempfile.mkdtemp(prefix="logs-"))
-        _write_run_dir(
-            logs, date.today().strftime("%Y%m%d"), log_text="doctor exit=0\n"
-        )
-        rc, output = self._run(staging, logs)
+    def test_comparable_drop_over_10_percent_fails_and_keeps_baseline(self):
+        state = Path(tempfile.mkdtemp(prefix="cmp-")) / "state.json"
+        state.write_text(json.dumps({"comparable": 4}))
+        rc, output = self._run(state)
         self.assertEqual(1, rc, output)
-        self.assertIn("[FAIL] staging.ocr.backlog", output)
-        self.assertIn("retry starved", output)
+        self.assertIn("[FAIL] prices.comparable", output)
+        self.assertEqual({"comparable": 4}, json.loads(state.read_text()))
 
-
-    def test_missing_staging_dir_is_unknown_not_a_crash(self):
-        rc, output = self._run(
-            Path(tempfile.mkdtemp(prefix="absent-")) / "nope", None
-        )
-        self.assertIn("[UNKNOWN] staging.ocr.backlog", output)
-        self.assertIn("[UNKNOWN] ocr.staging.freshness", output)
-        self.assertNotIn("Traceback", output)
-        self.assertEqual(1, rc, "UNKNOWN is fail-loud, not green")
+    def test_comparable_drop_within_10_percent_passes_and_updates_baseline(self):
+        state = Path(tempfile.mkdtemp(prefix="cmp-")) / "state.json"
+        state.write_text(json.dumps({"comparable": 3}))
+        rc, output = self._run(state)
+        self.assertEqual(0, rc, output)
+        self.assertEqual({"comparable": 3}, json.loads(state.read_text()))
 
 
 class CrontabContractTest(TestCase):

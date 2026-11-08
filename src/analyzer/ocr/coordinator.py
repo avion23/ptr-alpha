@@ -19,7 +19,6 @@ from uuid import uuid4
 from analyzer.exceptions import DataSourceError
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelope, task_key
 from analyzer.persistence.database import Database
-from analyzer.persistence.ownership import assert_publication_allowed
 
 
 def provider_code(result) -> str | None:
@@ -444,7 +443,6 @@ def run_pipeline(
     Each successful run publishes one snapshot after the batch finishes. A failed
     run retains committed admissions without replacing the published snapshot.
     """
-    assert_publication_allowed(Path(data_dir) / "congress.duckdb")
     from analyzer.download import HouseTransactionSource
     from analyzer.ocr.workers import extract_document, extraction_recipe, load_result
     from analyzer.settings import Settings

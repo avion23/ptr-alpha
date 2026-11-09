@@ -98,10 +98,3 @@ class MetadataRepository:
             [archive_year],
         ).fetchone()[0]
         return count > 0
-
-    def clear(self, archive_year: int) -> None:
-        self.conn.execute(
-            "DELETE FROM metadata WHERE archive_year = ?",
-            [archive_year],
-        )
-        logger.info("Cleared metadata for archive %s", archive_year)

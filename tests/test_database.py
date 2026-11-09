@@ -14,6 +14,15 @@ from analyzer.persistence.transaction_repository import (
 
 from scripts.purge_phantom_rows import count_phantom_rows, purge_phantom_rows
 from .conftest import DatabaseTestCase
+
+
+def _source_reports(db, generation, source, chamber):
+    return db.conn.execute(
+        "SELECT * FROM source_reports WHERE ingestion_generation = ? AND source = ? "
+        "AND chamber = ? ORDER BY source_record_id",
+        [generation, source, chamber],
+    ).fetchdf()
+
 import pytest
 
 pytestmark = pytest.mark.slow
@@ -475,37 +484,6 @@ class TestMetadata(DatabaseTestCase):
     def test_metadata_exists_returns_false_when_absent(self):
         self.assertFalse(self.db.metadata_exists(2024))
 
-    def test_clear_metadata_removes_records(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "first_name": "John",
-                    "last_name": "Doe",
-                    "filing_date": datetime(2024, 3, 15, 12, 0, 0),
-                    "archive_year": 2024,
-                    "filing_type": "F1",
-                    "fetched_at": datetime(2024, 3, 16, 8, 0, 0),
-                },
-                {
-                    "doc_id": "doc2",
-                    "first_name": "Jane",
-                    "last_name": "Smith",
-                    "filing_date": datetime(2023, 6, 20, 14, 0, 0),
-                    "archive_year": 2023,
-                    "filing_type": "F2",
-                    "fetched_at": datetime(2023, 6, 21, 9, 0, 0),
-                },
-            ]
-        )
-        self.db.upsert_metadata(df)
-        self.assertTrue(self.db.metadata_exists(2024))
-        self.assertTrue(self.db.metadata_exists(2023))
-        self.db.clear_metadata(2024)
-        self.assertFalse(self.db.metadata_exists(2024))
-        self.assertTrue(self.db.metadata_exists(2023))
-
-
     def test_archive_lookup_does_not_use_cross_year_filing_date(self):
         cross_year = pd.DataFrame(
             [
@@ -776,25 +754,6 @@ class TestTransactions(DatabaseTestCase):
             ).fetchone()[0],
             0,
         )
-
-    def test_transactions_exist_returns_true_when_present(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Buy",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.assertTrue(self.db.transactions_exist(2024))
-
-    def test_transactions_exist_returns_false_when_absent(self):
-        self.assertFalse(self.db.transactions_exist(2024))
 
     def test_upsert_preserves_buy_and_sell_same_ticker_same_date(self):
         df = pd.DataFrame(
@@ -2638,11 +2597,11 @@ class TestSourceReports(DatabaseTestCase):
             ),
         )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "refresh-2026-08-09", "house_pdf", "house", reports
         )
 
-        stored = self.db.get_source_reports("refresh-2026-08-09", "house_pdf", "house")
+        stored = _source_reports(self.db, "refresh-2026-08-09", "house_pdf", "house")
         self.assertEqual(
             stored.columns.tolist(),
             ["ingestion_generation", "source", *self.COLUMNS[1:]],
@@ -2656,7 +2615,7 @@ class TestSourceReports(DatabaseTestCase):
         self.assertEqual(stored.iloc[0]["landing_sha256"], parsed_sha)
         self.assertIsNone(stored.iloc[1]["paper_artifact_sha256"])
         self.assertEqual(
-            self.db.get_source_report_reconciliation(
+            self.db.source_reports.reconcile(
                 "refresh-2026-08-09", "house_pdf", "house"
             ),
             {
@@ -2691,34 +2650,34 @@ class TestSourceReports(DatabaseTestCase):
                 )
             )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "house", one("gen-1", "house", "a1")
         )
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "senate", one("gen-1", "senate", "b1")
         )
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-2", "house_pdf", "house", one("gen-2", "house", "c1")
         )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "house", one("gen-1", "house", "d1")
         )
 
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "house_pdf", "house")[
+            _source_reports(self.db, "gen-1", "house_pdf", "house")[
                 "source_record_id"
             ].tolist(),
             ["d1"],
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "house_pdf", "senate")[
+            _source_reports(self.db, "gen-1", "house_pdf", "senate")[
                 "source_record_id"
             ].tolist(),
             ["b1"],
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-2", "house_pdf", "house")[
+            _source_reports(self.db, "gen-2", "house_pdf", "house")[
                 "source_record_id"
             ].tolist(),
             ["c1"],
@@ -2744,7 +2703,7 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", original)
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", original)
         duplicate = pd.concat(
             [
                 original.assign(source_record_id="duplicate"),
@@ -2754,9 +2713,9 @@ class TestSourceReports(DatabaseTestCase):
         )
 
         with self.assertRaisesRegex(ValueError, "duplicate source_record_id"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", duplicate)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", duplicate)
 
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored["source_record_id"].tolist(), ["original"])
 
     def test_failed_or_unclassified_inventory_cannot_commit(self):
@@ -2780,7 +2739,7 @@ class TestSourceReports(DatabaseTestCase):
             )
         )
         with self.assertRaisesRegex(ValueError, "requires unavailable=0 and failed=0"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", failed)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", failed)
 
         unavailable = failed.assign(
             source_record_id="unavailable-report",
@@ -2788,7 +2747,7 @@ class TestSourceReports(DatabaseTestCase):
             error_message="artifact unavailable",
         )
         with self.assertRaisesRegex(ValueError, "requires unavailable=0 and failed=0"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", unavailable)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", unavailable)
 
         bad_row_counts = failed.assign(
             source_record_id="bad-counts",
@@ -2800,7 +2759,7 @@ class TestSourceReports(DatabaseTestCase):
             rejected_row_count=0,
         )
         with self.assertRaisesRegex(ValueError, "parsed reports require"):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1", "house_pdf", "house", bad_row_counts
             )
 
@@ -2810,10 +2769,10 @@ class TestSourceReports(DatabaseTestCase):
             error_message=None,
         )
         with self.assertRaisesRegex(ValueError, "reconciliation failed"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", unknown)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", unknown)
 
         self.assertEqual(
-            self.db.get_source_report_reconciliation("gen-1", "house_pdf", "house")[
+            self.db.source_reports.reconcile("gen-1", "house_pdf", "house")[
                 "found"
             ],
             0,
@@ -2839,16 +2798,16 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", original)
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", original)
         invalid = original.assign(
             source_record_id="replacement",
             official_filing_date="not-a-date",
         )
 
         with self.assertRaisesRegex(ValueError, "official_filing_date"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", invalid)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", invalid)
 
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored["source_record_id"].tolist(), ["original"])
 
     def test_persist_source_refresh_preserves_distinct_source_rows(self):
@@ -2926,7 +2885,7 @@ class TestSourceReports(DatabaseTestCase):
         self.assertTrue(all(row[5] == "a" * 64 for row in stored_rows))
         self.assertTrue(all(row[6] == "Self" for row in stored_rows))
         self.assertTrue(all(row[9] == "AAPL" for row in stored_rows))
-        stored_reports = self.db.get_source_reports("gen-1", "senate_efd", "senate")
+        stored_reports = _source_reports(self.db, "gen-1", "senate_efd", "senate")
         self.assertEqual(
             stored_reports["source_record_id"].tolist(),
             [
@@ -3007,10 +2966,10 @@ class TestSourceReports(DatabaseTestCase):
             {"table:000001", "table:000002", "table:000003"},
         )
         self.assertTrue(
-            self.db.get_source_reports("gen-1", "senate_efd", "senate").empty
+            _source_reports(self.db, "gen-1", "senate_efd", "senate").empty
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-2", "senate_efd", "senate")[
+            _source_reports(self.db, "gen-2", "senate_efd", "senate")[
                 "source_record_id"
             ].tolist(),
             ["11111111-1111-4111-8111-111111111111"],
@@ -3029,7 +2988,7 @@ class TestSourceReports(DatabaseTestCase):
             1,
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "other_official_source", "senate")[
+            _source_reports(self.db, "gen-1", "other_official_source", "senate")[
                 "source_record_id"
             ].tolist(),
             ["11111111-1111-4111-8111-111111111111"],
@@ -3075,13 +3034,13 @@ class TestSourceReports(DatabaseTestCase):
 
         self.assertEqual(inserted, 0)
         self.assertEqual(
-            self.db.get_source_reports("empty-gen", "senate_efd", "senate")[
+            _source_reports(self.db, "empty-gen", "senate_efd", "senate")[
                 "outcome"
             ].tolist(),
             ["paper_only"],
         )
         self.assertEqual(
-            self.db.get_source_report_reconciliation(
+            self.db.source_reports.reconcile(
                 "empty-gen", "senate_efd", "senate"
             ),
             {
@@ -3148,7 +3107,8 @@ class TestSourceReports(DatabaseTestCase):
             """
         ).fetchone()
         self.assertEqual(stored_transaction[0], "table:000001")
-        stored_report = self.db.get_source_reports(
+        stored_report = _source_reports(
+            self.db,
             "gen-1", "senate_efd", "senate"
         ).iloc[0]
         self.assertEqual(
@@ -3339,8 +3299,8 @@ class TestSourceReports(DatabaseTestCase):
             )
         )
         partial = parsed.assign(raw_row_count=2, rejected_row_count=1)
-        self.db.replace_source_reports("gen-1", "senate_efd", "senate", partial)
-        stored = self.db.get_source_reports("gen-1", "senate_efd", "senate")
+        self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", partial)
+        stored = _source_reports(self.db, "gen-1", "senate_efd", "senate")
         self.assertEqual(
             stored[["raw_row_count", "accepted_row_count", "rejected_row_count"]].iloc[0].tolist(),
             [2, 1, 1],
@@ -3350,7 +3310,7 @@ class TestSourceReports(DatabaseTestCase):
             partial.assign(accepted_row_count=0, raw_row_count=1),
         ):
             with self.subTest(counts=invalid.iloc[0].to_dict()), self.assertRaisesRegex(ValueError, "parsed reports require"):
-                self.db.replace_source_reports("gen-1", "senate_efd", "senate", invalid)
+                self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", invalid)
         paper = parsed.assign(
             outcome="paper_only",
             raw_row_count=0,
@@ -3361,9 +3321,9 @@ class TestSourceReports(DatabaseTestCase):
             paper_artifact_url="https://evil.test/media/paper.pdf",
         )
         with self.assertRaisesRegex(ValueError, "official Senate paper URL"):
-            self.db.replace_source_reports("gen-1", "senate_efd", "senate", paper)
+            self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", paper)
         with self.assertRaisesRegex(ValueError, "must not set paper artifact fields"):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "senate_efd",
                 "senate",
@@ -3390,8 +3350,8 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", no_txs)
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", no_txs)
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored.iloc[0]["outcome"], "no_txs")
         self.assertEqual(stored.iloc[0]["artifact_sha256"], "a" * 64)
         self.assertEqual(stored.iloc[0]["landing_sha256"], "a" * 64)
@@ -3401,7 +3361,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "no_txs reports require all row counts"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3410,7 +3370,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "no_txs reports require artifact_sha256"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3419,7 +3379,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "non-paper reports must not set paper artifact"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3522,7 +3482,7 @@ class TestSourceReports(DatabaseTestCase):
             if row[1] == "source"
         )
         self.assertTrue(source_info[3])
-        migrated = self.db.get_source_reports("legacy-gen", "legacy", "senate")
+        migrated = _source_reports(self.db, "legacy-gen", "legacy", "senate")
         self.assertEqual(migrated["source"].tolist(), ["legacy"])
 
         new_source = self.reports(
@@ -3544,7 +3504,7 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("legacy-gen", "senate_efd", "senate", new_source)
+        self.db.source_reports.replace_generation("legacy-gen", "senate_efd", "senate", new_source)
         self.assertEqual(
             self.db.conn.execute("SELECT COUNT(*) FROM source_reports").fetchone()[0],
             2,

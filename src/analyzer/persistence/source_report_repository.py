@@ -180,33 +180,6 @@ class SourceReportRepository:
                 self.conn.execute("ROLLBACK")
             raise
 
-    def get(self, generation: str, source: str, chamber: str) -> pd.DataFrame:
-        return self.conn.execute(
-            """
-            SELECT
-                ingestion_generation,
-                source,
-                chamber,
-                source_record_id,
-                report_path,
-                member,
-                official_filing_date,
-                outcome,
-                artifact_sha256,
-                landing_sha256,
-                paper_artifact_url,
-                paper_artifact_sha256,
-                error_message,
-                raw_row_count,
-                accepted_row_count,
-                rejected_row_count
-            FROM source_reports
-            WHERE ingestion_generation = ? AND source = ? AND chamber = ?
-            ORDER BY source_record_id
-            """,
-            [generation, source, chamber],
-        ).fetchdf()
-
     def reconcile(self, generation: str, source: str, chamber: str) -> dict[str, int]:
         row = self.conn.execute(
             """

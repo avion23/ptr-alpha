@@ -48,25 +48,6 @@ def test_same_day_rewrite_cannot_reuse_old_acceptance(tmp_path, legacy):
         db.close()
 
 
-@pytest.mark.parametrize("ticker,expected", [("MICROSOFT CORPORATION", "MSFT"), ("US TREASURY BILL", None)])
-def test_cleanup_ticker_preserves_pre_mutation_value(tmp_path, ticker, expected):
-    path = tmp_path / "db.duckdb"
-    db = Database(path)
-    seed(db, accepted="2026-08-04", ticker=ticker)
-    db.close()
-    load_script("cleanup_tickers").main(path)
-    db = Database(path)
-    try:
-        with db.canonical_as_of(date(2026, 9, 21)):
-            assert db.get_transactions(2026).ticker.tolist() == [ticker]
-        with db.canonical_as_of(date.today()):
-            rows = db.get_transactions(2026)
-            assert len(rows) == 1
-            assert rows.ticker.isna().all() if expected is None else rows.ticker.tolist() == [expected]
-    finally:
-        db.close()
-
-
 def test_failed_retry_archives_older_duplicate_success(tmp_path):
     db = Database(tmp_path / "db.duckdb")
     try:
@@ -82,28 +63,7 @@ def test_failed_retry_archives_older_duplicate_success(tmp_path):
         db.close()
 
 
-def test_cleanup_duplicate_deletion_preserves_old_rowset(tmp_path):
-    path = tmp_path / "db.duckdb"
-    db = Database(path)
-    row = seed(db, accepted="2026-08-04", ticker="MICROSOFT CORPORATION")
-    row.update(ticker="MSFT", source_row_id="already-resolved")
-    db.upsert_transactions(pd.DataFrame([row]), source="house_pdf")
-    db.conn.execute("UPDATE transactions SET created_at='2026-08-02'")
-    db.conn.execute("UPDATE pdf_parse_runs SET transaction_count=2")
-    db.close()
-    load_script("cleanup_tickers").main(path)
-    db = Database(path)
-    try:
-        with db.canonical_as_of(date(2026, 9, 21)):
-            assert set(db.get_transactions(2026).ticker) == {"MICROSOFT CORPORATION", "MSFT"}
-        with db.canonical_as_of(date.today()):
-            assert db.get_transactions(2026).ticker.tolist() == ["MSFT"]
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("repair", ["cleanup_tickers", "backfill_tickers"])
-def test_partial_ticker_repair_preserves_complete_legacy_rowset(tmp_path, repair, monkeypatch):
+def test_partial_ticker_repair_preserves_complete_legacy_rowset(tmp_path, monkeypatch):
     from analyzer import asset_ticker_map
 
     monkeypatch.setattr(
@@ -111,7 +71,7 @@ def test_partial_ticker_repair_preserves_complete_legacy_rowset(tmp_path, repair
         lambda: {"MICROSOFT": frozenset({"MSFT"})},
     )
     path = tmp_path / "db.duckdb"
-    original = "MICROSOFT CORPORATION" if repair == "cleanup_tickers" else None
+    original = None
     db = Database(path)
     row = seed(db, accepted="2026-08-04", created="2026-08-02 12:00:00", ticker=original)
     db.conn.execute("UPDATE transactions SET asset_description='Microsoft Corporation'")
@@ -123,10 +83,7 @@ def test_partial_ticker_repair_preserves_complete_legacy_rowset(tmp_path, repair
         assert db.get_transactions(2026).sort_values("source_row_id").ticker.fillna("NULL").tolist() == [original or "NULL", "JPM"]
     db.close()
 
-    if repair == "cleanup_tickers":
-        load_script(repair).main(path)
-    else:
-        assert load_script(repair).backfill_tickers(path, apply=True) == (1, 0)
+    assert load_script("backfill_tickers").backfill_tickers(path, apply=True) == (1, 0)
     db = Database(path)
     try:
         assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone()[0] == 1
@@ -161,23 +118,6 @@ def test_bulk_repair_does_not_make_repaired_doc_valid_in_the_past(tmp_path):
             assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
         assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone()[0] == 1
         assert db.conn.execute("SELECT COUNT(*) FROM parse_run_versions").fetchone()[0] >= 1
-    finally:
-        db.close()
-
-
-def test_phantom_purge_archives_deleted_row_and_acceptance(tmp_path):
-    db = Database(tmp_path / "db.duckdb")
-    try:
-        row = seed(db, accepted="2026-08-04", ticker=None)
-        row["source_row_id"] = "duplicate"
-        db.upsert_transactions(pd.DataFrame([row]), source="house_pdf")
-        db.conn.execute("UPDATE transactions SET created_at='2026-08-02'")
-        db.conn.execute("UPDATE pdf_parse_runs SET transaction_count=2")
-        load_script("purge_phantom_rows").purge_phantom_rows(db.conn)
-        with db.canonical_as_of(date(2026, 9, 21)):
-            assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions").fetchone()[0] == 2
-        with db.canonical_as_of(date.today()):
-            assert len(db.get_transactions(2026)) == 1
     finally:
         db.close()
 

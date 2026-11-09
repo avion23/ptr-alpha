@@ -17,6 +17,7 @@ class TickerOrigin(StrEnum):
 
 class ReportOutcome(StrEnum):
     PARSED = "parsed"
+    NO_TXS = "no_txs"
     PAPER_ONLY = "paper_only"
     UNAVAILABLE = "unavailable"
     FAILED = "failed"

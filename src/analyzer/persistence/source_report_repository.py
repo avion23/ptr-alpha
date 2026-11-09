@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from enum import StrEnum
 import re
 from urllib.parse import urlsplit
 
 import duckdb
 import pandas as pd
+
+from analyzer.models import ReportOutcome
 
 
 def is_official_paper_url(value: object) -> bool:
@@ -31,14 +32,6 @@ def is_official_paper_url(value: object) -> bool:
         and not parsed.fragment
         and parsed.path.startswith(allowed_paths)
     )
-
-
-class SourceReportOutcome(StrEnum):
-    PARSED = "parsed"
-    NO_TXS = "no_txs"
-    PAPER_ONLY = "paper_only"
-    UNAVAILABLE = "unavailable"
-    FAILED = "failed"
 
 
 SOURCE_REPORT_COLUMNS = [
@@ -282,7 +275,7 @@ class SourceReportRepository:
                     f"{column} must be a lowercase 64-character hexadecimal digest"
                 )
 
-        parsed = reports_df["outcome"].eq(SourceReportOutcome.PARSED.value)
+        parsed = reports_df["outcome"].eq(ReportOutcome.PARSED.value)
         invalid_parsed_counts = parsed & (
             numeric_counts["accepted_row_count"].le(0)
             | numeric_counts["rejected_row_count"].lt(0)
@@ -303,7 +296,7 @@ class SourceReportRepository:
                 "parsed reports require artifact_sha256 equal to landing_sha256"
             )
 
-        no_txs = reports_df["outcome"].eq(SourceReportOutcome.NO_TXS.value)
+        no_txs = reports_df["outcome"].eq(ReportOutcome.NO_TXS.value)
         invalid_no_txs_chamber = no_txs & ~reports_df["chamber"].map(
             lambda value: isinstance(value, str) and value.strip().lower() == "house"
         )
@@ -324,7 +317,7 @@ class SourceReportRepository:
                 "no_txs reports require artifact_sha256 equal to landing_sha256"
             )
 
-        paper_only = reports_df["outcome"].eq(SourceReportOutcome.PAPER_ONLY.value)
+        paper_only = reports_df["outcome"].eq(ReportOutcome.PAPER_ONLY.value)
         invalid_paper_chamber = paper_only & ~reports_df["chamber"].map(
             lambda value: isinstance(value, str) and value.strip().lower() == "senate"
         )
@@ -365,8 +358,8 @@ class SourceReportRepository:
             | paper_only
             | reports_df["outcome"].isin(
                 [
-                    SourceReportOutcome.UNAVAILABLE.value,
-                    SourceReportOutcome.FAILED.value,
+                    ReportOutcome.UNAVAILABLE.value,
+                    ReportOutcome.FAILED.value,
                 ]
             )
         )
@@ -386,14 +379,14 @@ class SourceReportRepository:
 
         counts = reports_df["outcome"].value_counts().to_dict()
         found = len(reports_df)
-        parsed = int(counts.get(SourceReportOutcome.PARSED.value, 0))
-        no_txs = int(counts.get(SourceReportOutcome.NO_TXS.value, 0))
-        paper_only = int(counts.get(SourceReportOutcome.PAPER_ONLY.value, 0))
-        unavailable = int(counts.get(SourceReportOutcome.UNAVAILABLE.value, 0))
-        failed = int(counts.get(SourceReportOutcome.FAILED.value, 0))
+        parsed = int(counts.get(ReportOutcome.PARSED.value, 0))
+        no_txs = int(counts.get(ReportOutcome.NO_TXS.value, 0))
+        paper_only = int(counts.get(ReportOutcome.PAPER_ONLY.value, 0))
+        unavailable = int(counts.get(ReportOutcome.UNAVAILABLE.value, 0))
+        failed = int(counts.get(ReportOutcome.FAILED.value, 0))
         classified = parsed + no_txs + paper_only + unavailable + failed
         if found != classified:
-            valid_outcomes = tuple(outcome.value for outcome in SourceReportOutcome)
+            valid_outcomes = tuple(outcome.value for outcome in ReportOutcome)
             unknown = sorted(
                 str(value)
                 for value in reports_df.loc[

@@ -64,7 +64,6 @@ EXEMPT = {
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "src/analyzer/persistence/canonical_view.py:create_canonical_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/schema.py:_init_transactions_table": 1,  # Schema/history initialization.
-    "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_by_date_range": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_for_doc": 1,  # Current document inspection.

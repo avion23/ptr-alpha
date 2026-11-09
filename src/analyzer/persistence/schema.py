@@ -336,6 +336,11 @@ def _init_pdf_tables(conn: duckdb.DuckDBPyConnection) -> None:
                       "SELECT *, CURRENT_TIMESTAMP AS retired_at FROM pdf_parse_runs WHERE FALSE")
     for table in ("pdf_parse_runs", "parse_run_versions"):
         backfill_parse_run_sources(conn, table)
+        nullable = conn.execute(
+            f"SELECT NOT \"notnull\" FROM pragma_table_info('{table}') WHERE name = 'source'"
+        ).fetchone()[0]
+        if nullable:
+            conn.execute(f"ALTER TABLE {table} ALTER COLUMN source SET NOT NULL")
 
 
 def _init_source_reports_table(conn: duckdb.DuckDBPyConnection) -> None:

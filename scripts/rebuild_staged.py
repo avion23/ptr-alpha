@@ -59,14 +59,13 @@ from analyzer.download import (  # noqa: E402
     preserve_existing_fields,
     prepare_house_parse_batch,
 )
-from analyzer.models import FilingType  # noqa: E402
+from analyzer.models import FilingType, ReportOutcome  # noqa: E402
 from analyzer.parsing import cascade as _parser_cascade  # noqa: E402
 from analyzer.persistence.price_repository import previous_nyse_session  # noqa: E402
 from analyzer.price_snapshot import create_snapshot, save_snapshot  # noqa: E402
 from analyzer.settings import DataSettings, Settings  # noqa: E402
 from analyzer.persistence.source_report_repository import (  # noqa: E402
     SOURCE_REPORT_INPUT_COLUMNS,
-    SourceReportOutcome,
     is_official_paper_url,
 )
 from scripts.audit_generation import (  # noqa: E402
@@ -733,14 +732,14 @@ def _house_inventory_rows(db: Database, year: int, gen: str) -> list[dict]:
                         f"house inventory {year}/{doc_id}: parsed row count mismatch "
                         f"raw={raw} run={accepted} persisted={actual} source={source}"
                     )
-                outcome = SourceReportOutcome.PARSED.value
-            elif status == SourceReportOutcome.NO_TXS.value:
+                outcome = ReportOutcome.PARSED.value
+            elif status == ReportOutcome.NO_TXS.value:
                 if raw != 0 or accepted != 0 or actual != 0:
                     raise RuntimeError(
                         f"house inventory {year}/{doc_id}: no_txs row count mismatch "
                         f"raw={raw} run={accepted} persisted={actual} source={source}"
                     )
-                outcome = SourceReportOutcome.NO_TXS.value
+                outcome = ReportOutcome.NO_TXS.value
             else:
                 raise RuntimeError(
                     f"house inventory {year}/{doc_id}: unsupported terminal status {status!r}"

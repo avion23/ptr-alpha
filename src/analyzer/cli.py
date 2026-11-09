@@ -508,7 +508,7 @@ def fill_tickers(
             print(json.dumps({"rows_considered": len(rows), "outcomes": reasons, "fills": len(fills),
                               "manifest": str(manifest)}))
             return
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, as_of=_today(ctx))
         if counts["stale"] or counts["conflict"]:
             print(json.dumps({"overlay": counts, "manifest": str(manifest)}))
             _cli_exit(1, "Error: ticker fill batch rejected; source identity or existing fill differs")

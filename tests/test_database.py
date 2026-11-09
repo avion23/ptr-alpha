@@ -994,7 +994,7 @@ class TestTransactions(DatabaseTestCase):
             ["NEW"],
         )
         self.assertEqual(
-            self.db.get_entry_prices(
+            self.db.prices.get_entry_prices(
                 ["OLD", "NEW"], date(2024, 1, 1), date(2024, 1, 10)
             )["ticker"].tolist(),
             ["NEW"],
@@ -1005,7 +1005,7 @@ class TestTransactions(DatabaseTestCase):
             ["NEW"],
         )
         self.assertEqual(
-            self.db.get_entry_prices(
+            self.db.prices.get_entry_prices(
                 ["OLD", "NEW"], date(2024, 1, 1), date(2024, 1, 10)
             )["ticker"].tolist(),
             ["NEW"],
@@ -1519,7 +1519,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
         # Executable entry is the next NYSE session after disclosure:
         # Fri 2024-01-05 -> Mon 2024-01-08.
@@ -1548,7 +1548,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
         # Sun 2024-01-07 -> Mon 2024-01-08 executable entry.
         self.assertAlmostEqual(
@@ -1557,14 +1557,14 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
 
     def test_get_entry_prices_empty_tickers(self):
-        result = self.db.get_entry_prices([], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices([], date(2024, 1, 1), date(2024, 1, 10))
         self.assertTrue(result.empty)
 
     def test_get_entry_prices_no_transactions(self):
         dates = pd.bdate_range("2024-01-01", "2024-01-10")
         prices = pd.DataFrame({"AAPL": range(len(dates))}, index=dates)
         self.db.upsert_prices(prices)
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertTrue(result.empty)
 
     def test_get_entry_prices_filters_by_date_range(self):
@@ -1594,7 +1594,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
 
     def test_get_entry_prices_rejects_missing_exact_next_session_price(self):
@@ -1620,7 +1620,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["AAPL"], date(2024, 6, 1), date(2024, 6, 1)
         )
         self.assertTrue(result.empty)
@@ -1646,7 +1646,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["AAPL"], date(2024, 1, 28), date(2024, 1, 28)
         )
         self.assertEqual(len(result), 1)
@@ -1688,7 +1688,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 5, 1), date(2022, 6, 10)
         )
         self.assertEqual(len(result), 2)
@@ -1719,7 +1719,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 6, 1), date(2022, 6, 10)
         )
         self.assertEqual(len(result), 1)
@@ -1744,7 +1744,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 6, 1), date(2022, 6, 10)
         )
         self.assertTrue(result.empty)
@@ -1768,7 +1768,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["BRKB"], date(2024, 1, 1), date(2024, 1, 5)
         )
         self.assertEqual(len(result), 1)
@@ -1806,7 +1806,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["SQ"], date(2025, 1, 10), date(2025, 1, 22)
         )
         self.assertEqual(len(result), 2)
@@ -1904,11 +1904,11 @@ class TestParseRunsTable(DatabaseTestCase):
             """
             INSERT INTO pdf_parse_runs (
                 doc_id, year, parser_version, status, engines_attempted,
-                raw_row_count, transaction_count
+                raw_row_count, transaction_count, source
             ) VALUES
-                ('doc', 2024, 'v4-deterministic', 'success', 'old', 2, 2),
-                ('doc', 2024, 'v4-deterministic', 'success', 'duplicate', 2, 2),
-                ('doc', 2024, 'v4-gemini-manual', 'success', 'gemini', 1, 1)
+                ('doc', 2024, 'v4-deterministic', 'success', 'old', 2, 2, 'house_pdf'),
+                ('doc', 2024, 'v4-deterministic', 'success', 'duplicate', 2, 2, 'house_pdf'),
+                ('doc', 2024, 'v4-gemini-manual', 'success', 'gemini', 1, 1, 'gemini_ocr')
             """
         )
 

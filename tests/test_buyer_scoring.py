@@ -1,18 +1,24 @@
-import inspect
-
 import pandas as pd
 import pytest
 
-from analyzer.exceptions import AnalysisError
 from analyzer.member_ranking.buyer_scoring import (
     _UNSUPPORTED_ASSET_RE,
-    _equity_transaction_row,
+    equity_rejection_reason,
     PTR_PURCHASE_BELOW_FLOOR_REASON,
-    get_consensus_candidate_tickers,
     prepare_consensus_purchases,
     purchase_below_ptr_floor_reason,
-    score_ticker_by_buyers,
 )
+
+
+def _equity_transaction_row(row):
+    return equity_rejection_reason(
+        row.get("ticker_origin"),
+        row.get("source"),
+        row.get("raw_asset_class"),
+        row.get("asset_description"),
+        row.get("raw_asset_description"),
+        row.get("instrument_type"),
+    ) is None
 
 
 def _transactions(
@@ -44,15 +50,6 @@ def _transactions(
     )
 
 
-def test_consensus_cold_start_needs_no_rankings_or_signal_history():
-    result = score_ticker_by_buyers(
-        "AAPL",
-        _transactions(("Alice",)),
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-
-    assert result.iloc[0]["signal_score"] == 1.0
 
 
 @pytest.mark.parametrize(
@@ -156,282 +153,39 @@ def test_non_equity_marker_regex_does_not_match_stock_or_option_markers():
     assert _UNSUPPORTED_ASSET_RE.search("Call Option [OP]") is None
 
 
-def test_consensus_score_is_invariant_to_member_identity_shuffle():
-    transactions = _transactions()
-    shuffled = transactions.copy()
-    shuffled["member"] = ["Xavier Able", "Zelda Baker", "Yvonne Carter"]
-    as_of = pd.Timestamp("2024-05-20")
-
-    original = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=as_of, min_buyers=1
-    )
-    permuted = score_ticker_by_buyers("AAPL", shuffled, as_of_date=as_of, min_buyers=1)
-
-    assert original.iloc[0]["signal_score"] == permuted.iloc[0]["signal_score"]
-    assert original.iloc[0]["num_buyers"] == permuted.iloc[0]["num_buyers"] == 3
 
 
-def test_consensus_reports_long_filing_lag_without_penalizing_score():
-    transactions = _transactions(
-        ("Alice", "Bob"),
-        disclosure_dates=["2024-05-10", "2024-05-12"],
-        transaction_dates=["2024-01-01", "2024-05-11"],
-    )
-    result = score_ticker_by_buyers(
-        "AAPL",
-        transactions,
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-
-    assert result.iloc[0]["signal_score"] == 2.0
-    assert result.iloc[0]["max_trade_to_disclosure_days"] == 130
-    assert result.iloc[0]["median_trade_to_disclosure_days"] == 65.5
-    assert result.iloc[0]["oldest_transaction_date"] == pd.Timestamp("2024-01-01").date()
 
 
-def test_consensus_excludes_impossible_or_missing_trade_chronology():
-    transactions = _transactions(
-        ("Valid", "After Disclosure", "Missing"),
-        disclosure_dates=["2024-05-10", "2024-05-10", "2024-05-10"],
-        transaction_dates=["2024-05-01", "2024-05-11", None],
-    )
-    result = score_ticker_by_buyers(
-        "AAPL",
-        transactions,
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-
-    assert result.iloc[0]["num_buyers"] == 1
-    assert result.iloc[0]["buyers"] == "VALID"
-    assert result.iloc[0]["max_trade_to_disclosure_days"] == 9
 
 
-def test_consensus_has_no_hidden_age_decay_inside_candidate_window():
-    transactions = _transactions(("Alice", "Bob"))
-    early = score_ticker_by_buyers(
-        "AAPL",
-        transactions,
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-    late = score_ticker_by_buyers(
-        "AAPL",
-        transactions,
-        as_of_date=pd.Timestamp("2024-06-19"),
-        min_buyers=1,
-    )
-
-    assert early.iloc[0]["signal_score"] == 2.0
-    assert late.iloc[0]["signal_score"] == 2.0
 
 
-def test_consensus_excludes_blank_canonical_member_identities_before_counting():
-    result = score_ticker_by_buyers(
-        "AAPL",
-        _transactions(("Alice", "  ", "\t")),
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=2,
-    )
-
-    assert result.iloc[0]["num_buyers"] == 1
-    assert "minimum buyer threshold" in result.iloc[0]["note"]
 
 
-def test_consensus_aliases_do_not_create_a_false_three_buyer_quorum():
-    transactions = _transactions(
-        ("Chuck Fleischmann", "Charles J. Fleischmann", "Nancy Pelosi"),
-        disclosure_dates=["2024-05-10", "2024-05-12", "2024-05-14"],
-    )
-    transactions["source"] = ["house_pdf", "senate_efd", "house_pdf"]
-
-    prepared = prepare_consensus_purchases(transactions)
-    result = score_ticker_by_buyers(
-        "AAPL",
-        transactions,
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=3,
-    )
-
-    assert len(prepared) == 3
-    assert prepared["member"].tolist() == transactions["member"].tolist()
-    assert result.iloc[0]["num_buyers"] == 2
-    assert result.iloc[0]["signal_score"] == 0.0
-    assert "minimum buyer threshold" in result.iloc[0]["note"]
-    assert get_consensus_candidate_tickers(
-        transactions, 3, as_of_date=pd.Timestamp("2024-05-20")
-    ) == []
 
 
-def test_consensus_alias_grouping_is_order_independent_and_preserves_quorum():
-    transactions = _transactions(
-        ("Chuck Fleischmann", "Charles J. Fleischmann", "Nancy Pelosi", "Alice Smith"),
-        disclosure_dates=["2024-05-10", "2024-05-12", "2024-05-14", "2024-05-16"],
-    )
-    transactions["source"] = ["house_pdf", "senate_efd", "house_pdf", "senate_efd"]
-    as_of = pd.Timestamp("2024-05-20")
-
-    original = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=as_of, min_buyers=3
-    ).iloc[0]
-    reversed_rows = score_ticker_by_buyers(
-        "AAPL", transactions.iloc[::-1].reset_index(drop=True),
-        as_of_date=as_of,
-        min_buyers=3,
-    ).iloc[0]
-
-    assert original["num_buyers"] == reversed_rows["num_buyers"] == 3
-    assert original["signal_score"] == reversed_rows["signal_score"] == 3.0
-    assert original["buyers"] == reversed_rows["buyers"]
 
 
-def test_ambiguous_alias_cannot_bridge_distinct_full_names():
-    transactions = _transactions(
-        (
-            "Charles J. Fleischmann",
-            "Chuck Fleischmann",
-            "Charles K. Fleischmann",
-        ),
-        disclosure_dates=["2024-05-10", "2024-05-11", "2024-05-12"],
-    )
-    transactions["source"] = ["house_pdf", "senate_efd", "house_pdf"]
-    prepared = prepare_consensus_purchases(transactions)
-
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=3
-    )
-
-    assert len(prepared) == len(transactions) == 3
-    assert prepared["member"].tolist() == [
-        "Charles J. Fleischmann",
-        "Chuck Fleischmann",
-        "Charles K. Fleischmann",
-    ]
-    assert prepared.loc[
-        prepared["member"] == "Chuck Fleischmann", "_member_canonical"
-    ].item() == ""
-    assert result.iloc[0]["num_buyers"] == 2
-    assert result.iloc[0]["signal_score"] == 0.0
-    assert "minimum buyer threshold" in result.iloc[0]["note"]
-    assert get_consensus_candidate_tickers(
-        transactions, 3, as_of_date=pd.Timestamp("2024-05-20")
-    ) == []
 
 
-def test_known_missing_member_marker_is_not_a_consensus_buyer():
-    transactions = _transactions(
-        ("Alice Smith", "Bob Jones", "N/A"),
-        disclosure_dates=["2024-05-10", "2024-05-12", "2024-05-14"],
-    )
-    transactions["source"] = ["house_pdf", "senate_efd", "house_pdf"]
-
-    prepared = prepare_consensus_purchases(transactions)
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=3
-    ).iloc[0]
-
-    assert transactions["member"].tolist() == ["Alice Smith", "Bob Jones", "N/A"]
-    assert prepared["member"].tolist() == ["Alice Smith", "Bob Jones"]
-    assert result["num_buyers"] == 2
-    assert result["signal_score"] == 0.0
-    assert (
-        get_consensus_candidate_tickers(
-            transactions, 3, as_of_date=pd.Timestamp("2024-05-20")
-        )
-        == []
-    )
 
 
-def test_full_middle_names_remain_distinct_and_ambiguous_nickname_is_excluded():
-    transactions = _transactions(
-        (
-            "Charles James Fleischmann",
-            "Charles Joseph Fleischmann",
-            "Chuck Fleischmann",
-            "Alice Smith",
-        ),
-        disclosure_dates=["2024-05-10", "2024-05-11", "2024-05-12", "2024-05-13"],
-    )
-    transactions["source"] = ["house_pdf", "senate_efd", "house_pdf", "senate_efd"]
-    as_of = pd.Timestamp("2024-05-20")
-
-    prepared = prepare_consensus_purchases(transactions)
-    member_keys = prepared.set_index("member")["_member_canonical"]
-    original = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=as_of, min_buyers=3
-    ).iloc[0]
-    reversed_rows = score_ticker_by_buyers(
-        "AAPL",
-        transactions.iloc[::-1].reset_index(drop=True),
-        as_of_date=as_of,
-        min_buyers=3,
-    ).iloc[0]
-
-    assert member_keys["Charles James Fleischmann"] == "CHARLES JAMES FLEISCHMANN"
-    assert member_keys["Charles Joseph Fleischmann"] == "CHARLES JOSEPH FLEISCHMANN"
-    assert member_keys["Chuck Fleischmann"] == ""
-    assert original["num_buyers"] == reversed_rows["num_buyers"] == 3
-    assert original["signal_score"] == reversed_rows["signal_score"] == 3.0
-    assert original["buyers"] == reversed_rows["buyers"]
 
 
-def test_all_full_middle_names_remain_distinct_in_order_independent_groups():
-    transactions = _transactions(
-        (
-            "Charles James Allen Smith",
-            "Charles James Arthur Smith",
-            "Chuck Smith",
-            "Alice Jones",
-        ),
-        disclosure_dates=["2024-05-10", "2024-05-11", "2024-05-12", "2024-05-13"],
-    )
-    as_of = pd.Timestamp("2024-05-20")
-
-    prepared = prepare_consensus_purchases(transactions)
-    member_keys = prepared.set_index("member")["_member_canonical"]
-    original = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=as_of, min_buyers=3
-    ).iloc[0]
-    reversed_rows = score_ticker_by_buyers(
-        "AAPL",
-        transactions.iloc[::-1].reset_index(drop=True),
-        as_of_date=as_of,
-        min_buyers=3,
-    ).iloc[0]
-
-    assert member_keys["Charles James Allen Smith"] == "CHARLES JAMES ALLEN SMITH"
-    assert member_keys["Charles James Arthur Smith"] == "CHARLES JAMES ARTHUR SMITH"
-    assert member_keys["Chuck Smith"] == ""
-    assert original["num_buyers"] == reversed_rows["num_buyers"] == 3
-    assert original["buyers"] == reversed_rows["buyers"]
 
 
-@pytest.mark.parametrize("ticker", ["", "   ", "NOT_A_TICKER", "CASH", "BOND", "SP"])
-def test_consensus_rejects_invalid_or_non_equity_tickers(ticker):
-    with pytest.raises(AnalysisError, match="ticker|Ticker"):
-        score_ticker_by_buyers(
-            ticker,
-            _transactions(ticker=ticker),
-            as_of_date=pd.Timestamp("2024-05-20"),
-            min_buyers=1,
-        )
 
 
 def test_consensus_excludes_sales_before_counting_buyers():
-    result = score_ticker_by_buyers(
-        "AAPL",
+    prepared = prepare_consensus_purchases(
         _transactions(
             ("Alice", "Bob", "Carol"),
             transaction_types=["Purchase", "Sale", "Purchase"],
-        ),
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
+        )
     )
 
-    assert result.iloc[0]["num_buyers"] == 2
-    assert "total_buyer_trades" not in result.columns
-    assert "BOB" not in result.iloc[0]["buyers"]
+    assert prepared["member"].tolist() == ["Alice", "Carol"]
 
 
 def test_ptr_purchase_floor_only_blocks_positive_subfloor_congressional_purchases():
@@ -459,10 +213,6 @@ def test_ptr_purchase_floor_only_blocks_positive_subfloor_congressional_purchase
     prepared_with_blocked = prepare_consensus_purchases(
         transactions, include_below_floor=True
     )
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=3
-    )
-
     assert prepared["member"].tolist() == ["Band A", "Unknown Amount", "Boundary"]
     assert (
         prepared_with_blocked.set_index("member").loc[
@@ -477,32 +227,24 @@ def test_ptr_purchase_floor_only_blocks_positive_subfloor_congressional_purchase
     )
     assert purchase_below_ptr_floor_reason("senate_efd", "Sale", 898.16) is None
     assert purchase_below_ptr_floor_reason("form4", "Purchase", 898.16) is None
-    assert result.iloc[0]["num_buyers"] == 3
-    assert get_consensus_candidate_tickers(
-        transactions, 3, as_of_date=pd.Timestamp("2024-05-20")
-    ) == ["AAPL"]
 
 
 def test_consensus_excludes_non_equity_provenance_rows_before_counting():
     transactions = _transactions(("Alice", "Bob", "Carol"))
     transactions["ticker_origin"] = ["official", "non_equity", "official"]
 
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=1
-    )
+    prepared = prepare_consensus_purchases(transactions)
 
-    assert result.iloc[0]["num_buyers"] == 2
+    assert prepared["member"].tolist() == ["Alice", "Carol"]
 
 
 def test_consensus_excludes_option_instrument_rows_before_counting():
     transactions = _transactions(("Alice", "Option Buyer", "Carol"))
     transactions["instrument_type"] = ["stock", "call", "put"]
 
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=1
-    )
+    prepared = prepare_consensus_purchases(transactions)
 
-    assert result.iloc[0]["num_buyers"] == 1
+    assert prepared["member"].tolist() == ["Alice"]
 
 
 def test_consensus_private_safe_and_existing_fund_boundary():
@@ -514,10 +256,8 @@ def test_consensus_private_safe_and_existing_fund_boundary():
     transactions["asset_description"] = [
         "Apple (AAPL) [ST]", "Private security", "LLC Description: convertible SAFE", "Fund",
     ]
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=1
-    )
-    assert result.iloc[0]["num_buyers"] == 1
+    prepared = prepare_consensus_purchases(transactions)
+    assert prepared["member"].tolist() == ["Stock"]
 
 
 def test_consensus_rejects_misclassified_stock_option_from_raw_evidence():
@@ -530,58 +270,12 @@ def test_consensus_rejects_misclassified_stock_option_from_raw_evidence():
         "Apple Inc Common StockOption Type: PutStrike price:$145.00",
     ]
 
-    result = score_ticker_by_buyers(
-        "AAPL", transactions, as_of_date=pd.Timestamp("2024-05-20"), min_buyers=1
-    )
+    prepared = prepare_consensus_purchases(transactions)
 
-    assert result.iloc[0]["num_buyers"] == 1
-    assert result.iloc[0]["buyers"] == "STOCK BUYER"
+    assert prepared["member"].tolist() == ["Stock Buyer"]
 
 
-def test_consensus_excludes_future_disclosures_before_counting_buyers():
-    result = score_ticker_by_buyers(
-        "AAPL",
-        _transactions(
-            ("Alice", "Bob", "Carol"),
-            disclosure_dates=["2024-05-10", "2024-05-12", "2024-05-21"],
-        ),
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-
-    assert result.iloc[0]["num_buyers"] == 2
 
 
-@pytest.mark.parametrize(
-    ("requested_ticker", "stored_ticker"),
-    [("AAPL", "AAPL"), ("brk.b", "BRK.B"), ("BRK", "BRK.B"), ("FB", "FB")],
-)
-def test_consensus_accepts_valid_symbols_and_resolver_aliases(
-    requested_ticker, stored_ticker
-):
-    result = score_ticker_by_buyers(
-        requested_ticker,
-        _transactions(ticker=stored_ticker),
-        as_of_date=pd.Timestamp("2024-05-20"),
-        min_buyers=1,
-    )
-
-    assert result.iloc[0]["num_buyers"] == 3
 
 
-def test_removed_historical_scoring_parameters_are_absent_from_public_api():
-    parameters = inspect.signature(score_ticker_by_buyers).parameters
-    for removed in (
-        "signals_df",
-        "horizon",
-        "threshold",
-        "member_rankings",
-        "ticker_perf_signals",
-        "_ranking_dicts",
-        "scoring_mode",
-        "member_skills",
-        "uncertainty_penalty_lambda",
-        "solo_buyer_skill_threshold",
-        "solo_buyer_penalty",
-    ):
-        assert removed not in parameters

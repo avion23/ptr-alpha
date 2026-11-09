@@ -147,22 +147,14 @@ def add_returns(
     """Add Q1 and selected-window metadata to each episode.
 
     ``selections`` is loader-owned metadata keyed by episode index. It may select
-    a locally certified window or an evidenced terminal exit and provide only
-    that window's endpoint closes; it never changes the return calculation.
+    a locally certified window and provide only that window's endpoint
+    closes; it never changes the return calculation.
     """
     out = episodes.copy()
     selections = selections or {}
     windows = _windows(out["transaction_date"])
     results, entries, exits, selected_closes = [], [], [], []
-    terminal_flags, terminal_statuses, window_statuses, exclusion_reasons = [], [], [], []
-    (
-        terminal_kinds,
-        terminal_dates,
-        terminal_availability,
-        terminal_sources,
-        terminal_references,
-    ) = [], [], [], [], []
-    available_dates = []
+    window_statuses, exclusion_reasons = [], []
     for index, row in out.iterrows():
         selection = selections.get(index, {})
         scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
@@ -181,39 +173,16 @@ def add_returns(
         entries.append(entry)
         exits.append(exit_date)
         selected_closes.append(row_closes)
-        terminal = bool(selection.get("terminal", False))
-        terminal_flags.append(terminal)
-        evidence_available = pd.to_datetime(
-            selection.get("terminal_evidence_available_date"), errors="coerce"
-        )
-        if terminal:
-            available_dates.append(
-                max(exit_date, evidence_available)
-                if pd.notna(evidence_available)
-                else pd.NaT
-            )
-        else:
-            available_dates.append(exit_date)
-        terminal_statuses.append(
-            selection.get("terminal_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
-        )
         window_statuses.append(
             selection.get("window_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
         )
-        terminal_kinds.append(selection.get("terminal_kind"))
-        terminal_dates.append(selection.get("terminal_event_date"))
-        terminal_availability.append(
-            evidence_available if pd.notna(evidence_available) else pd.NaT
-        )
-        terminal_sources.append(selection.get("terminal_source"))
-        terminal_references.append(selection.get("terminal_reference"))
         exclusion_reasons.append(exclusion)
 
     out["q1"] = [value for value, _ in results]
     out["q1_status"] = [status.value for _, status in results]
     out["q1_entry_date"] = entries
     out["q1_exit"] = exits
-    out["q1_outcome_available_date"] = available_dates
+    out["q1_outcome_available_date"] = exits
     out["q1_entry_close"] = [
         math.nan
         if exclusion
@@ -238,14 +207,7 @@ def add_returns(
             out.itertuples(), exits, exclusion_reasons, selected_closes
         )
     ]
-    out["q1_terminal"] = terminal_flags
-    out["q1_terminal_status"] = terminal_statuses
     out["q1_window_status"] = window_statuses
-    out["q1_terminal_kind"] = terminal_kinds
-    out["q1_terminal_event_date"] = terminal_dates
-    out["q1_terminal_evidence_available_date"] = terminal_availability
-    out["q1_terminal_source"] = terminal_sources
-    out["q1_terminal_reference"] = terminal_references
     out["q1_exclusion_reason"] = exclusion_reasons
     return out
 

@@ -12,7 +12,6 @@ from uuid import uuid4
 import pandas as pd
 import typer
 
-from analyzer.member_ranking.buyer_scoring import CONSENSUS_LOOKBACK_DAYS
 from analyzer.persistence.database import Database, open_database as _open_database
 from analyzer.persistence.ownership import resolve_read_path
 from analyzer.download import HouseTransactionSource
@@ -31,6 +30,8 @@ from analyzer.house_refresh import (
 from analyzer.price_snapshot import create_snapshot, save_snapshot
 from analyzer.price_source import YFinancePriceSource
 from analyzer.settings import Settings
+
+_HEALTH_WINDOW_DAYS = 90
 
 app = typer.Typer(help="Congressional PTR disclosure analyzer", no_args_is_help=True)
 logger = logging.getLogger(__name__)
@@ -151,7 +152,7 @@ def health(
         None, help="Coverage cutoff date (YYYY-MM-DD; defaults to today)"
     ),
     window_days: int = typer.Option(
-        CONSENSUS_LOOKBACK_DAYS,
+        _HEALTH_WINDOW_DAYS,
         "--window-days",
         help="Candidate-window length used by the coverage metric",
     ),
@@ -891,9 +892,20 @@ def recommend(
         f"active sales {len(active_sales)} of {sale_funnel['episodes']} sale episodes "
         f"(sale rows excluded: {sale_funnel['excluded_by_reason']})"
     )
-    if not hyper["between_member_variance_detected"]:
-        print("tau^2 == 0: members cannot be told apart, every edge is 0; no ranking printed")
-        return
+    raw_ranking = not hyper["between_member_variance_detected"]
+    if raw_ranking:
+        print(
+            "WARNING: tau^2 == 0, members cannot be told apart; every posterior equals mu. "
+            "edge below is RAW: buyers' unit-weighted mean ybar - mu, no shrinkage; "
+            "edge_sd and p_above_mu carry no information"
+        )
+        pairs = active.drop_duplicates(["person_id", "ticker"]).join(
+            table[["n_units", "ybar"]], on="person_id", how="inner"
+        )
+        pairs["weighted"] = pairs["n_units"] * (pairs["ybar"] - hyper["mu"])
+        grouped = pairs.groupby("ticker")
+        signal["edge"] = (grouped["weighted"].sum() / grouped["n_units"].sum()).reindex(signal.index).fillna(0.0)
+        signal = signal.sort_values("edge", ascending=False)
     bought = (signal["n_scored"] + signal["n_unscored"]) > 0
     print(
         f"{int((~bought).sum())} stocks with only active sellers are not listed (nothing to buy; "

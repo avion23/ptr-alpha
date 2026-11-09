@@ -199,9 +199,9 @@ def test_unknown_j_stays_priced_and_sales_remain_signed_separate_episodes(monkey
         price_calls = []
         price_episodes = jurisdiction_data.price_episodes
 
-        def counted_price_episodes(db_arg, episodes, terminal_events=None):
-            price_calls.append((episodes.copy(), terminal_events))
-            return price_episodes(db_arg, episodes, terminal_events)
+        def counted_price_episodes(db_arg, episodes):
+            price_calls.append(episodes.copy())
+            return price_episodes(db_arg, episodes)
 
         monkeypatch.setattr(jurisdiction_data, "price_episodes", counted_price_episodes)
         priced, funnel = jurisdiction_data.load_read_only_jurisdiction_episodes(
@@ -210,9 +210,8 @@ def test_unknown_j_stays_priced_and_sales_remain_signed_separate_episodes(monkey
 
         assert len(priced) == 4
         assert len(price_calls) == 1
-        assert price_calls[0][1] is None
-        assert len(price_calls[0][0]) == 4
-        assert int(price_calls[0][0]["J"].isna().sum()) == 1
+        assert len(price_calls[0]) == 4
+        assert int(price_calls[0]["J"].isna().sum()) == 1
         assert funnel["source_rows"] == 7
         assert funnel["purchase_rows"] == 5
         assert funnel["sale_rows"] == 2

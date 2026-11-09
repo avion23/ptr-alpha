@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
 from pathlib import Path
 
 from analyzer.download import HouseFetchSummary
@@ -27,6 +26,7 @@ def acquire_house_archives(
     *,
     all_years: bool,
     refresh_metadata: bool,
+    current_year: int,
 ) -> DataResult[list[HouseFetchSummary]]:
     """Acquire every requested archive before parsing, retrying boundedly.
 
@@ -43,7 +43,7 @@ def acquire_house_archives(
             should_refresh_metadata = (
                 all_years
                 or refresh_metadata
-                or archive_year == date.today().year
+                or archive_year == current_year
             )
             try:
                 summary = transaction_source.fetch_and_cache_pdfs(
@@ -84,14 +84,13 @@ def parse_house_archives(
     data_dir: str | Path,
     *,
     force: bool,
-    gemini_workers: int = 0,
 ) -> list[int]:
     """Use one rolling window and one owner across every acquired archive."""
     from analyzer.ocr.coordinator import run_pipeline
 
     run_pipeline(data_dir, archive_years, database=transaction_source.db,
                  local_workers=transaction_source.parallel_workers,
-                 gemini_workers=gemini_workers, refresh_recipe=force)
+                 refresh_recipe=force)
     return [year for year in archive_years
             if (generation := transaction_source.db.get_latest_house_generation(year)) is None
             or transaction_source.db.get_unresolved_house_doc_ids(year, generation)]

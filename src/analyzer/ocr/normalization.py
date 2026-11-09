@@ -2,12 +2,10 @@
 
 from copy import deepcopy
 from decimal import Decimal
-import hashlib
-import json
 import math
 import re
 
-from analyzer.ocr.contracts import ExtractionLane, WorkEnvelope, ResultBundle
+from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelope, ResultBundle
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
@@ -432,38 +430,36 @@ def complete_page_evidence(evidence, page_count):
                for number, page in enumerate(pages, 1))
 
 
-def verified_empty_evidence(evidence):
-    """Require trusted absence proof; model-reported empty pages remain unknown.
-
-    Canonical evidence: page_count, page_outcomes[{page_number, outcome}], where
-    outcome is transactions/verified_nontransaction/unknown. Only trusted source
-    verification may set absence_verified=True, never a model's NO_TRANSACTIONS.
-    """
-    if not isinstance(evidence, dict):
-        return False
-    if evidence.get("absence_verified") is not True:
-        return False
-    count = evidence.get("page_count")
-    if type(count) is not int or not complete_page_evidence(evidence, count):
-        return False
-    return all(page["outcome"] == "verified_nontransaction" for page in evidence["page_outcomes"])
-
-
 def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
-    """Validated subset of a result: per-row failures drop the row, not the document.
+    """Validated subset of a result: a row with a finding drops only itself.
 
-    ``findings`` lists dropped rows by reason; ``document_findings`` (page
-    evidence, obsolete schema) reject the whole document.
+    ``findings`` lists dropped rows by reason. ``document_findings`` is set
+    only when the whole read is unusable: its page evidence does not cover the
+    bound artifact. ``status`` is ``candidate`` with at least one admitted row,
+    ``verified_empty`` for a complete read that reports no transactions (one
+    reader per filing), else ``needs_review`` or the result's own failed outcome.
     """
     if work != result.work:
         raise ValueError("result work identity does not match admission work")
     member = result.evidence.get("member", work.member)
-    rows, findings = normalize_rows(work.doc_id, member, result.rows, work.filing_date,
-                                    work.member, work.artifact_sha256)
-    document_findings = {}
     from analyzer.ocr.common import member_reading_disagrees
     member_disagreement = (dict(member_read=member, filing_index_member=work.member)
                            if member_reading_disagrees(member, work.member) else None)
+    raw_rows = result.rows
+    rows, findings = normalize_rows(work.doc_id, member, raw_rows, work.filing_date,
+                                    work.member, work.artifact_sha256)
+    if work.lane != ExtractionLane.LOCAL:
+        # Schema 4 carries the source cells each typed field is checked against;
+        # a row without them cannot be checked and is not admitted.
+        checked = []
+        for row in rows:
+            if isinstance(raw_rows[row["source_occurrence"] - 1].get("raw_cells"), dict):
+                checked.append(row)
+            else:
+                findings.setdefault("missing_raw_cells", []).append(
+                    {"source_occurrence": row["source_occurrence"]})
+        rows = checked
+    document_findings = {}
     if not complete_page_evidence(result.evidence, work.page_count):
         document_findings["invalid_page_evidence"] = 1
     else:
@@ -477,21 +473,17 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
                 continue
             admitted.append(row)
         rows = admitted
-    schema = result.evidence.get("output_schema_version")
-    legacy = type(schema) is not int or schema != 4 or any("raw_cells" not in row for row in result.rows)
-    status = result.outcome.value
-    if work.lane != ExtractionLane.LOCAL and legacy and status in {"candidate", "verified_empty"}:
-        document_findings["obsolete_output_schema"] = len(result.rows) or 1
-    if status not in {"candidate", "verified_empty", "needs_review", "blocked"}:
-        status = "blocked"
-    if document_findings or (result.rows and not rows):
-        status = "needs_review"
-    if not result.rows and status in {"candidate", "verified_empty"}:
-        status = "verified_empty" if verified_empty_evidence(result.evidence) and result.evidence.get("page_count") == work.page_count else "needs_review"
-    if result.rows and status == "verified_empty":
-        status = "needs_review"
-    digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(result.rows), member_disagreement=member_disagreement,
-                raw_rows=deepcopy(result.rows), findings=findings, document_findings=document_findings,
-                page_outcomes=deepcopy(result.evidence.get("page_outcomes", [])),
-                status=status, rowset_sha256=digest, legacy_limited=legacy)
+    match result.outcome:
+        case ExtractionOutcome.CANDIDATE | ExtractionOutcome.VERIFIED_EMPTY:
+            if document_findings:
+                status = "needs_review"
+            elif raw_rows:
+                admissible = rows and result.outcome is ExtractionOutcome.CANDIDATE
+                status = "candidate" if admissible else "needs_review"
+            else:
+                status = "verified_empty"
+        case ExtractionOutcome.NEEDS_REVIEW | ExtractionOutcome.RETRY_WAIT | ExtractionOutcome.BLOCKED:
+            status = result.outcome.value
+    return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(raw_rows),
+                member_disagreement=member_disagreement, findings=findings,
+                document_findings=document_findings, status=status)

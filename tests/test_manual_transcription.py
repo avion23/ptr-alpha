@@ -14,7 +14,7 @@ from analyzer.ocr.manual import (
     manual_extraction_recipe,
     prepare_manual_result,
 )
-from analyzer.ocr.normalization import normalize_candidate, verified_empty_evidence
+from analyzer.ocr.normalization import normalize_candidate
 from analyzer.persistence.database import Database
 from analyzer.persistence.work_repository import WorkRepository
 
@@ -165,7 +165,7 @@ def test_saved_reader_identity_does_not_change_when_admission_rules_change(monke
     assert manual_extraction_recipe(MODEL, READER, PROMPT_SHA256) == original
 
 
-def test_zero_rows_are_review_not_verified_empty_and_invalid_schema_has_no_fallback(
+def test_complete_empty_read_is_verified_empty_and_invalid_schema_has_no_fallback(
     tmp_path,
 ):
     with ParentDatabase() as db:
@@ -173,10 +173,9 @@ def test_zero_rows_are_review_not_verified_empty_and_invalid_schema_has_no_fallb
         empty = _prepared(work, artifact_hash, [])
         candidate = normalize_candidate(work, empty)
 
-        assert candidate["status"] == "needs_review"
-        assert "absence is unverified" in empty.detail
-        assert not verified_empty_evidence(empty.evidence)
-        assert empty.evidence["page_outcomes"][0]["outcome"] == "unknown"
+        # One reader per filing: a complete read without rows resolves it.
+        assert candidate["status"] == "verified_empty"
+        assert candidate["rows"] == [] and candidate["document_findings"] == {}
         with pytest.raises(ValueError, match="schema 4"):
             prepare_manual_result(
                 work,
@@ -230,7 +229,7 @@ def test_changed_current_artifact_binding_is_refused_before_publication(
 def test_manual_model_attribution_and_same_saved_reading_are_idempotent(
     tmp_path, monkeypatch
 ):
-    from analyzer import vision_engines
+    from analyzer.ocr import glm
     from analyzer.ocr import common, workers
 
     with ParentDatabase() as db:
@@ -240,7 +239,7 @@ def test_manual_model_attribution_and_same_saved_reading_are_idempotent(
             pytest.fail("manual intake called a provider API")
 
         monkeypatch.setattr(common, "call_gemini", no_provider)
-        monkeypatch.setattr(vision_engines, "read_document_with_engine_b", no_provider)
+        monkeypatch.setattr(glm, "read_pages", no_provider)
         result = _prepared(work, artifact_hash)
         calls = {"publish": 0, "ingest": 0}
         real_publish = workers._publish
@@ -276,7 +275,7 @@ def test_manual_model_attribution_and_same_saved_reading_are_idempotent(
 def test_manual_result_uses_current_parent_writer_admission_and_model_provenance(
     tmp_path, monkeypatch
 ):
-    from analyzer import vision_engines
+    from analyzer.ocr import glm
     from analyzer.ocr import common
     from analyzer.ocr.workers import _publish, load_result
 
@@ -284,7 +283,7 @@ def test_manual_result_uses_current_parent_writer_admission_and_model_provenance
         pytest.fail("manual intake called a provider API")
 
     monkeypatch.setattr(common, "call_gemini", no_provider)
-    monkeypatch.setattr(vision_engines, "read_document_with_engine_b", no_provider)
+    monkeypatch.setattr(glm, "read_pages", no_provider)
     snapshot_calls = []
     monkeypatch.setattr(
         Database,

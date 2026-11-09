@@ -1384,11 +1384,9 @@ def test_schema4_preserves_repeated_lots_exact_amount_and_raw_columns(tmp_path):
     before = result.to_dict()
     normalized = normalize_candidate(work, result)
     assert normalized["status"] == "candidate"
-    assert not normalized["legacy_limited"]
     assert [item["source_occurrence"] for item in normalized["rows"]] == [1, 2]
     assert [item["owner_code"] for item in normalized["rows"]] == ["SP", "SP"]
     assert [item["amount_exact"] for item in normalized["rows"]] == ["12345.67"] * 2
-    assert normalized["raw_rows"] == parsed.transactions
     assert result.to_dict() == before
     legacy = gemini_ocr_common.parse_gemini_output(
         "MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nApple (AAPL) | Purchase | 01/15/25 | N/A | A"
@@ -1421,7 +1419,6 @@ def test_explicit_raw_notification_date_with_typed_null_requires_review(tmp_path
         "occurrence": 1, "field": "notification_date", "source_key": raw_heading,
         "reason": "typed_omission",
     }]
-    assert normalized["raw_rows"] == [row]
     # A contradicting row is dropped, never silently repaired.
     assert normalized["rows"] == []
     assert result.to_dict() == before
@@ -1446,7 +1443,6 @@ def test_typed_sale_conflicting_with_raw_purchase_checkbox_requires_review(tmp_p
         "reason": "typed_source_mismatch",
     }]
     assert normalized["rows"] == []
-    assert normalized["raw_rows"] == [row]
     assert result.to_dict() == before
 
 

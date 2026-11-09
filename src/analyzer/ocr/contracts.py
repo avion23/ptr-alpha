@@ -25,6 +25,38 @@ class ExtractionOutcome(str, Enum):
     BLOCKED = "blocked"
 
 
+class FailureKind(str, Enum):
+    """Why an extraction attempt produced no reading (``evidence["failure_kind"]``)."""
+
+    RATE_LIMITED = "rate_limited"      # provider quota or rate limit
+    TRANSIENT_IO = "transient_io"      # transport, timeout, 5xx, local I/O or subprocess
+    PROVIDER_ERROR = "provider_error"  # credentials, configuration or rejected request
+    PARSE_ERROR = "parse_error"        # output arrived but is not a valid reading
+    WRONG_DOCUMENT = "wrong_document"  # artifact or recipe is not the one the work binds
+    UNEXPECTED = "unexpected"          # unclassified exception; the type is in the evidence
+
+
+RETRY_SECONDS = 60.0
+
+
+def failure_outcome(kind: FailureKind) -> ExtractionOutcome:
+    """Queue disposition of a failed attempt.
+
+    Rate limits and transient I/O wait and are attempted again. Provider,
+    parse and unexpected failures need a changed endpoint, recipe or reader:
+    they stay requeueable in needs_review. Only a broken binding is permanent,
+    because no later attempt of the same task can read the right bytes.
+    """
+    match kind:
+        case FailureKind.RATE_LIMITED | FailureKind.TRANSIENT_IO:
+            return ExtractionOutcome.RETRY_WAIT
+        case FailureKind.PROVIDER_ERROR | FailureKind.PARSE_ERROR | FailureKind.UNEXPECTED:
+            return ExtractionOutcome.NEEDS_REVIEW
+        case FailureKind.WRONG_DOCUMENT:
+            return ExtractionOutcome.BLOCKED
+    raise AssertionError(f"unhandled failure kind: {kind!r}")
+
+
 def _text(name: str, value: object) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonempty string")

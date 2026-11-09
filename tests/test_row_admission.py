@@ -73,12 +73,53 @@ def test_a_bad_row_never_blocks_its_siblings(env):
     assert candidate["raw_row_count"] == 3
 
 
-@pytest.mark.parametrize("evidence", [{"page_outcomes": []}, {"output_schema_version": 3}])
-def test_document_level_defects_reject_every_row(env, evidence):
+def test_only_an_unusable_read_rejects_every_row(env):
     db, root = env
     work = register(db, root, "d1")
-    candidate = normalize_candidate(work, bundle(work, [row(), row()], **evidence))
+    candidate = normalize_candidate(work, bundle(work, [row(), row()], page_outcomes=[]))
     assert candidate["status"] == "needs_review" and candidate["document_findings"]
+
+
+def test_a_row_without_source_cells_drops_only_itself(env):
+    db, root = env
+    work = register(db, root, "d1")
+    unchecked = {key: value for key, value in row().items() if key != "raw_cells"}
+    result = bundle(work, [row()])
+    result = ResultBundle(work, result.outcome, [*result.rows, unchecked], result.raw_response, result.evidence)
+    candidate = normalize_candidate(work, result)
+    assert candidate["status"] == "candidate" and candidate["document_findings"] == {}
+    assert [r["source_occurrence"] for r in candidate["rows"]] == [1]
+    assert candidate["findings"] == {"missing_raw_cells": [{"source_occurrence": 2}]}
+
+
+def test_a_row_that_cannot_be_projected_drops_only_itself(env, monkeypatch):
+    from analyzer.ocr import ingestion
+
+    db, root = env
+    work = register(db, root, "d1")
+    real = ingestion.validate_ticker_provenance
+
+    def reject_tesla(projected):
+        if "Tesla" in projected["asset_description"]:
+            raise ValueError("synthetic projection defect")
+        real(projected)
+
+    monkeypatch.setattr(ingestion, "validate_ticker_provenance", reject_tesla)
+    assert ingest(db, bundle(work, [row(), row(asset="Tesla (TSLA)")]), root) == "accepted"
+    assert db.conn.execute("SELECT source_row_id FROM transactions").fetchall() == [("d1:page:1:row:1",)]
+    assert ingest(db, bundle(register(db, root, "d2"), [row(asset="Tesla (TSLA)")]), root) == "needs_review"
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE status='needs_review'").fetchone()
+    assert "no row passed validation (0 of 1)" in detail and "invalid_projection" in detail
+
+
+def test_one_complete_read_without_rows_resolves_the_filing_as_empty(env):
+    db, root = env
+    work = register(db, root, "d1")
+    empty = ResultBundle(work, ExtractionOutcome.CANDIDATE, [], "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS\n", {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
+        "page_outcomes": [{"page_number": 1, "outcome": "unknown", "basis": "model_reported_no_transactions"}]})
+    assert ingest(db, empty, root) == "verified_empty"
+    assert db.conn.execute("SELECT status, transaction_count FROM pdf_parse_runs WHERE doc_id='d1'").fetchall() == [("no_txs", 0)]
 
 
 def test_zero_admitted_rows_stay_needs_review_with_a_specific_reason(env):
@@ -97,7 +138,7 @@ def test_source_row_id_is_the_original_position(env):
     for rows in ([row(), row(asset="Microsoft (MSFT)"), row(asset="Tesla (TSLA)")],
                  [row(), BAD, row(asset="Tesla (TSLA)")]):
         candidate = normalize_candidate(work, bundle(work, rows))
-        ids.append([r["source_row_id"] for r in final_ocr_projection(work, candidate["rows"])])
+        ids.append([r["source_row_id"] for r in final_ocr_projection(work, candidate["rows"])[1]])
     assert ids[0] == ["d1:page:1:row:1", "d1:page:1:row:2", "d1:page:1:row:3"]
     assert ids[1] == [ids[0][0], ids[0][2]]
 
@@ -189,7 +230,7 @@ def test_a_stored_verified_empty_result_never_deletes_a_canonical_documents_rows
     assert ingest(db, bundle(first, [row(), row(asset="Microsoft (MSFT)")]), root) == "accepted"
     sibling = register(db, root, "canon", ExtractionLane.GLM, new_document=False)
     empty = ResultBundle(sibling, ExtractionOutcome.VERIFIED_EMPTY, [], None, {
-        "artifact_verified": True, "output_schema_version": 4, "page_count": 1, "absence_verified": True,
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
         "page_outcomes": [{"page_number": 1, "outcome": "verified_nontransaction"}]})
     publish(empty, root)
     before = db.conn.execute(CANON, ["canon"]).fetchall()
@@ -203,7 +244,7 @@ def test_a_stored_result_never_duplicates_a_canonical_house_pdf_document(env):
     db, root = env
     work = register(db, root, "local")
     candidate = normalize_candidate(work, bundle(work, [row()]))
-    local = {**final_ocr_projection(work, candidate["rows"])[0], "source": "house_pdf", "source_row_id": "local:r1"}
+    local = {**final_ocr_projection(work, candidate["rows"])[1][0], "source": "house_pdf", "source_row_id": "local:r1"}
     db.upsert_transactions(pd.DataFrame([local]), source="house_pdf")
     db.parse_runs.upsert(doc_id="local", year=2025, parser_version="pdftotext", status="success",
                          engines_attempted="pdftotext", raw_row_count=1, transaction_count=1,
@@ -326,3 +367,63 @@ def test_a_failed_read_is_not_retried_without_being_named(env, monkeypatch):
     monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
     coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
     assert not dispatched
+
+
+def test_an_empty_read_never_hides_rows_another_stored_read_reported(env):
+    db, root = env
+    first = register(db, root, "d1")
+    assert ingest(db, bundle(first, [BAD, BAD]), root) == "needs_review"
+    second = register(db, root, "d1", ExtractionLane.GLM, new_document=False)
+    empty = ResultBundle(second, ExtractionOutcome.CANDIDATE, [], "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS\n", {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
+        "page_outcomes": [{"page_number": 1, "outcome": "unknown"}]})
+    assert ingest(db, empty, root) == "needs_review"
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [second.task_id]).fetchone()
+    assert detail == "empty read conflicts with a stored read reporting 2 rows"
+    assert db.conn.execute("SELECT COUNT(*) FROM pdf_parse_runs WHERE doc_id='d1' AND status='no_txs'").fetchone() == (0,)
+
+
+def _unread_scope(db, root, documents):
+    for number in range(documents):
+        doc_id = f"d{number}"
+        pdf = make_text_pdf(root / f"2025/pdfs/{doc_id}.pdf", ["HOUSE PERIODIC TRANSACTION REPORT", f"Document {doc_id}"])
+        db.conn.execute("INSERT INTO house_generation_metadata (archive_year,generation_id,doc_id,first_name,last_name,filing_date,filing_type) VALUES (2025,'g',?,'Jane','Doe','2025-01-20','P')", [doc_id])
+        db.conn.execute("INSERT INTO house_pdf_artifacts (archive_year,generation_id,doc_id,artifact_sha256) VALUES (2025,'g',?,?)",
+                        [doc_id, hashlib.sha256(pdf.read_bytes()).hexdigest()])
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=?, ptr_count=?", [documents, documents])
+
+
+def _failing_provider(monkeypatch, body, retry_after):
+    attempts = []
+
+    def provider_down(work, spool):
+        attempts.append(work.doc_id)
+        failed = ResultBundle(work, ExtractionOutcome.RETRY_WAIT, [], None, {
+            "artifact_verified": True, "page_count": work.page_count, "provider_responses": [body]},
+            "rate_limited: provider extraction failed (quota)", retry_after)
+        return workers._publish(failed, spool)
+
+    monkeypatch.setattr(workers, "extract_document", provider_down)
+    return attempts
+
+
+def test_a_lane_that_keeps_failing_is_stopped_for_the_run(env, monkeypatch):
+    db, root = env
+    _unread_scope(db, root, 4)
+    attempts = _failing_provider(monkeypatch, "connection reset", 0.01)
+    summary = coordinator.run_pipeline(root, [2025], database=db, local_workers=0, gemini_workers=1)
+    # Three failures in a row stop the lane; a lane still backing off with nothing else running ends the run sooner.
+    assert 1 <= len(attempts) <= 3
+    assert summary.get("unavailable_lanes") == (["gemini"] if len(attempts) == 3 else None)
+    states = dict(db.conn.execute("SELECT status, COUNT(*) FROM extraction_work GROUP BY 1").fetchall())
+    assert not {"blocked", "running"} & set(states)  # everything stays attemptable
+
+
+def test_a_rate_limited_document_is_attempted_three_times_per_run_then_left_requeueable(env, monkeypatch):
+    db, root = env
+    _unread_scope(db, root, 1)
+    attempts = _failing_provider(monkeypatch, '{"error": {"code": "1302", "message": "Rate limit reached"}}', 0.5)
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
+    assert attempts == ["d0"] * 3
+    assert db.conn.execute("SELECT status, detail FROM extraction_work").fetchall() == [
+        ("needs_review", "rate_limited: provider extraction failed (quota); 3 attempts this run")]

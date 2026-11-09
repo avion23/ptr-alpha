@@ -21,7 +21,6 @@ import requests_cache
 
 from analyzer.persistence.database import Database
 from analyzer.exceptions import DataSourceError, ParsingError
-from analyzer.interfaces import TransactionSource
 from analyzer.settings import Settings
 from analyzer.models import DownloadResult, DownloadStatus, FilingType
 from analyzer.parsing import (
@@ -139,7 +138,7 @@ class HousePdfAcquisition:
 # ── HouseTransactionSource: House disclosure download + parse driver ──
 
 
-class HouseTransactionSource(TransactionSource):
+class HouseTransactionSource:
     def __init__(
         self, settings: Settings, read_only: bool = False, db: Database | None = None
     ):
@@ -171,13 +170,6 @@ class HouseTransactionSource(TransactionSource):
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.close()
         return False
-
-    def get_transactions(self, year: int) -> pd.DataFrame:
-        """Read cached official House PDF/OCR rows; an empty cache is empty."""
-        df = self.db.get_transactions(year, sources=("house_pdf", "gemini_ocr"))
-
-        logger.info(f"Loaded {len(df)} cached transactions for {year}")
-        return df
 
     def fetch_metadata(self, archive_year: int, refresh: bool = False) -> pd.DataFrame:
         if not refresh and self.db.metadata_exists(archive_year):
@@ -712,34 +704,6 @@ class HouseTransactionSource(TransactionSource):
 
         run_pipeline(self.data_dir, [year], local_workers=self.parallel_workers,
                      refresh_recipe=force, database=self.db)
-
-    def _save_failed_parse_runs(
-        self,
-        year: int,
-        failed_results: list[tuple[Path, list[dict], list[str]]],
-        ingestion_generation: str,
-    ) -> None:
-        """Record failed documents without replacing their transaction rows.
-
-        A failure is useful audit telemetry, but it is not a reason to delete
-        rows from the last successful parse of the same artifact.  The parse
-        run repository therefore keeps an existing terminal run for that
-        identity when this method retries a document.
-        """
-        for pdf_path, _transactions, engines_attempted in failed_results:
-            detail = engine_error_detail(engines_attempted) or "parse failed"
-            self.db.upsert_parse_run(
-                doc_id=pdf_path.stem,
-                year=year,
-                parser_version=PARSE_VERSION,
-                status="error",
-                engines_attempted=",".join(engines_attempted),
-                raw_row_count=0,
-                transaction_count=0,
-                error_message=detail,
-                artifact_sha256=validated_pdf_sha256(pdf_path),
-                ingestion_generation=ingestion_generation,
-            )
 
     def _save_parse_results(
         self,

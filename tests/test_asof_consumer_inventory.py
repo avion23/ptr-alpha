@@ -73,7 +73,6 @@ EXEMPT = {
     "src/analyzer/persistence/database.py:Database.mark_house_generation_parse_complete": 2,  # Ingestion reconciliation.
     "src/analyzer/persistence/database.py:Database.promote_house_archive": 3,  # Current generation promotion.
     "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 7,  # Persistence/history maintenance.
-    "src/analyzer/download.py:HouseTransactionSource.get_transactions": 1,  # Caller-owned source forwarding.
     "src/analyzer/download.py:preserve_existing_fields": 1,  # Reparse repair preserves existing fields.
     "src/analyzer/freshness.py:house_ingestion_freshness": 1,  # Monitoring aggregate: newest House disclosure date, not decision selection.
     "src/analyzer/house_refresh.py:complete_house_refresh": 1,  # Refresh reporting and generation finalization, not decision selection.
@@ -81,7 +80,6 @@ EXEMPT = {
     "src/analyzer/persistence/parse_run_repository.py:ParseRunRepository.upsert": 1,  # Ingestion timestamp provenance.
     "src/analyzer/persistence/price_repository.py:PriceRepository.get_entry_prices": 2,  # Caller-owned repository loader.
     "src/analyzer/row_history.py:accept_corrections": 2,  # Acceptance-history maintenance itself.
-    "src/analyzer/senate_efd.py:SenateEFDSource.get_transactions": 1,  # Caller-owned source forwarding.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.count_for_docs": 1,  # Current document audit.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.delete_for_doc": 2,  # Persistence/history maintenance.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.exists": 1,  # Current ingestion cache check.

@@ -35,7 +35,6 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 from analyzer.persistence.database import Database
-from analyzer.interfaces import TransactionSource
 from analyzer.member_names import chamber_scoped_member_key, canonical_member_key
 from analyzer.models import Chamber, ReportOutcome, TickerOrigin
 from analyzer.parsing.cells import (
@@ -220,7 +219,7 @@ class SenateEFDBlockedError(SenateEFDError):
     """Raised when efdsearch blocks the client or the backend fails."""
 
 
-class SenateEFDSource(TransactionSource):
+class SenateEFDSource:
     """Scrapes official Senate PTR filings from efdsearch.senate.gov."""
 
     def __init__(
@@ -257,12 +256,6 @@ class SenateEFDSource(TransactionSource):
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.close()
         return False
-
-    def get_transactions(self, year: int) -> pd.DataFrame:
-        """Read cached official Senate eFD rows; an empty cache is empty."""
-        df = self.db.get_transactions(year, source="senate_efd")
-        logger.info("Loaded %d cached Senate eFD transactions for %d", len(df), year)
-        return df
 
     def _request_with_retry(
         self,

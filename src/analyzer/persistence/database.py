@@ -1061,9 +1061,6 @@ class Database:
     def metadata_exists(self, archive_year: int) -> bool:
         return self.metadata.exists(archive_year)
 
-    def clear_metadata(self, archive_year: int) -> None:
-        self.metadata.clear(archive_year)
-
     def replace_metadata(self, archive_year: int, df: pd.DataFrame) -> None:
         self.metadata.replace_archive(archive_year, df)
 
@@ -1152,45 +1149,6 @@ class Database:
             [archive_year, generation_id],
         ).fetchall()
         return [str(row[0]) for row in rows]
-
-    def mark_house_doc_invalid(
-        self,
-        doc_id: str,
-        archive_year: int,
-        generation_id: str,
-        reason: str,
-    ) -> None:
-        """Terminally retire a human-reviewed, unfixable filing.
-
-        For PTRs whose extracted rows are impossible as stated (filer date
-        errors confirmed against the scan): no future parse or OCR run can
-        fix them, so they resolve as 'invalid' instead of blocking their
-        generation forever. No rows are inserted; the reason is recorded.
-        """
-        artifact = self.conn.execute(
-            """
-            SELECT artifact_sha256 FROM house_pdf_artifacts
-            WHERE archive_year = ? AND generation_id = ? AND doc_id = ?
-            """,
-            [archive_year, generation_id, str(doc_id)],
-        ).fetchone()
-        self.conn.execute(
-            """
-            INSERT INTO pdf_parse_runs (
-                doc_id, year, parser_version, status, engines_attempted,
-                raw_row_count, transaction_count, error_message,
-                artifact_sha256, ingestion_generation
-            ) VALUES (?, ?, 'manual-review', 'invalid', 'human', 0, 0, ?,
-                      ?, ?)
-            """,
-            [
-                str(doc_id),
-                archive_year,
-                reason,
-                artifact[0] if artifact else None,
-                generation_id,
-            ],
-        )
 
     def mark_house_generation_parse_complete(
         self,
@@ -1754,9 +1712,6 @@ class Database:
     ) -> pd.DataFrame:
         return self.transactions.get_by_year(year, source=source, sources=sources)
 
-    def get_house_transactions(self, year: int) -> pd.DataFrame:
-        return self.transactions.get_house_by_year(year)
-
     def get_transactions_by_date_range(
         self,
         start_date: date,
@@ -1777,18 +1732,6 @@ class Database:
 
     def count_transactions_for_docs(self, doc_ids: list[str]) -> dict[str, int]:
         return self.transactions.count_for_docs(doc_ids)
-
-    def transactions_exist(
-        self,
-        year: int,
-        *,
-        source: str | None = None,
-        sources: tuple[str, ...] | None = None,
-    ) -> bool:
-        return self.transactions.exists(year, source=source, sources=sources)
-
-    def house_transactions_exist(self, year: int) -> bool:
-        return self.transactions.house_exists(year)
 
     def upsert_prices(self, df: pd.DataFrame) -> None:
         self.prices.upsert(df)
@@ -1852,16 +1795,6 @@ class Database:
         reports_df: pd.DataFrame,
     ) -> None:
         self.source_reports.replace_generation(generation, source, chamber, reports_df)
-
-    def get_source_reports(
-        self, generation: str, source: str, chamber: str
-    ) -> pd.DataFrame:
-        return self.source_reports.get(generation, source, chamber)
-
-    def get_source_report_reconciliation(
-        self, generation: str, source: str, chamber: str
-    ) -> dict[str, int]:
-        return self.source_reports.reconcile(generation, source, chamber)
 
     def persist_source_refresh(
         self,

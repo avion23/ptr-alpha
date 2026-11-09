@@ -384,11 +384,6 @@ class TransactionRepository:
         ).fetchdf()
         return normalize_frame(result, deduplicate=True)
 
-    def get_house_by_year(self, year: int) -> pd.DataFrame:
-        return self.get_by_year(
-            year, sources=("house_pdf", "gemini_ocr")
-        )
-
     def get_by_date_range(
         self,
         start_date: date,
@@ -711,35 +706,3 @@ class TransactionRepository:
         query = f"SELECT doc_id, COUNT(*) FROM canonical_transactions WHERE doc_id IN ({placeholders}) GROUP BY doc_id"  # nosec B608
         rows = self.conn.execute(query, doc_ids).fetchall()
         return {doc_id: count for doc_id, count in rows}
-
-    def house_exists(self, year: int) -> bool:
-        count = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM canonical_transactions
-            WHERE EXTRACT(YEAR FROM disclosure_date) = ?
-              AND source IN ('house_pdf', 'gemini_ocr')
-            """,
-            [year],
-        ).fetchone()[0]
-        return count > 0
-
-    def exists(
-        self,
-        year: int,
-        *,
-        source: str | None = None,
-        sources: tuple[str, ...] | None = None,
-    ) -> bool:
-        source_clause, source_params = self._source_filter(
-            source=source, sources=sources
-        )
-        # Only the internal source filter is interpolated; values remain bound.
-        row = self.conn.execute(
-            f"""
-
-            SELECT COUNT(*) FROM canonical_transactions
-            WHERE EXTRACT(YEAR FROM disclosure_date) = ? {source_clause}
-            """,  # nosec B608
-            [year, *source_params],
-        ).fetchone()
-        return row[0] > 0

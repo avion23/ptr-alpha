@@ -78,7 +78,6 @@ EXEMPT = {
     "src/analyzer/persistence/database.py:Database._init_canonical_transactions_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/database.py:Database._init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.
-    "src/analyzer/persistence/database.py:Database.get_house_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_by_date_range": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_for_doc": 1,  # Current document inspection.
@@ -97,13 +96,10 @@ EXEMPT = {
     "src/analyzer/senate_efd.py:SenateEFDSource.get_transactions": 1,  # Caller-owned source forwarding.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.count_for_docs": 1,  # Current document audit.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.delete_for_doc": 2,  # Persistence/history maintenance.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.exists": 1,  # Current ingestion cache check.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_date_range": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_year": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_for_doc": 1,  # Current document inspection.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_house_by_year": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_skill_history": 1,  # Caller-owned skill loader.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.house_exists": 1,  # Current ingestion cache check.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.merge_source_refresh": 3,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.upsert": 4,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:drop_already_stored": 1,  # Ingestion deduplication.

@@ -98,7 +98,7 @@ Q1 is used to estimate and test member informedness. Q2 is a separate measure of
 ### What remains heuristic research
 
 - the normal-normal member hierarchy, winsorisation, and stock-signal assumptions;
-- validation sensitivity results and legacy disclosure-start labels.
+- validation sensitivity results.
 
 These are modeling assumptions and research choices, not laws of the data-generating process.
 

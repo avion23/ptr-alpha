@@ -75,13 +75,13 @@ EXEMPT = {
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "scripts/reparse_all.py:_persisted_house_generation_counts": 1,  # Ingestion reconciliation.
-    "src/analyzer/persistence/database.py:Database._init_canonical_transactions_view": 4,  # Scope implementation itself.
+    "src/analyzer/persistence/canonical_view.py:create_canonical_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/database.py:Database._init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_by_date_range": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_for_doc": 1,  # Current document inspection.
-    "src/analyzer/persistence/database.py:Database.get_unresolved_house_doc_ids": 1,  # Current ingestion work queue.
+    "src/analyzer/persistence/canonical_view.py:terminal_run_exists": 1,  # Shared acceptance predicate of the view and the readiness check.
     "src/analyzer/persistence/database.py:Database.mark_house_generation_parse_complete": 2,  # Ingestion reconciliation.
     "src/analyzer/persistence/database.py:Database.promote_house_archive": 3,  # Current generation promotion.
     "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 7,  # Persistence/history maintenance.

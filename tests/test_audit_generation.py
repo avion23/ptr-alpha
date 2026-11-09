@@ -513,7 +513,7 @@ def test_staged_verify_preserves_check_count_and_output(tmp_path, monkeypatch, c
         },
     }
     rebuild_staged._save_manifest(staging, manifest)
-    monkeypatch.setattr(rebuild_staged, "REQUIRED_HOUSE_YEARS", (2025, 2026))
+    monkeypatch.setattr(rebuild_staged, "required_house_years", lambda today: (2025, 2026))
 
     rebuild_staged.verify(SimpleNamespace(staging=str(staging)))
 

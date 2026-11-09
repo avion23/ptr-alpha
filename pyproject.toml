@@ -26,7 +26,6 @@ dependencies = [
     "duckdb>=0.9",
     "curl_cffi>=0.7",
     "beautifulsoup4>=4.12",
-    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]
@@ -45,7 +44,7 @@ where = ["src"]
 include = ["analyzer*"]
 
 [tool.setuptools.package-data]
-analyzer = ["resources/*.json", "resources/jurisdiction/*.csv.gz", "resources/jurisdiction/*.json"]
+analyzer = ["resources/*.json"]
 
 [tool.ruff.lint.per-file-ignores]
 # E402: standalone scripts bootstrap checkout paths only for entrypoint runs;

@@ -22,8 +22,6 @@ from datetime import date
 
 import pandas as pd
 
-from analyzer.canonical_scope import canonical_decision
-from analyzer.member_ranking.buyer_scoring import CONSENSUS_LOOKBACK_DAYS
 from analyzer.models import SourceCoverageState
 from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_session
 
@@ -61,11 +59,10 @@ def _as_date(value) -> date | None:
 
 
 def price_freshness(
-    conn, today: date | None = None, max_lag: int = MAX_PRICE_LAG_SESSIONS
+    conn, today: date, max_lag: int = MAX_PRICE_LAG_SESSIONS
 ) -> FreshnessCheck:
     """Canonical prices must be within ``max_lag`` sessions of the last
     completed NYSE session (weekly refresh cadence tolerates one miss)."""
-    today = today or date.today()
     expected = previous_nyse_session(today - pd.Timedelta(days=1)).date()
     max_price = _as_date(conn.execute("SELECT MAX(date) FROM prices").fetchone()[0])
     if max_price is None:
@@ -97,7 +94,7 @@ def dividends_populated(conn) -> FreshnessCheck:
 
 def house_ingestion_freshness(
     conn,
-    today: date | None = None,
+    today: date,
     max_age_days: int = HOUSE_INGESTION_MAX_AGE_DAYS,
 ) -> FreshnessCheck:
     """House ingestion (house_pdf / gemini_ocr rows) vs the last completed
@@ -105,7 +102,6 @@ def house_ingestion_freshness(
     refresh runs weekly, so ``max_age_days`` calendar days of silence means
     House acquisition/OCR stopped (review finding 12)."""
     name = "house.ingestion.freshness"
-    today = today or date.today()
     expected = previous_nyse_session(today - pd.Timedelta(days=1)).date()
     newest = _as_date(
         conn.execute(
@@ -131,54 +127,38 @@ def house_ingestion_freshness(
     )
 
 
-def end_to_end_checks(
-    conn,
-    today: date | None = None,
-) -> list[FreshnessCheck]:
-    """The full end-product surface; never raises, failures are data."""
-    today = today or date.today()
+def _guard(name: str, run) -> FreshnessCheck:
+    try:
+        return run()
+    except Exception as exc:  # a broken check must stay a visible row
+        return FreshnessCheck.unknown(
+            name, f"unavailable: {type(exc).__name__}: {exc}"
+        )
 
-    def guard(name: str, run) -> FreshnessCheck:
-        try:
-            return run()
-        except Exception as exc:  # a broken check must stay a visible row
-            return FreshnessCheck.unknown(
-                name, f"unavailable: {type(exc).__name__}: {exc}"
-            )
+
+def end_to_end_checks(conn, today: date) -> list[FreshnessCheck]:
+    """The full end-product surface; never raises, failures are data."""
 
     return [
-        guard("prices.freshness", lambda: price_freshness(conn, today)),
-        guard("dividends.populated", lambda: dividends_populated(conn)),
+        _guard("prices.freshness", lambda: price_freshness(conn, today)),
+        _guard("dividends.populated", lambda: dividends_populated(conn)),
     ]
 
 
-def monitoring_checks(
-    conn,
-    today: date | None = None,
-) -> list[FreshnessCheck]:
+def monitoring_checks(conn, today: date) -> list[FreshnessCheck]:
     """The monitoring surface shared by scripts/doctor.py and the operator
     ``health`` command. Never raises, failures are data."""
-    today = today or date.today()
-
-    def guard(name: str, run) -> FreshnessCheck:
-        try:
-            return run()
-        except Exception as exc:  # a broken check must stay a visible row
-            return FreshnessCheck.unknown(
-                name, f"unavailable: {type(exc).__name__}: {exc}"
-            )
 
     return [
         *end_to_end_checks(conn, today=today),
-        guard("house.ingestion.freshness", lambda: house_ingestion_freshness(conn, today)),
+        _guard("house.ingestion.freshness", lambda: house_ingestion_freshness(conn, today)),
     ]
 
 
-@canonical_decision("as_of_date")
 def source_freshness_metrics(
     transaction_source,
     as_of_date: pd.Timestamp,
-    window_days: int = CONSENSUS_LOOKBACK_DAYS,
+    window_days: int,
 ) -> pd.DataFrame:
     """Return per-chamber disclosure-window coverage metrics.
 
@@ -191,27 +171,29 @@ def source_freshness_metrics(
         raise ValueError("window_days must be positive")
     as_of = pd.Timestamp(as_of_date).normalize()
     window_start = as_of - pd.Timedelta(days=window_days)
-    rows = transaction_source.db.conn.execute(
-        """
-        SELECT
-            CASE
-                WHEN source = 'senate_efd'
-                  OR LOWER(COALESCE(chamber, '')) = 'senate'
-                THEN 'Senate'
-                ELSE 'House'
-            END AS chamber_group,
-            MAX(disclosure_date) AS latest_disclosure,
-            COUNT(*) FILTER (
-                WHERE disclosure_date >= ? AND disclosure_date <= ?
-            ) AS recent_disclosures
-        FROM canonical_transactions
-        WHERE disclosure_date <= ?
-          AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
-        GROUP BY chamber_group
-        ORDER BY chamber_group
-        """,
-        [window_start.date(), as_of.date(), as_of.date()],
-    ).fetchall()
+    db = transaction_source.db
+    with db.canonical_as_of(as_of.date()):
+        rows = db.conn.execute(
+            """
+            SELECT
+                CASE
+                    WHEN source = 'senate_efd'
+                      OR LOWER(COALESCE(chamber, '')) = 'senate'
+                    THEN 'Senate'
+                    ELSE 'House'
+                END AS chamber_group,
+                MAX(disclosure_date) AS latest_disclosure,
+                COUNT(*) FILTER (
+                    WHERE disclosure_date >= ? AND disclosure_date <= ?
+                ) AS recent_disclosures
+            FROM canonical_transactions
+            WHERE disclosure_date <= ?
+              AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
+            GROUP BY chamber_group
+            ORDER BY chamber_group
+            """,
+            [window_start.date(), as_of.date(), as_of.date()],
+        ).fetchall()
     by_chamber = {
         str(chamber): (latest, int(recent or 0))
         for chamber, latest, recent in rows

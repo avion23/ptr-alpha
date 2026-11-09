@@ -5,7 +5,7 @@ document. Settings come from the environment:
 
 * ``VISION_B_BASE_URL``, ``VISION_B_MODEL`` (required)
 * ``VISION_B_API_KEY`` (optional bearer token)
-* ``VISION_B_TIMEOUT`` (optional seconds; default 120s + 60s per page)
+* ``VISION_B_TIMEOUT`` (optional read-timeout seconds; default 120s + 60s per page, capped at 600s)
 
 Nothing here retries or sleeps: a failed read is classified and returned, and
 the coordinator's queue decides whether the document is read again.
@@ -58,8 +58,11 @@ ZAI_MAX_TOKENS_CEILING = 131072
 LOW_EFFORT_MODEL = "glm-5.3-flash"
 
 # requests' read timeout is an idle timeout; long reasoning precedes the body.
+# The cap bounds how long one hung connection can hold a worker.
+CONNECT_TIMEOUT_SECONDS = 10.0
 TIMEOUT_BASE_SECONDS = 120.0
 TIMEOUT_PER_PAGE_SECONDS = 60.0
+TIMEOUT_MAX_SECONDS = 600.0
 
 # The prompt is shared with the Gemini lane; this lane adds the physical page
 # binding and the compact raw_cells transport for LOW_EFFORT_MODEL.
@@ -130,10 +133,10 @@ def request_max_tokens(page_count: int, model: str) -> int:
 
 
 def request_timeout(page_count: int, configured: float | None) -> float:
-    """``VISION_B_TIMEOUT`` when set, else 120s + 60s per page."""
+    """Read timeout: ``VISION_B_TIMEOUT`` when set, else 120s + 60s per page, at most 600s."""
     if configured is not None:
         return float(configured)
-    return TIMEOUT_BASE_SECONDS + TIMEOUT_PER_PAGE_SECONDS * max(page_count, 1)
+    return min(TIMEOUT_BASE_SECONDS + TIMEOUT_PER_PAGE_SECONDS * max(page_count, 1), TIMEOUT_MAX_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -206,7 +209,7 @@ def read_pages(
     try:
         response = requests.post(
             f"{config.base_url}/chat/completions", json=payload, headers=headers,
-            timeout=request_timeout(len(page_data_urls), config.timeout),
+            timeout=(CONNECT_TIMEOUT_SECONDS, request_timeout(len(page_data_urls), config.timeout)),
         )
         raw_body = response.text
     except requests.RequestException as exc:

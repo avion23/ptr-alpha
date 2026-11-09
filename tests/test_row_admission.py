@@ -367,3 +367,63 @@ def test_a_failed_read_is_not_retried_without_being_named(env, monkeypatch):
     monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
     coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
     assert not dispatched
+
+
+def test_an_empty_read_never_hides_rows_another_stored_read_reported(env):
+    db, root = env
+    first = register(db, root, "d1")
+    assert ingest(db, bundle(first, [BAD, BAD]), root) == "needs_review"
+    second = register(db, root, "d1", ExtractionLane.GLM, new_document=False)
+    empty = ResultBundle(second, ExtractionOutcome.CANDIDATE, [], "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS\n", {
+        "artifact_verified": True, "output_schema_version": 4, "page_count": 1,
+        "page_outcomes": [{"page_number": 1, "outcome": "unknown"}]})
+    assert ingest(db, empty, root) == "needs_review"
+    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [second.task_id]).fetchone()
+    assert detail == "empty read conflicts with a stored read reporting 2 rows"
+    assert db.conn.execute("SELECT COUNT(*) FROM pdf_parse_runs WHERE doc_id='d1' AND status='no_txs'").fetchone() == (0,)
+
+
+def _unread_scope(db, root, documents):
+    for number in range(documents):
+        doc_id = f"d{number}"
+        pdf = make_text_pdf(root / f"2025/pdfs/{doc_id}.pdf", ["HOUSE PERIODIC TRANSACTION REPORT", f"Document {doc_id}"])
+        db.conn.execute("INSERT INTO house_generation_metadata (archive_year,generation_id,doc_id,first_name,last_name,filing_date,filing_type) VALUES (2025,'g',?,'Jane','Doe','2025-01-20','P')", [doc_id])
+        db.conn.execute("INSERT INTO house_pdf_artifacts (archive_year,generation_id,doc_id,artifact_sha256) VALUES (2025,'g',?,?)",
+                        [doc_id, hashlib.sha256(pdf.read_bytes()).hexdigest()])
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=?, ptr_count=?", [documents, documents])
+
+
+def _failing_provider(monkeypatch, body, retry_after):
+    attempts = []
+
+    def provider_down(work, spool):
+        attempts.append(work.doc_id)
+        failed = ResultBundle(work, ExtractionOutcome.RETRY_WAIT, [], None, {
+            "artifact_verified": True, "page_count": work.page_count, "provider_responses": [body]},
+            "rate_limited: provider extraction failed (quota)", retry_after)
+        return workers._publish(failed, spool)
+
+    monkeypatch.setattr(workers, "extract_document", provider_down)
+    return attempts
+
+
+def test_a_lane_that_keeps_failing_is_stopped_for_the_run(env, monkeypatch):
+    db, root = env
+    _unread_scope(db, root, 4)
+    attempts = _failing_provider(monkeypatch, "connection reset", 0.01)
+    summary = coordinator.run_pipeline(root, [2025], database=db, local_workers=0, gemini_workers=1)
+    # Three failures in a row stop the lane; a lane still backing off with nothing else running ends the run sooner.
+    assert 1 <= len(attempts) <= 3
+    assert summary.get("unavailable_lanes") == (["gemini"] if len(attempts) == 3 else None)
+    states = dict(db.conn.execute("SELECT status, COUNT(*) FROM extraction_work GROUP BY 1").fetchall())
+    assert not {"blocked", "running"} & set(states)  # everything stays attemptable
+
+
+def test_a_rate_limited_document_is_attempted_three_times_per_run_then_left_requeueable(env, monkeypatch):
+    db, root = env
+    _unread_scope(db, root, 1)
+    attempts = _failing_provider(monkeypatch, '{"error": {"code": "1302", "message": "Rate limit reached"}}', 0.5)
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
+    assert attempts == ["d0"] * 3
+    assert db.conn.execute("SELECT status, detail FROM extraction_work").fetchall() == [
+        ("needs_review", "rate_limited: provider extraction failed (quota); 3 attempts this run")]

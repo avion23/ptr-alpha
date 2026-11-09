@@ -9,17 +9,25 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    for _entry in (str(REPO_ROOT), str(REPO_ROOT / "src")):
+        if _entry not in sys.path:
+            sys.path.insert(0, _entry)
+
 import duckdb
 import pandas as pd
+
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 
+from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
 from analyzer.price_source import (
-    _PRICE_BASIS,
     certify_adjusted_price_generations,
     publish_price_generation_certification,
 )
@@ -33,7 +41,7 @@ def _read_certifications(connection):
     headers = connection.execute(
         "SELECT ticker, generation FROM price_generations WHERE basis=? "
         "ORDER BY ticker,generation",
-        [_PRICE_BASIS],
+        [PRICE_BASIS],
     ).fetchall()
     by_ticker: dict[str, list[str]] = {}
     for ticker, generation in headers:
@@ -42,7 +50,7 @@ def _read_certifications(connection):
     states = {
         ticker: {
             "generation_id": served,
-            "comparability_status": status,
+            "comparability_status": Comparability(status),
             "alternate_generation": alternate,
             "reason": reason,
         }
@@ -67,7 +75,7 @@ def _read_certifications(connection):
             "SELECT ticker,generation,date,close,adjustment_factor "
             "FROM price_generation_values WHERE ticker = ANY(?) AND basis=? "
             "ORDER BY ticker,generation,date",
-            [batch, _PRICE_BASIS],
+            [batch, PRICE_BASIS],
         ).fetchdf()
         batch_groups = {
             key: frame for key, frame in batch_rows.groupby("ticker", sort=False)
@@ -87,7 +95,7 @@ def _read_certifications(connection):
                 ),
                 "old_state": states.get(ticker, {
                     "generation_id": None,
-                    "comparability_status": "unknown",
+                    "comparability_status": Comparability.UNKNOWN,
                     "alternate_generation": None,
                     "reason": "price comparability unknown: persisted state missing",
                 }),
@@ -97,7 +105,7 @@ def _read_certifications(connection):
 
 def _table_counts(connection):
     tables = (
-        "prices", "dividends", "price_generations", "price_generation_values",
+        "dividends", "price_generations", "price_generation_values",
         "price_generation_state", "canonical_transactions",
     )
     return {
@@ -205,19 +213,15 @@ def main():
             continue
         reason = certification["reason"]
         message = reason.split(": ", 1)[-1] if reason.startswith("yahoo:") else reason
-        if message.startswith("dividend reconstruction"):
+        if message.startswith("invalid dividend reconstruction"):
             category = "dividend reconstruction"
+        elif message.startswith("dividend evidence"):
+            category = "dividend evidence"
         elif message.startswith("dividend "):
             category = "missing dividend session"
-        elif message.startswith("independent fetches disagree"):
-            category = "adjusted-close fetch divergence"
-        elif message.startswith("independent adjustment factors disagree"):
-            category = "adjustment-factor fetch divergence"
-        elif message.startswith("independent fetches "):
-            category = "insufficient shared dates"
         elif message.startswith("unexplained adjustment-factor step"):
             category = "unexplained adjustment-factor step"
-        elif message.startswith("duplicate dates"):
+        elif message.startswith("duplicate dates") or message.startswith("missing date"):
             category = "invalid generation rows"
         else:
             category = message.split(":", 1)[0]

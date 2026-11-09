@@ -3,22 +3,22 @@
 
 Fetch closes from yfinance for every strategy-eligible asset referenced by a
 source transactions database and persist them into a throwaway temp database.
-The canonical ``data/congress.duckdb`` is never opened; the only writable
-database is the explicit ``--db`` path (a fresh temp DB).
+The refresh itself writes only the explicit ``--db`` path (a fresh temp DB);
+``--merge-into`` then merges that database into the canonical one.
 
 Enforcements:
 * exact NYSE sessions: the window end defaults to the latest completed NYSE
   session (``previous_nyse_session(today - timedelta(days=1))``) and an
   explicit ``--end`` must be a session in the NYSE calendar;
 * nonpositive quarantine: non-finite, zero, and negative closes are rejected
-  before persistence and the persisted temp DB is re-verified afterwards;
+  before persistence;
 * ticker/asset eligibility: only syntax-valid, non-quarantined, non-suspicious,
   non-reserved equity identifiers are requested (SPY benchmark always added);
 * stale = unavailable: a ticker whose last close predates the window end by
   more than ``--max-staleness-days`` is reported as stale, so downstream
   consumers treat it as unavailable for recent windows;
-* read-only against temp DBs: the source DB is opened read-only and the
-  refresh refuses to run against an existing output DB (use ``--force``);
+* the source DB is opened read-only and the refresh refuses to run against
+  an existing output DB (use ``--force``);
 * unavailable recovery: when the price source's fail-closed gate rejects a
   batch (e.g. a cluster of delisted assets without yfinance history), the
   already-persisted tickers are kept and only the missing ones are retried
@@ -34,12 +34,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import re
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import cast
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -48,16 +46,23 @@ if __name__ == "__main__":
             sys.path.insert(0, _entry)
 
 import pandas as pd
-import numpy as np
 
 from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 from analyzer.exceptions import DataSourceError
 from analyzer.persistence.price_repository import (
+    PriceRepository,
     nyse_sessions,
     previous_nyse_session,
 )
-from analyzer.price_source import YFinancePriceSource
+from analyzer.price_source import (
+    _VALID_TICKER_RE,
+    YFinancePriceSource,
+    fetch_dividend_events,
+    merge_price_database,
+    unmerged_keys,
+    upsert_dividends,
+)
 from analyzer.settings import DataSettings, Settings
 from analyzer.ticker_resolver import TickerResolver
 
@@ -66,7 +71,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_PRICE_START = date(2014, 1, 1)
 DEFAULT_MAX_STALENESS_DAYS = 30
 
-_VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}([.-][A-Z]{1,2})?$")
 # Non-equity identifiers rejected by the canonical transaction validation
 # matrix (source_refresh_validation.validate_ticker_origin_matrix) must not request prices.
 RESERVED_NON_EQUITY_TOKENS = frozenset(
@@ -76,27 +80,18 @@ BENCHMARK_TICKER = "SPY"
 DIVIDEND_LOOKBACK_DAYS = 90
 
 
-def _recent_active_tickers(
-    source_db: Path, start: date, end: date
-) -> list[str]:
-    """Tickers disclosed near the window: the only ones whose ex-divs can
-    contaminate a decision. Bounded (recent activity, not the universe) so
-    per-ticker corporate-action fetches stay feasible. Empty on any error —
-    dividends are best-effort enrichment, never load-bearing for prices."""
+def _recent_active_tickers(source_db: Path, start: date, end: date) -> list[str]:
+    """Tickers disclosed near the window: the bounded set whose dividends are fetched."""
+    db = Database(source_db, read_only=True)
     try:
-        db = Database(source_db, read_only=True)
-        try:
-            rows = db.conn.execute(
-                "SELECT DISTINCT ticker FROM canonical_transactions "
-                "WHERE disclosure_date >= ? AND disclosure_date <= ? "
-                "AND ticker IS NOT NULL",
-                [start - timedelta(days=DIVIDEND_LOOKBACK_DAYS), end],
-            ).fetchall()
-        finally:
-            db.close()
-    except Exception as exc:
-        logger.warning("Dividend universe unavailable: %s", exc)
-        return []
+        rows = db.conn.execute(
+            "SELECT DISTINCT ticker FROM canonical_transactions "
+            "WHERE disclosure_date >= ? AND disclosure_date <= ? "
+            "AND ticker IS NOT NULL",
+            [start - timedelta(days=DIVIDEND_LOOKBACK_DAYS), end],
+        ).fetchall()
+    finally:
+        db.close()
     return sorted({str(row[0]).strip().upper() for row in rows if row[0]})
 
 
@@ -111,11 +106,9 @@ class RefreshReport:
     eligible_assets: list[str]
     excluded_assets: dict[str, list[str]]
     resolved_tickers: int
-    unresolved_tickers: list[str]
     unavailable_tickers: list[str]
     unavailable_reasons: dict[str, str]
     price_rows: int
-    rejected_observations: int
     first_date: str
     last_date: str
     stale_tickers: list[str]
@@ -134,11 +127,9 @@ class RefreshReport:
             "eligible_assets": self.eligible_assets,
             "excluded_assets": self.excluded_assets,
             "resolved_tickers": self.resolved_tickers,
-            "unresolved_tickers": self.unresolved_tickers,
             "unavailable_tickers": self.unavailable_tickers,
             "unavailable_reasons": self.unavailable_reasons,
             "price_rows": self.price_rows,
-            "rejected_observations": self.rejected_observations,
             "first_date": self.first_date,
             "last_date": self.last_date,
             "stale_tickers": self.stale_tickers,
@@ -149,10 +140,9 @@ class RefreshReport:
         }
 
 
-def refresh_end_date(today: date | None = None) -> date:
-    """Return the latest completed NYSE session before the supplied day."""
-    reference_day = (today or date.today()) - timedelta(days=1)
-    return previous_nyse_session(reference_day).date()
+def refresh_end_date(today: date) -> date:
+    """Return the latest completed NYSE session before ``today``."""
+    return previous_nyse_session(today - timedelta(days=1)).date()
 
 
 def _clean_asset(value: object) -> str | None:
@@ -210,38 +200,14 @@ def select_eligible_assets(
     }
 
 
-def _verify_persisted_prices(db: Database, start: date, end: date) -> int:
-    """Return the number of non-finite/non-positive rows in the temp DB within
-    the refresh window. The price repository quarantines those on upsert, so a
-    healthy refresh reports zero."""
-    row = db.conn.execute(
-        """
-        SELECT COUNT(*) FROM prices
-        WHERE date BETWEEN ? AND ?
-          AND (close <= 0 OR NOT isfinite(close))
-        """,
-        [start, end],
-    ).fetchone()
-    # pi-lens-ignore: ast-grep:unchecked-throwing-call-python
-    return row[0] if row is not None else 0
-
-
-def _compute_staleness(db: Database, end: date, max_staleness_days: int) -> list[str]:
-    """Tickers whose last close predates the window end by more than the
-    staleness budget. Stale means unavailable for recent windows."""
-    rows = db.conn.execute(
-        """
-        SELECT ticker, MAX(date) AS last_date FROM prices GROUP BY ticker
-        """
-    ).fetchall()
-    stale = [
+def _stale_tickers(matrix: pd.DataFrame, end: date, max_staleness_days: int) -> list[str]:
+    """Tickers whose last close predates the window end by more than the budget."""
+    last = matrix.apply(pd.Series.last_valid_index)
+    return sorted(
         str(ticker)
-        for ticker, last_date in rows
-        if last_date is not None
-        and (end - cast(pd.Timestamp, pd.Timestamp(last_date)).date()).days
-        > max_staleness_days
-    ]
-    return sorted(stale)
+        for ticker, day in last.items()
+        if day is not None and (end - pd.Timestamp(day).date()).days > max_staleness_days
+    )
 
 
 def _source_tickers(source_db: Path) -> list[str]:
@@ -255,23 +221,13 @@ def _source_tickers(source_db: Path) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
-def _persisted_tickers(db: Database, start: date, end: date) -> set[str]:
-    rows = db.conn.execute(
-        """
-        SELECT DISTINCT ticker FROM prices
-        WHERE date BETWEEN ? AND ? AND close > 0 AND isfinite(close)
-        """,
-        [start, end],
-    ).fetchall()
-    return {str(row[0]) for row in rows}
-
-
 def refresh_prices(
     source_db: Path,
     temp_db: Path,
     *,
-    start: date = DEFAULT_PRICE_START,
-    end: date | None = None,
+    start: date,
+    end: date,
+    created_at: datetime,
     max_staleness_days: int = DEFAULT_MAX_STALENESS_DAYS,
     force: bool = False,
     skip_dividends: bool = False,
@@ -279,10 +235,8 @@ def refresh_prices(
     """Refresh eligible asset prices into a throwaway temp database.
 
     ``source_db`` is opened read-only; ``temp_db`` must not already exist
-    unless ``force`` is set (the canonical database is never touched).
+    unless ``force`` is set.
     """
-    if end is None:
-        end = refresh_end_date()
     if end < start:
         raise ValueError(f"refresh end {end} precedes start {start}")
     expected_sessions = nyse_sessions(start, end)
@@ -291,7 +245,7 @@ def refresh_prices(
     if pd.Timestamp(end) not in expected_sessions:
         raise ValueError(
             f"refresh end {end} is not a completed NYSE session; "
-            f"latest completed session is {cast(pd.Timestamp, expected_sessions[-1]).date()}"
+            f"latest completed session is {expected_sessions[-1].date()}"
         )
     if max_staleness_days < 0:
         raise ValueError("max_staleness_days must be non-negative")
@@ -323,816 +277,70 @@ def refresh_prices(
     db = Database(temp_db, read_only=False)
     try:
         price_source = YFinancePriceSource(settings, read_only=False, db=db)
+        repository = PriceRepository(db.conn)
+
+        def stored() -> pd.DataFrame:
+            return repository.close_matrix(eligible, start, end)
+
+        # A batch can return only a subset of symbols. Keep every valid
+        # observation, then retry the unresolved symbols one by one so a
+        # delisted ticker cannot decide the outcome of the batch.
+        fetch_errors: dict[str, str] = {}
+        batch_error = None
         try:
-            # A batch can legitimately return only a subset of symbols. Keep
-            # every valid observation, then retry only the unresolved symbols
-            # individually so one delisted/bad ticker cannot define the batch
-            # outcome through an arbitrary success-rate threshold.
-            fetch_errors: dict[str, str] = {}
-            batch_error = None
+            price_source.get_prices(eligible, start, end)
+        except DataSourceError as exc:
+            batch_error = str(exc)
+        for ticker in sorted(set(eligible) - set(stored().columns)):
             try:
-                price_source.get_prices(eligible, start, end)
+                price_source.get_prices([ticker], start, end)
             except DataSourceError as exc:
-                batch_error = str(exc)
-            for ticker in sorted(set(eligible) - _persisted_tickers(db, start, end)):
-                try:
-                    price_source.get_prices([ticker], start, end)
-                except DataSourceError as exc:
-                    fetch_errors[ticker] = str(exc)
-        finally:
-            price_source.close()
-        # Assets with no price history in the window (including those whose
-        # empty download was masked by the cached benchmark column) are
-        # recorded explicitly as unavailable.
-        unavailable = sorted(set(eligible) - _persisted_tickers(db, start, end))
-        unavailable_reasons = {
-            ticker: fetch_errors.get(ticker)
-            or (
-                f"batch fetch failed ({batch_error}); individual retry returned no usable rows"
-                if batch_error
-                else f"yfinance returned no usable price rows for {ticker} in the requested window"
-            )
-            for ticker in unavailable
-        }
-        matrix = db.get_prices(eligible, start, end)
-        rejected = _verify_persisted_prices(db, start, end)
-        stale = _compute_staleness(db, end, max_staleness_days)
-        # Ex-div enrichment for the R9 entry gate: best-effort, bounded to
-        # recently-active tickers, never load-bearing for the price refresh.
-        # Per-ticker corporate-action fetches fail silently under throttling;
-        # missing rows mean unknown (gate stays off), never clean.
+                fetch_errors[ticker] = str(exc)
+        matrix = stored()
         dividend_events = 0
         dividend_tickers: list[str] = []
         if not skip_dividends:
-            try:
-                from analyzer.price_source import (
-                    fetch_dividend_events,
-                    upsert_dividends,
+            dividend_tickers = _recent_active_tickers(source_db, start, end)
+            if dividend_tickers:
+                dividend_events = upsert_dividends(
+                    db, fetch_dividend_events(dividend_tickers)
                 )
-
-                dividend_tickers = _recent_active_tickers(source_db, start, end)
-                if dividend_tickers:
-                    events = fetch_dividend_events(dividend_tickers)
-                    dividend_events = upsert_dividends(db, events)
-                    logger.info(
-                        "Dividends: %d tickers checked", len(dividend_tickers)
-                    )
-            except Exception as exc:
-                logger.warning("Dividend refresh failed, continuing: %s", exc)
+                logger.info("Dividends: %d tickers checked", len(dividend_tickers))
     finally:
         db.close()
 
-    resolved = [t for t in eligible if t in matrix.columns]
-    unresolved = sorted(set(eligible) - set(matrix.columns))
-    first_date = (
-        str(cast(pd.Timestamp, matrix.index.min()).date()) if not matrix.empty else ""
-    )
-    last_date = (
-        str(cast(pd.Timestamp, matrix.index.max()).date()) if not matrix.empty else ""
-    )
-    # np.int64 -> python int for the JSON-serializable report; fail closed on
-    # any non-integer total rather than emitting a corrupted report.
-    try:
-        price_rows_total = int(matrix.notna().sum().sum())
-    except (TypeError, ValueError) as exc:
-        raise ValueError("non-integer price row total from price matrix") from exc
+    unavailable = sorted(set(eligible) - set(matrix.columns))
+    unavailable_reasons = {
+        ticker: fetch_errors.get(ticker)
+        or (
+            f"batch fetch failed ({batch_error}); individual retry returned no usable rows"
+            if batch_error
+            else f"yfinance returned no usable price rows for {ticker} in the requested window"
+        )
+        for ticker in unavailable
+    }
 
     return RefreshReport(
         generation="",
-        created_at=datetime.now().isoformat(),
+        created_at=created_at.isoformat(),
         window_start=str(start),
         window_end=str(end),
         max_staleness_days=max_staleness_days,
         requested_assets=len(tickers),
         eligible_assets=eligible,
         excluded_assets=excluded,
-        resolved_tickers=len(resolved),
-        unresolved_tickers=unresolved,
+        resolved_tickers=len(matrix.columns),
         unavailable_tickers=unavailable,
         unavailable_reasons=unavailable_reasons,
-        price_rows=price_rows_total,
-        rejected_observations=rejected,
-        first_date=first_date,
-        last_date=last_date,
-        stale_tickers=stale,
+        price_rows=int(matrix.notna().sum().sum()),
+        first_date=str(matrix.index.min().date()) if not matrix.empty else "",
+        last_date=str(matrix.index.max().date()) if not matrix.empty else "",
+        stale_tickers=_stale_tickers(matrix, end, max_staleness_days),
         source_db=str(source_db),
         temp_db=str(temp_db),
         dividend_events=dividend_events,
         dividend_tickers_checked=len(dividend_tickers),
     )
-
-
-def _price_series(rows: pd.DataFrame) -> pd.Series:
-    """One ticker's close series from its (ticker, date)-ordered rows."""
-    return pd.Series(
-        rows.close.to_numpy(dtype=float), index=pd.to_datetime(rows.date)
-    )
-
-
-_NO_PRICE_ROWS = pd.DataFrame(
-    {
-        "ticker": pd.Series(dtype=object),
-        "date": pd.Series(dtype="datetime64[ns]"),
-        "close": pd.Series(dtype=float),
-    }
-)
-
-
-def _merged_prices(old: pd.Series, new: pd.Series) -> pd.Series:
-    """Canonical history once this ticker's missing source rows are inserted.
-
-    The merge only inserts source rows whose (ticker, date) key is absent from
-    canonical, so the post-insert history is exactly the canonical series plus
-    the source dates it lacks. Computed from the already-loaded frames instead
-    of re-reading the table per ticker.
-    """
-    added = new[~new.index.isin(old.index)]
-    if added.empty:
-        return old
-    return pd.concat([old, added]).sort_index()
-
-
-def _source_factor_series(rows: pd.DataFrame | None, index) -> pd.Series:
-    """Source adjustment factors aligned onto one ticker's price index.
-
-    Mirrors the per-ticker read: stored rows reindexed onto the index, or an
-    all-NaN series when the ticker has no (ticker, generation) factor rows.
-    """
-    if rows is None or rows.empty:
-        return pd.Series(np.nan, index=index, dtype=float)
-    known = pd.Series(
-        rows.adjustment_factor.to_numpy(), index=pd.to_datetime(rows.date)
-    )
-    return pd.to_numeric(known, errors="coerce").reindex(index)
-
-
-def merge_temp_into_canonical(
-    temp_db: Path,
-    canonical_db: Path,
-    eligible: list[str],
-    *,
-    dry_run: bool = False,
-) -> dict:
-    """Additively promote refreshed prices/dividends into the canonical DB.
-
-    Only rows for tickers eligible in THIS refresh are considered, and only
-    (ticker, date) / (ticker, ex_date) keys absent from canonical are
-    inserted: the merge can add coverage but never overwrites or deletes a
-    canonical row. Idempotent — merging the same temp database twice changes
-    nothing (the second run inserts zero rows).
-    """
-    from analyzer.persistence.database import Database
-    from analyzer.price_source import (
-        _PRICE_CERTIFICATION_REL_TOL,
-        _generation_id,
-        compare_price_return_paths,
-        set_generation_states,
-        store_generations,
-        canonical_price_hash,
-        ensure_price_generation_schema,
-        legacy_price_generation_state,
-        price_generation_basis_map,
-        price_generation_factors,
-        price_generation_schema_exists,
-        price_generation_states,
-    )
-
-    canonical_db = Path(canonical_db)
-    if not canonical_db.exists():
-        raise FileNotFoundError(f"canonical database not found: {canonical_db}")
-    if canonical_db.resolve() == Path(temp_db).resolve():
-        raise ValueError("merge source and target must be different files")
-
-    canon = Database(canonical_db, read_only=dry_run)
-    try:
-        con = canon.conn
-        # duckdb 1.5.x cannot bind ATTACH paths as parameters.
-        attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
-        con.execute(f"ATTACH '{attach_path}' AS merge_src (READ_ONLY)")
-        try:
-            con.execute("CREATE TEMP TABLE _merge_eligible (ticker VARCHAR)")
-            con.executemany(
-                "INSERT INTO _merge_eligible VALUES (?)",
-                [(t,) for t in sorted({str(t).strip().upper() for t in eligible})],
-            )
-            stats: dict = {}
-            con.execute("BEGIN TRANSACTION")
-            try:
-                if not dry_run:
-                    ensure_price_generation_schema(canon)
-                source_prices = con.execute(
-                    "SELECT s.ticker, s.date, s.close FROM merge_src.prices s "
-                    "JOIN _merge_eligible e USING (ticker) ORDER BY s.ticker,s.date"
-                ).fetchdf()
-                canonical_prices = con.execute(
-                    "SELECT p.ticker, p.date, p.close FROM prices p "
-                    "JOIN _merge_eligible e USING (ticker) ORDER BY p.ticker,p.date"
-                ).fetchdf()
-                source_has_state = int(con.execute(
-                    "SELECT COUNT(*) FROM duckdb_tables() "
-                    "WHERE database_name='merge_src' AND table_name='price_generation_state'"
-                ).fetchone()[0]) > 0
-                source_has_values = int(con.execute(
-                    "SELECT COUNT(*) FROM duckdb_tables() "
-                    "WHERE database_name='merge_src' AND table_name='price_generation_values'"
-                ).fetchone()[0]) > 0
-                source_has_generations = int(con.execute(
-                    "SELECT COUNT(*) FROM duckdb_tables() "
-                    "WHERE database_name='merge_src' AND table_name='price_generations'"
-                ).fetchone()[0]) > 0
-                source_states = {}
-                if source_has_state:
-                    source_states = {
-                        str(t): (g, status, reason)
-                        for t, g, status, reason in con.execute(
-                            "SELECT ticker,served_generation,comparability,reason "
-                            "FROM merge_src.price_generation_state"
-                        ).fetchall()
-                    }
-                source_headers = {}
-                if source_has_generations:
-                    source_headers = {
-                        (str(t), str(g)): (basis, value_hash)
-                        for t, g, basis, value_hash in con.execute(
-                            "SELECT ticker,generation,basis,value_hash "
-                            "FROM merge_src.price_generations"
-                        ).fetchall()
-                    }
-                tickers = sorted(source_prices.ticker.unique()) if not source_prices.empty else []
-                source_groups = {
-                    key: frame for key, frame in source_prices.groupby("ticker", sort=False)
-                }
-                canonical_groups = {
-                    key: frame for key, frame in canonical_prices.groupby("ticker", sort=False)
-                }
-                source_series = {t: _price_series(source_groups[t]) for t in tickers}
-                old_series = {
-                    t: _price_series(canonical_groups.get(t, _NO_PRICE_ROWS))
-                    for t in tickers
-                }
-                schema_ready = price_generation_schema_exists(canon)
-                state_rows = price_generation_states(canon, schema_exists=schema_ready)
-                old_states = {}
-                for ticker in tickers:
-                    state = state_rows.get(str(ticker).strip().upper())
-                    if state is None:
-                        state = legacy_price_generation_state(ticker, old_series[ticker])
-                    old_states[ticker] = state
-
-                canonical_headers = {}
-                if schema_ready:
-                    canonical_headers = {
-                        (str(t), str(g)): (basis, value_hash)
-                        for t, g, basis, value_hash in con.execute(
-                            "SELECT ticker,generation,basis,value_hash FROM price_generations"
-                        ).fetchall()
-                    }
-                canonical_bases = price_generation_basis_map(
-                    canon, schema_exists=schema_ready
-                )
-                old_factor_wants = {
-                    ticker: state["generation_id"]
-                    for ticker, state in old_states.items()
-                    if state.get("generation_id")
-                }
-                old_factors = {t: pd.Series(dtype=float) for t in tickers}
-                old_factors.update(
-                    price_generation_factors(
-                        canon, old_factor_wants, schema_exists=schema_ready
-                    )
-                )
-
-                source_wanted = {
-                    ticker: state[0]
-                    for ticker, state in source_states.items()
-                    if ticker in source_series and source_has_values and state[0]
-                }
-                source_factor_rows = None
-                if source_wanted:
-                    con.execute(
-                        "CREATE OR REPLACE TEMP TABLE _merge_want_values "
-                        "(ticker VARCHAR, generation VARCHAR)"
-                    )
-                    con.executemany(
-                        "INSERT INTO _merge_want_values VALUES (?,?)",
-                        sorted(source_wanted.items()),
-                    )
-                    source_factor_rows = con.execute(
-                        "SELECT v.ticker,v.date,v.adjustment_factor "
-                        "FROM merge_src.price_generation_values v "
-                        "JOIN _merge_want_values w "
-                        "ON w.ticker=v.ticker AND w.generation=v.generation"
-                    ).fetchdf()
-                source_factor_groups = (
-                    {
-                        key: frame
-                        for key, frame in source_factor_rows.groupby("ticker", sort=False)
-                    }
-                    if source_factor_rows is not None and not source_factor_rows.empty
-                    else {}
-                )
-                source_factors = {
-                    t: _source_factor_series(
-                        source_factor_groups.get(t), source_series[t].index
-                    )
-                    for t in tickers
-                }
-
-                def factors_are_valid(factors: pd.Series, index) -> bool:
-                    values = pd.to_numeric(
-                        factors.reindex(index), errors="coerce"
-                    ).to_numpy(dtype="float64")
-                    return bool(
-                        len(values)
-                        and np.isfinite(values).all()
-                        and (values > 0).all()
-                    )
-
-                def generation_matches(
-                    ticker, generation, series, factors, headers
-                ) -> bool:
-                    if not generation:
-                        return False
-                    header = headers.get((ticker, str(generation)))
-                    if not header or not header[0] or not header[1]:
-                        return False
-                    basis = str(header[0])
-                    closes_match = canonical_price_hash(
-                        ticker, series, str(header[0]), str(generation)
-                    ) == str(header[1])
-                    factors = pd.to_numeric(
-                        factors.reindex(series.index), errors="coerce"
-                    )
-                    return closes_match and _generation_id(
-                        ticker, series, factors, basis
-                    ) == str(generation)
-
-                conflicts: dict[str, dict] = {}
-                unresolved: dict[str, str] = {}
-                served_status: dict[str, str] = {}
-                promoted: dict[str, pd.Series] = {}
-                promoted_factors: dict[str, pd.Series] = {}
-                promoted_basis: dict[str, str] = {}
-                promoted_generation: dict[str, str] = {}
-                unverified_new: dict[str, pd.Series] = {}
-                source_candidates: dict[str, tuple] = {}
-                scales: dict[str, tuple[float, float]] = {}
-
-                for ticker in tickers:
-                    new = source_series[ticker]
-                    old = old_series[ticker]
-                    old_state = old_states[ticker]
-                    source_state = source_states.get(ticker)
-                    source_generation = source_state[0] if source_state else None
-                    source_header = (
-                        source_headers.get((ticker, str(source_generation)))
-                        if source_generation
-                        else None
-                    )
-                    source_factor = source_factors[ticker]
-                    source_basis = (
-                        str(source_header[0])
-                        if source_header and source_header[0]
-                        else None
-                    )
-                    source_generation_valid = generation_matches(
-                        ticker, source_generation, new, source_factor, source_headers
-                    )
-                    old_generation = old_state.get("generation_id")
-                    old_basis = (
-                        canonical_bases.get((ticker, str(old_generation)))
-                        if old_generation
-                        else None
-                    )
-                    # A comparable served history stays comparable: a new fetch that
-                    # fails to verify is stored as the alternate and logged, never a
-                    # demotion. Only certification evidence changes served status.
-                    served_status[ticker] = (
-                        "comparable"
-                        if not old.empty
-                        and old_generation
-                        and old_state.get("comparability_status") == "comparable"
-                        else "unknown"
-                    )
-
-                    if source_generation_valid and source_basis:
-                        candidate_generation = str(source_generation)
-                        candidate_basis = source_basis
-                        candidate_factors = source_factor
-                    else:
-                        candidate_basis = "legacy-unverified"
-                        seed = canonical_price_hash(
-                            ticker, new, candidate_basis, "refresh-unverified"
-                        )
-                        candidate_generation = f"refresh-unverified:{seed[:24]}"
-                        candidate_factors = pd.Series(
-                            np.nan, index=new.index, dtype=float
-                        )
-                    source_candidates[ticker] = (
-                        candidate_generation, candidate_basis, candidate_factors
-                    )
-
-                    if source_state is None:
-                        unresolved[ticker] = (
-                            "price comparability unknown: source generation metadata is missing"
-                        )
-                        if old.empty:
-                            unverified_new[ticker] = new
-                        continue
-                    if source_state[1] != "comparable":
-                        unresolved[ticker] = source_state[2] or (
-                            "price comparability unknown: source generation is not comparable"
-                        )
-                        if old.empty:
-                            unverified_new[ticker] = new
-                        continue
-                    if not source_generation_valid or not source_basis:
-                        unresolved[ticker] = (
-                            "price comparability unknown: source generation header/hash is missing or mismatched"
-                        )
-                        if old.empty:
-                            unverified_new[ticker] = new
-                        continue
-                    if source_basis == "legacy-unverified" or not factors_are_valid(
-                        source_factor, new.index
-                    ):
-                        unresolved[ticker] = (
-                            "price comparability unknown: source basis or adjustment-factor evidence is incomplete"
-                        )
-                        if old.empty:
-                            unverified_new[ticker] = new
-                        continue
-
-                    if old.empty:
-                        promoted[ticker] = new
-                        promoted_factors[ticker] = source_factor
-                        promoted_basis[ticker] = source_basis
-                        promoted_generation[ticker] = str(source_generation)
-                        continue
-
-                    old_state = old_states[ticker]
-                    old_generation = old_state.get("generation_id")
-                    if (
-                        not old_generation
-                        or old_state.get("comparability_status") != "comparable"
-                        or not generation_matches(
-                            ticker, old_generation, old, old_factors[ticker], canonical_headers
-                        )
-                    ):
-                        unresolved[ticker] = (
-                            "price comparability unknown: served generation metadata/hash is missing or mismatched"
-                        )
-                        continue
-                    if (
-                        not old_basis
-                        or old_basis != source_basis
-                        or old_basis == "legacy-unverified"
-                    ):
-                        unresolved[ticker] = (
-                            "price comparability unknown: adjusted-price bases do not match"
-                        )
-                        continue
-                    if not factors_are_valid(old_factors[ticker], old.index):
-                        unresolved[ticker] = (
-                            "price comparability unknown: served adjustment-factor evidence is incomplete"
-                        )
-                        continue
-
-                    price_comparison = compare_price_return_paths(old, new)
-                    factor_comparison = compare_price_return_paths(
-                        old_factors[ticker], source_factor
-                    )
-                    if not price_comparison.get("comparable"):
-                        overlap_count = int(price_comparison.get("overlap_count", 0))
-                        reason = price_comparison.get("reason") or "adjusted return paths differ"
-                        message = f"price comparability unknown: {reason}"
-                        if overlap_count >= 2:
-                            conflicts[ticker] = {
-                                "rows": overlap_count,
-                                "max": float(price_comparison.get("max_normalized_error") or 0.0),
-                                "reason": message,
-                            }
-                        else:
-                            unresolved[ticker] = message
-                        continue
-                    if not factor_comparison.get("comparable"):
-                        overlap_count = int(factor_comparison.get("overlap_count", 0))
-                        reason = factor_comparison.get("reason") or "adjustment-factor paths differ"
-                        message = f"price comparability unknown: {reason}"
-                        if overlap_count >= 2:
-                            conflicts[ticker] = {
-                                "rows": overlap_count,
-                                "max": float(factor_comparison.get("max_normalized_error") or 0.0),
-                                "reason": message,
-                            }
-                        else:
-                            unresolved[ticker] = message
-                        continue
-
-                    price_scale = float(price_comparison["scale"])
-                    factor_scale = float(factor_comparison["scale"])
-                    if (
-                        not np.isfinite(price_scale)
-                        or price_scale <= 0
-                        or not np.isfinite(factor_scale)
-                        or factor_scale <= 0
-                    ):
-                        unresolved[ticker] = (
-                            "price comparability unknown: comparison returned an invalid scale"
-                        )
-                        continue
-                    scale_error = abs(factor_scale / price_scale - 1.0)
-                    if scale_error > _PRICE_CERTIFICATION_REL_TOL:
-                        unresolved[ticker] = (
-                            "price comparability unknown: adjusted-close and "
-                            f"adjustment-factor scales disagree ({scale_error:.8g})"
-                        )
-                        continue
-                    promoted[ticker] = new * price_scale
-                    promoted_factors[ticker] = source_factor * price_scale
-                    promoted_basis[ticker] = source_basis
-                    scales[ticker] = (price_scale, factor_scale)
-
-                skip_tickers = sorted(set(conflicts) | set(unresolved))
-                stats["price_conflict_tickers"] = len(conflicts)
-                stats["price_conflict_rows"] = sum(
-                    value["rows"] for value in conflicts.values()
-                )
-                stats["price_unknown_tickers"] = len(unresolved)
-                stats["price_conflict_reasons"] = {
-                    ticker: value["reason"] for ticker, value in conflicts.items()
-                }
-                stats["price_unknown_reasons"] = dict(unresolved)
-                stats["max_relative_divergence"] = max(
-                    (value["max"] for value in conflicts.values()), default=0.0
-                )
-
-                insert_series = {**unverified_new, **promoted}
-                promoted_prices = source_prices[
-                    source_prices.ticker.isin(insert_series)
-                ].copy()
-                for ticker, series in insert_series.items():
-                    mask = promoted_prices.ticker == ticker
-                    days = pd.to_datetime(promoted_prices.loc[mask, "date"])
-                    promoted_prices.loc[mask, "close"] = days.map(series)
-                con.register("_merge_price_rows", promoted_prices)
-                try:
-                    stats["price_candidates"] = int(
-                        con.execute(
-                            "SELECT COUNT(*) FROM _merge_price_rows s "
-                            "WHERE NOT EXISTS (SELECT 1 FROM prices p "
-                            "WHERE p.ticker=s.ticker AND p.date=s.date)"
-                        ).fetchone()[0]
-                    )
-                    if not dry_run and stats["price_candidates"]:
-                        con.execute(
-                            "INSERT INTO prices (ticker,date,close) "
-                            "SELECT s.ticker,s.date,s.close FROM _merge_price_rows s "
-                            "WHERE NOT EXISTS (SELECT 1 FROM prices p "
-                            "WHERE p.ticker=s.ticker AND p.date=s.date)"
-                        )
-                finally:
-                    con.unregister("_merge_price_rows")
-
-                if not dry_run:
-                    generation_writes = []
-                    state_writes = []
-                    for ticker in tickers:
-                        old = old_series[ticker]
-                        old_state = old_states[ticker]
-                        base_generation = old_state.get("generation_id")
-                        if ticker in skip_tickers:
-                            if not old.empty and base_generation:
-                                old_header = canonical_headers.get(
-                                    (ticker, str(base_generation))
-                                )
-                                old_basis = (
-                                    str(old_header[0])
-                                    if old_header and old_header[0]
-                                    else "legacy-unverified"
-                                )
-                                if generation_matches(
-                                    ticker, base_generation, old, old_factors[ticker],
-                                    canonical_headers
-                                ) or (
-                                    old_header is None
-                                    and str(base_generation).startswith("legacy:")
-                                ):
-                                    generation_writes.append(
-                                        (
-                                            ticker, base_generation, old,
-                                            old_factors[ticker], old_basis,
-                                        )
-                                    )
-                            candidate_generation, candidate_basis, candidate_factors = (
-                                source_candidates[ticker]
-                            )
-                            generation_writes.append(
-                                (
-                                    ticker, candidate_generation, source_series[ticker],
-                                    candidate_factors, candidate_basis,
-                                )
-                            )
-                            why = conflicts.get(ticker, {}).get("reason") or unresolved[ticker]
-                            if served_status[ticker] == "comparable":
-                                why = (
-                                    "served generation remains comparable; new fetch "
-                                    f"stored as alternate, not merged: {why}"
-                                )
-                                logger.warning("%s: %s", ticker, why)
-                            state_writes.append(
-                                (
-                                    ticker, base_generation, served_status[ticker],
-                                    candidate_generation, why,
-                                )
-                            )
-                            continue
-
-                        incoming = promoted[ticker]
-                        factors = promoted_factors[ticker]
-                        basis = promoted_basis[ticker]
-                        if old.empty:
-                            merged = incoming
-                            merged_factors = factors.reindex(merged.index)
-                            generation = promoted_generation[ticker]
-                        else:
-                            merged = _merged_prices(old, incoming)
-                            merged_factors = old_factors[ticker].reindex(merged.index)
-                            new_dates = factors.index[~factors.index.isin(old.index)]
-                            merged_factors.update(factors.reindex(new_dates))
-                            generation = _generation_id(
-                                ticker, merged, merged_factors, basis
-                            )
-                        generation_writes.append(
-                            (ticker, generation, merged, merged_factors, basis)
-                        )
-                        scale_reason = ""
-                        if ticker in scales:
-                            price_scale, factor_scale = scales[ticker]
-                            scale_reason = (
-                                f"verified adjusted return paths; close scale={price_scale:.12g}, "
-                                f"factor scale={factor_scale:.12g}"
-                            )
-                        state_writes.append(
-                            (ticker, generation, "comparable", None, scale_reason or None)
-                        )
-                    store_generations(canon, generation_writes)
-                    set_generation_states(canon, state_writes)
-                has_div = con.execute(
-                    "SELECT COUNT(*) FROM duckdb_tables() "
-                    "WHERE database_name='merge_src' AND table_name='dividends'"
-                ).fetchone()[0]
-                stats["dividend_candidates"] = 0
-                if has_div:
-                    stats["dividend_candidates"] = int(
-                        con.execute(
-                            """
-                            SELECT COUNT(*) FROM (
-                                SELECT DISTINCT ticker, ex_date
-                                FROM merge_src.dividends
-                            ) s
-                            JOIN _merge_eligible e USING (ticker)
-                            WHERE NOT EXISTS (
-                                SELECT 1 FROM dividends d
-                                WHERE d.ticker = s.ticker AND d.ex_date = s.ex_date
-                            )
-                            """
-                        ).fetchone()[0]
-                    )
-                    if not dry_run and stats["dividend_candidates"]:
-                        con.execute(
-                            """
-                            INSERT INTO dividends (ticker, ex_date, cash_amount)
-                            SELECT s.ticker, s.ex_date, s.cash_amount
-                            FROM (
-                                SELECT ticker, ex_date,
-                                       MAX(cash_amount) AS cash_amount
-                                FROM merge_src.dividends
-                                GROUP BY ticker, ex_date
-                            ) s
-                            JOIN _merge_eligible e USING (ticker)
-                            WHERE NOT EXISTS (
-                                SELECT 1 FROM dividends d
-                                WHERE d.ticker = s.ticker AND d.ex_date = s.ex_date
-                            )
-                            """
-                        )
-                if dry_run:
-                    con.execute("ROLLBACK")
-                else:
-                    con.execute("COMMIT")
-            except Exception:
-                con.execute("ROLLBACK")
-                raise
-            stats["prices_added"] = (
-                0 if dry_run else int(stats["price_candidates"])
-            )
-            stats["dividends_added"] = (
-                0 if dry_run else int(stats["dividend_candidates"])
-            )
-            stats["dry_run"] = bool(dry_run)
-        finally:
-            con.execute("DETACH merge_src")
-        if not dry_run:
-            canon.publish_snapshot()
-        return stats
-    finally:
-        canon.close()
-
-
-def verify_consumption(
-    temp_db: Path, canonical_db: Path, eligible: list[str]
-) -> int:
-    """Re-read canonical after a merge; count refreshed keys it still lacks.
-
-    The incident this closes: a writer exits 0 believing its step done while
-    canonical never received the rows. Re-reading the end product from a
-    fresh read-only connection makes "the merge happened" a checked fact
-    instead of an assumption; any nonzero return fails the writer.
-    """
-    canon = Database(canonical_db, read_only=True)
-    try:
-        con = canon.conn
-        # duckdb 1.5.x cannot bind ATTACH paths as parameters.
-        attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
-        con.execute(f"ATTACH '{attach_path}' AS verify_src (READ_ONLY)")
-        try:
-            con.execute("CREATE TEMP TABLE _verify_eligible (ticker VARCHAR)")
-            con.executemany(
-                "INSERT INTO _verify_eligible VALUES (?)",
-                [(t,) for t in sorted({str(t).strip().upper() for t in eligible})],
-            )
-            has_generation_state = int(con.execute(
-                "SELECT COUNT(*) FROM duckdb_tables() "
-                "WHERE table_name='price_generation_state'"
-            ).fetchone()[0]) > 0
-            has_generation_values = int(con.execute(
-                "SELECT COUNT(*) FROM duckdb_tables() "
-                "WHERE table_name='price_generation_values'"
-            ).fetchone()[0]) > 0
-            rejected_candidate_exclusion = ""
-            if has_generation_state and has_generation_values:
-                rejected_candidate_exclusion = """
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM price_generation_state g
-                        JOIN price_generation_values v
-                          ON v.ticker=g.ticker
-                         AND v.generation=g.alternate_generation
-                         AND v.date=s.date
-                        WHERE g.ticker=s.ticker
-                          AND g.served_generation IS NOT NULL
-                          AND g.alternate_generation IS NOT NULL
-                          AND g.reason IS NOT NULL
-                          AND EXISTS (
-                              SELECT 1 FROM price_generation_values served_any
-                              WHERE served_any.ticker=g.ticker
-                                AND served_any.generation=g.served_generation
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM price_generation_values served_date
-                              WHERE served_date.ticker=g.ticker
-                                AND served_date.generation=g.served_generation
-                                AND served_date.date=s.date
-                          )
-                    )
-                """
-            missing = int(
-                con.execute(
-                    f"""
-                    SELECT COUNT(*) FROM verify_src.prices s
-                    JOIN _verify_eligible e USING (ticker)
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM prices p
-                        WHERE p.ticker = s.ticker AND p.date = s.date
-                    ){rejected_candidate_exclusion}
-                    """
-                ).fetchone()[0]
-            )
-            has_div = con.execute(
-                "SELECT COUNT(*) FROM duckdb_tables() "
-                "WHERE database_name='verify_src' AND table_name='dividends'"
-            ).fetchone()[0]
-            if has_div:
-                missing += int(
-                    con.execute(
-                        """
-                        SELECT COUNT(*) FROM (
-                            SELECT DISTINCT ticker, ex_date FROM verify_src.dividends
-                        ) s
-                        JOIN _verify_eligible e USING (ticker)
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM dividends d
-                            WHERE d.ticker = s.ticker AND d.ex_date = s.ex_date
-                        )
-                        """
-                    ).fetchone()[0]
-                )
-            return missing
-        finally:
-            con.execute("DETACH verify_src")
-    finally:
-        canon.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1185,24 +393,26 @@ def main(argv: list[str] | None = None) -> int:
 
     merge_stats: dict | None = None
     try:
+        today = date.today()
         report = refresh_prices(
             args.source_db,
             args.db,
             start=args.start,
-            end=args.end,
+            end=args.end or refresh_end_date(today),
+            created_at=datetime.now(),
             max_staleness_days=args.max_staleness_days,
             force=args.force,
             skip_dividends=args.skip_dividends,
         )
         if args.merge_into is not None:
-            merge_stats = merge_temp_into_canonical(
+            merge_stats = merge_price_database(
                 args.db,
                 args.merge_into,
                 report.eligible_assets,
                 dry_run=args.merge_dry_run,
             )
             if not args.merge_dry_run:
-                missing = verify_consumption(
+                missing = unmerged_keys(
                     args.db, args.merge_into, report.eligible_assets
                 )
                 if missing:
@@ -1220,15 +430,9 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"refresh: rows={report.price_rows} resolved={report.resolved_tickers}/"
         f"{len(report.eligible_assets)} range={report.first_date}..{report.last_date} "
-        f"window_end={report.window_end} rejected={report.rejected_observations} "
+        f"window_end={report.window_end} "
         f"stale={len(report.stale_tickers)}"
     )
-    if report.unresolved_tickers:
-        print(
-            "  unresolved: "
-            + ", ".join(report.unresolved_tickers[:20])
-            + ("..." if len(report.unresolved_tickers) > 20 else "")
-        )
     if report.unavailable_tickers:
         print(
             "  unavailable (no price history in window): "

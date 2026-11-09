@@ -36,6 +36,10 @@ from analyzer.freshness import (
 from analyzer.persistence.price_repository import previous_nyse_session
 from scripts import doctor as doctor_mod
 
+from analyzer.persistence.price_repository import Comparability
+
+from .conftest import seed_price
+
 REPO = Path(__file__).resolve().parents[1]
 
 # Fixed clock: 2026-11-01 12:00 UTC (a Sunday; only used as an epoch).
@@ -136,9 +140,8 @@ class DoctorIntegrationTest(TestCase):
 
     def _build_canonical(self, path: Path) -> None:
         con = duckdb.connect(str(path))
-        con.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
         session = previous_nyse_session(date.today() - timedelta(days=1)).date()
-        con.execute("INSERT INTO prices VALUES ('AAPL', ?, 1.0)", [session])
+        seed_price(con, "AAPL", session)
         con.execute(
             "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
         )
@@ -149,13 +152,9 @@ class DoctorIntegrationTest(TestCase):
             "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
         )
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
-        con.execute(
-            "CREATE TABLE price_generation_state (comparability VARCHAR)"
-        )
-        con.execute(
-            "INSERT INTO price_generation_state VALUES ('comparable'), ('comparable'), "
-            "('comparable'), ('unknown')"
-        )
+        for ticker in ("MSFT", "GOOG"):
+            seed_price(con, ticker, session)
+        seed_price(con, "XYZ", session, Comparability.UNKNOWN)
         con.close()
 
     def _run(self, state: Path | None = None) -> tuple[int, str]:

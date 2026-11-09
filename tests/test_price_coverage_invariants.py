@@ -2,14 +2,18 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import pandas as pd
 
+from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import Comparability, PriceRepository
 from analyzer.price_source import (
     YFinancePriceSource,
+    adjusted_paths_agree,
     certify_adjusted_price_generations,
     publish_price_generation_certification,
 )
+
+from .conftest import put_prices
 
 
 def _fetch(closes, factors):
@@ -32,95 +36,64 @@ def test_factor_step_cannot_certify_a_fake_split_sized_adjusted_jump():
     assert not result["certified"]
 
 
-def test_scale_equivalent_price_paths_pass_but_shape_change_does_not():
-    from analyzer.price_source import compare_price_return_paths
-
-    dates = pd.date_range("2024-01-02", periods=4, freq="B")
-    old = pd.Series([100.0, 120.0, 90.0, 150.0], index=dates)
-
-    scaled = compare_price_return_paths(old, old * 7.25)
-    assert scaled["comparable"]
-    assert scaled["overlap_count"] == 4
-    assert scaled["max_normalized_error"] == 0.0
-    assert np.isfinite(scaled["scale"]) and scaled["scale"] > 0
-
-    changed_shape = compare_price_return_paths(
-        old, pd.Series([100.0, 100.0, 200.0, 100.0], index=dates)
-    )
-    assert not changed_shape["comparable"]
-    assert changed_shape["overlap_count"] == 4
+def _path(closes):
+    dates = pd.date_range("2024-01-02", periods=len(closes), freq="B")
+    return pd.DataFrame({"close": closes, "adjustment_factor": 1.0}, index=dates)
 
 
-class _QueryResult:
-    def __init__(self, *, row=None, frame=None):
-        self.row = row
-        self.frame = frame
+def test_scale_equivalent_price_paths_agree_but_shape_change_does_not():
+    old = _path([100.0, 120.0, 90.0, 150.0])
 
-    def fetchone(self):
-        return self.row
+    scaled = adjusted_paths_agree(old, old * 7.25)
+    assert scaled.agrees
+    assert scaled.overlap_count == 4
+    assert scaled.max_close_error == 0.0
+    assert scaled.scale == 1 / 7.25
 
-    def fetchdf(self):
-        return self.frame
-
-
-class _ReadOnlyPriceDB:
-    is_read_only = True
-
-    def __init__(self):
-        self.conn = self
-
-    def execute(self, query, _parameters=None):
-        if "duckdb_tables()" in query:
-            return _QueryResult(row=(0,))
-        if "FROM prices" in query and query.lstrip().startswith("SELECT ticker, date, close"):
-            return _QueryResult(frame=pd.DataFrame(columns=["ticker", "date", "close"]))
-        raise AssertionError(f"unexpected synthetic query: {query}")
+    changed_shape = adjusted_paths_agree(old, _path([100.0, 100.0, 200.0, 100.0]))
+    assert not changed_shape.agrees
+    assert changed_shape.overlap_count == 4
 
 
-def test_close_only_payload_is_not_served_as_adjusted_comparable_prices():
-    source = YFinancePriceSource(
-        SimpleNamespace(data=SimpleNamespace(data_dir=".")),
-        read_only=True,
-        db=_ReadOnlyPriceDB(),
-    )
-    dates = pd.date_range("2024-01-02", periods=2, freq="B")
-    columns = pd.MultiIndex.from_tuples([("Close", "AAA")])
-    close_only = pd.DataFrame([[100.0], [101.0]], index=dates, columns=columns)
-    source._download_yfinance = lambda *_args: close_only
+def test_close_only_payload_is_not_stored_or_served(tmp_path):
+    with Database(tmp_path / "prices.duckdb") as db:
+        source = YFinancePriceSource(
+            SimpleNamespace(data=SimpleNamespace(data_dir=str(tmp_path))), db=db
+        )
+        dates = pd.date_range("2024-01-02", periods=2, freq="B")
+        columns = pd.MultiIndex.from_tuples([("Close", "AAA")])
+        close_only = pd.DataFrame([[100.0], [101.0]], index=dates, columns=columns)
+        source._download_yfinance = lambda *_args: close_only
 
-    prices = source._fetch_and_merge_prices(
-        ["AAA"], {"AAA": "AAA"}, {"AAA": "AAA"}, pd.DataFrame(),
-        dates[0].date(), dates[-1].date(), ["AAA"], [],
-    )
+        prices = source._fetch_and_merge_prices(
+            ["AAA"], {"AAA": "AAA"}, {"AAA": "AAA"}, pd.DataFrame(),
+            dates[0].date(), dates[-1].date(), ["AAA"],
+        )
 
-    assert prices.attrs["price_generation_state"]["AAA"]["comparability_status"] != "comparable"
-
-
-class _RecordingConnection:
-    def __init__(self):
-        self.writes = []
-
-    def execute(self, query, parameters):
-        self.writes.append((query, parameters))
+        assert "AAA" not in prices.columns
+        assert PriceRepository(db.conn).latest_date() is None
 
 
-def test_failed_candidate_keeps_previously_comparable_served_generation():
-    connection = _RecordingConnection()
-    db = SimpleNamespace(conn=connection)
-    old_state = {
-        "generation_id": "served-v1",
-        "comparability_status": "comparable",
-        "alternate_generation": None,
-        "reason": "previously certified",
-    }
+def test_failed_candidate_keeps_previously_comparable_served_generation(tmp_path):
+    with Database(tmp_path / "prices.duckdb") as db:
+        put_prices(db, pd.DataFrame({"AAA": [1.0, 2.0]}, index=pd.date_range("2024-01-02", periods=2, freq="B")))
+        old_state = {
+            "generation_id": "test:AAA",
+            "comparability_status": Comparability.COMPARABLE,
+            "alternate_generation": None,
+            "reason": "previously certified",
+        }
 
-    published = publish_price_generation_certification(
-        db,
-        "AAA",
-        {"certified": False, "generation_id": "candidate-v2", "reason": "shape mismatch"},
-        old_state,
-    )
+        published = publish_price_generation_certification(
+            db,
+            "AAA",
+            {"certified": False, "generation_id": "candidate-v2", "reason": "shape mismatch"},
+            old_state,
+        )
 
-    assert published["generation_id"] == "served-v1"
-    assert published["comparability_status"] == "comparable"
-    assert connection.writes[0][1][1:4] == ["served-v1", "comparable", "candidate-v2"]
+        assert published["generation_id"] == "test:AAA"
+        assert published["comparability_status"] is Comparability.COMPARABLE
+        assert db.conn.execute(
+            "SELECT served_generation, comparability, alternate_generation "
+            "FROM price_generation_state"
+        ).fetchall() == [("test:AAA", "comparable", "candidate-v2")]

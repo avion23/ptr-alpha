@@ -30,11 +30,10 @@ from analyzer.ocr.common import (
     GeminiOutputError as GeminiOutputError,
     inspect_cached_response,
     parse_gemini_output,
-    pdf_sha256,
     validate_transactions,
 )
 
-from analyzer.ocr.paths import DATA_DIR, STAGING_ROOT
+from analyzer.ocr.paths import DATA_DIR
 from analyzer.ocr.normalization import (
     CACHE_ROW_COLUMNS, canonical_row_projection, normalize_rows,
     typed_instrument_fields,

@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from analyzer.member_ranking.buyer_scoring import equity_rejection_reason
+from analyzer.trade_eligibility import equity_rejection_reason
 
 
 def _equity_transaction_row(row):

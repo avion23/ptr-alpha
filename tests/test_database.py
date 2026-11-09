@@ -12,7 +12,6 @@ from analyzer.persistence.transaction_repository import (
     normalize_frame,
 )
 
-from scripts.purge_phantom_rows import count_phantom_rows, purge_phantom_rows
 from .conftest import DatabaseTestCase
 import pytest
 
@@ -2499,24 +2498,6 @@ class TestPhantomPurge(DatabaseTestCase):
         """,
             [doc_id, ticker, asset_description],
         )
-
-    def test_purge_script_dry_run_counts_and_execute_deletes_duplicates(self):
-        self._insert_transaction("doc-null-dupe", None, "Bond A")
-        self._insert_transaction("doc-null-dupe", None, "Bond A")
-        self._insert_transaction("doc-null-dupe", None, "Bond B")
-        self._insert_transaction("doc-ticker", "AAPL", "Apple")
-
-        counts = count_phantom_rows(self.db.conn)
-        self.assertEqual(counts, {True: 1})
-
-        stats = purge_phantom_rows(self.db.conn)
-        self.assertEqual(stats, {"before": 4, "deleted": 1, "after": 3})
-        self.assertEqual(count_phantom_rows(self.db.conn), {})
-        remaining = self.db.conn.execute(
-            "SELECT COUNT(*) FROM transactions"
-        ).fetchone()[0]
-        self.assertEqual(remaining, 3)
-
 
 class TestSourceReports(DatabaseTestCase):
     COLUMNS = [

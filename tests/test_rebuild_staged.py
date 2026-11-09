@@ -155,12 +155,11 @@ def test_house_parse_source_recognizes_all_validated_llm_backends():
 def test_required_house_scope_matches_production_inputs_not_full_archive():
     from scripts import rebuild_staged
 
-    required = set(rebuild_staged.REQUIRED_HOUSE_YEARS)
-    assert set(range(2021, 2026)).issubset(required)
-    assert date.today().year in required
-    assert max(2015, date.today().year - 1) in required
-    assert 2015 not in required
-    assert required.issubset(set(rebuild_staged.HOUSE_YEARS))
+    today = date(2026, 11, 9)
+    required = set(rebuild_staged.required_house_years(today))
+    assert required == {2021, 2022, 2023, 2024, 2025, 2026}
+    assert required.issubset(set(rebuild_staged.house_years(today)))
+    assert rebuild_staged.house_years(today)[0] == 2015
 
 
 def test_senate_ingest_rejects_generation_provenance_rewrite(tmp_path):

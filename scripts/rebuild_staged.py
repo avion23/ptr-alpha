@@ -79,19 +79,29 @@ from scripts.audit_generation import (  # noqa: E402
 _parse_pdf_worker = _parser_cascade.parse_pdf_worker
 ParserCascadeError = _parser_cascade.ParserCascadeError
 
-HOUSE_YEARS = list(range(2015, date.today().year + 1))
+VALIDATION_HOUSE_YEARS = tuple(range(2021, 2026))
 # Production requires a complete current House generation. Historical House
 # completeness is required only for the years consumed by the fixed validation
 # window, plus the immediately prior year needed by a cross-year 28-day live
 # disclosure window. Older archives may remain staged/incomplete without
 # blocking promotion because they are not production inputs.
-VALIDATION_HOUSE_YEARS = tuple(range(2021, 2026))
-REQUIRED_HOUSE_YEARS = tuple(
-    sorted(
-        set(VALIDATION_HOUSE_YEARS)
-        | {max(2015, date.today().year - 1), date.today().year}
+
+
+def house_years(today: date) -> list[int]:
+    """Every House archive year from 2015 through ``today``'s year."""
+    return list(range(2015, today.year + 1))
+
+
+def required_house_years(today: date) -> tuple[int, ...]:
+    """House years that must be complete before promotion."""
+    return tuple(
+        sorted(
+            set(VALIDATION_HOUSE_YEARS)
+            | {max(2015, today.year - 1), today.year}
+        )
     )
-)
+
+
 SENATE_START = date(2024, 1, 1)
 PRICE_START = date(2014, 1, 1)
 
@@ -252,7 +262,7 @@ def _house_fetch_year(
 def house_fetch(args) -> None:
     staging = Path(args.staging)
     manifest = _load_manifest(staging)
-    years = [int(y) for y in args.years] if args.years else HOUSE_YEARS
+    years = [int(y) for y in args.years] if args.years else house_years(date.today())
     src = None
     try:
         src = _house_source(staging)
@@ -1008,7 +1018,7 @@ def _local_ocr_only():
 def house_parse(args) -> None:
     staging = Path(args.staging)
     manifest = _load_manifest(staging)
-    years = [int(y) for y in args.years] if args.years else HOUSE_YEARS
+    years = [int(y) for y in args.years] if args.years else house_years(date.today())
     with _local_ocr_only():
         db = Database(staging / "congress.duckdb", read_only=False)
         try:
@@ -1204,7 +1214,7 @@ def house_cache_ocr(args) -> None:
     """Consume immutable, schema-validated Gemini caches without model I/O."""
     staging = Path(args.staging)
     manifest = _load_manifest(staging)
-    years = [int(y) for y in args.years] if args.years else list(REQUIRED_HOUSE_YEARS)
+    years = [int(y) for y in args.years] if args.years else list(required_house_years(date.today()))
     cache_dir = Path(args.cache_dir) if args.cache_dir else _REPO_ROOT / "data" / "gemini_cache"
     db = Database(staging / "congress.duckdb", read_only=False)
     try:
@@ -1636,7 +1646,7 @@ def _verify_house_phase(db: Database, house_manifest, checks: dict):
     """Verify declared House generations and their artifact report bindings."""
     incomplete_years: list[int] = []
     report_checks: dict = {}
-    for year in REQUIRED_HOUSE_YEARS:
+    for year in required_house_years(date.today()):
         entry = (
             house_manifest.get(str(year))
             if isinstance(house_manifest, dict)
@@ -2148,10 +2158,10 @@ def verify(args) -> None:
             "rebuild_scope_present",
             isinstance(scope, dict)
             and isinstance(scope_years, list)
-            and set(REQUIRED_HOUSE_YEARS).issubset(set(scope_years))
+            and set(required_house_years(date.today())).issubset(set(scope_years))
             and bool(scope.get("senate_start"))
             and bool(scope.get("price_start")),
-            f"scope={scope} required_house_years={list(REQUIRED_HOUSE_YEARS)}",
+            f"scope={scope} required_house_years={list(required_house_years(date.today()))}",
         )
         house_manifest = manifest.get("house")
         try:
@@ -2163,8 +2173,8 @@ def verify(args) -> None:
         _check(
             checks,
             "house_scope_declared",
-            set(REQUIRED_HOUSE_YEARS).issubset(declared_house_years),
-            f"declared={sorted(declared_house_years)} required={list(REQUIRED_HOUSE_YEARS)}",
+            set(required_house_years(date.today())).issubset(declared_house_years),
+            f"declared={sorted(declared_house_years)} required={list(required_house_years(date.today()))}",
         )
 
         incomplete_years, house_report_checks = _verify_house_phase(
@@ -2533,7 +2543,7 @@ def repair_audit_gaps(args) -> None:
             ),
         }
         # refresh house manifest unresolved state
-        for year in HOUSE_YEARS:
+        for year in house_years(date.today()):
             house = manifest.get("house", {}).get(str(year))
             if house is None:
                 continue
@@ -3056,7 +3066,7 @@ def house_activate(args) -> None:
     manifest = _load_manifest(staging)
     db = Database(staging / "congress.duckdb", read_only=False)
     try:
-        for year in HOUSE_YEARS:
+        for year in house_years(date.today()):
             house = manifest.get("house", {}).get(str(year))
             if house is None:
                 continue
@@ -3260,8 +3270,8 @@ def _bootstrap(args) -> None:
         "created_at": _now(),
         "git_sha": _git_sha(),
         "scope": {
-            "house_years": HOUSE_YEARS,
-            "required_house_years": list(REQUIRED_HOUSE_YEARS),
+            "house_years": house_years(date.today()),
+            "required_house_years": list(required_house_years(date.today())),
             "senate_start": str(SENATE_START),
             "price_start": str(PRICE_START),
         },

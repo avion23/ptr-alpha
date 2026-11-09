@@ -22,7 +22,10 @@ from analyzer.persistence.ownership import (
     publication_pointer,
     resolve_read_path,
 )
-from analyzer.persistence.parse_run_repository import ParseRunRepository
+from analyzer.persistence.parse_run_repository import (
+    ParseRunRepository,
+    backfill_parse_run_sources,
+)
 from analyzer.persistence.price_repository import PriceRepository
 from analyzer.persistence.source_report_repository import SourceReportRepository
 from analyzer.persistence.ticker_overlay_repository import TickerOverlayRepository
@@ -32,7 +35,6 @@ from analyzer.persistence.transaction_repository import (
 )
 from analyzer.persistence.work_repository import WorkRepository
 
-# Compatibility export for operational callers; the leaf owns the fragment.
 from analyzer.sql_fragments import HOUSE_PARSE_SOURCE as _HOUSE_PARSE_SOURCE
 from analyzer.ticker_resolver import TickerResolver
 
@@ -896,8 +898,16 @@ class Database:
                 self.conn.execute("ALTER TABLE parse_run_versions ADD COLUMN rowset_created_at TIMESTAMP")
                 # Keep INSERT ... SELECT * archives in base-table column order.
                 self.conn.execute("CREATE OR REPLACE TABLE parse_run_versions AS SELECT * EXCLUDE (retired_at), retired_at FROM parse_run_versions")
+        if "source" not in columns:
+            self.conn.execute("ALTER TABLE pdf_parse_runs ADD COLUMN source VARCHAR")
+            tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
+            if "parse_run_versions" in tables:
+                self.conn.execute("ALTER TABLE parse_run_versions ADD COLUMN source VARCHAR")
+                self.conn.execute("CREATE OR REPLACE TABLE parse_run_versions AS SELECT * EXCLUDE (retired_at), retired_at FROM parse_run_versions")
         self.conn.execute("CREATE TABLE IF NOT EXISTS parse_run_versions AS "
                           "SELECT *, CURRENT_TIMESTAMP AS retired_at FROM pdf_parse_runs WHERE FALSE")
+        for table in ("pdf_parse_runs", "parse_run_versions"):
+            backfill_parse_run_sources(self.conn, table)
 
     def _init_source_reports_table(self) -> None:
         self.conn.execute(f"""
@@ -1531,13 +1541,13 @@ class Database:
                     INSERT INTO pdf_parse_runs (
                         doc_id, year, parser_version, status, engines_attempted,
                         raw_row_count, transaction_count, error_message,
-                        artifact_sha256, ingestion_generation
+                        artifact_sha256, ingestion_generation, source
                     )
                     SELECT
                         p.doc_id, p.year, p.parser_version, p.status,
                         p.engines_attempted, p.raw_row_count,
                         p.transaction_count, p.error_message,
-                        p.artifact_sha256, ?
+                        p.artifact_sha256, ?, p.source
                     FROM pdf_parse_runs p
                     JOIN house_pdf_artifacts old_artifact
                       ON old_artifact.doc_id = p.doc_id

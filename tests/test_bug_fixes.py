@@ -353,6 +353,10 @@ class TestPriceAcquisitionCorrectness(DatabaseTestCase):
             source.get_prices(["AAPL"], date(2025, 1, 6), date(2025, 1, 10))
             download.assert_called_once()
 
+    def test_national_days_of_mourning_are_not_sessions(self):
+        for closed in (date(2018, 12, 5), date(2025, 1, 9)):
+            self.assertEqual(len(nyse_sessions(closed, closed)), 0, closed)
+
     def test_new_year_2022_does_not_close_2021_12_31(self):
         sessions = nyse_sessions(date(2021, 12, 31), date(2022, 1, 3))
 

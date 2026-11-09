@@ -2,8 +2,7 @@
 # Weekly price/dividend refresh -> merged into canonical the same night.
 # Tracked source of truth; the live crontab must match cron/crontab.txt
 # (scripts/doctor.py enforces this daily). Outputs stay under data/, which
-# stays gitignored. Contract: cron/README.md and
-# docs/reviews/cron-contract-20261018.md.
+# stays gitignored. Contract: cron/README.md.
 set -Eeuo pipefail
 
 readonly repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -27,7 +27,7 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
 | `src/analyzer/persistence/` | DuckDB database facade and repositories for canonical views, generations, provenance, prices, and parse reports |
 | `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
-| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and distinct-buyer counting |
+| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and purchase preparation |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
 | `scripts/` | Audits, reparsing, OCR, staging, reconciliation, refresh, and operational tools |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
@@ -56,15 +56,15 @@ Official House and Senate sources remain authoritative and are stored together i
 
 `member-score` estimates a member's edge from **Q1**, the excess return of that member's own purchases, measured from the first market-session close on or after the transaction date through the last close on or before transaction date + 90 calendar days. Stock and SPY use the same dates and adjusted closes.
 
-The model partially pools each member's matured Q1 observations under a normal-normal prior. A unit is a member/ticker/calendar-quarter group; its episodes must have been disclosed and their Q1 outcome windows must have closed before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the amount of history. This is a statistical estimate, not a causal finding that the member trades on inside information.
+The model partially pools each member's matured Q1 observations under a normal-normal prior. A unit is a 90-day block: for one member and ticker, a block starts at the first purchase and absorbs later purchases less than 90 days after it, so units never share Q1 days. Its episodes must have been disclosed and their Q1 outcome windows must have closed before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the amount of history. This is a statistical estimate, not a causal finding that the member trades on inside information.
 
-For `recommend --as-of t --rule summed-edge`, a purchase is active when it was disclosed by `t` and `t` is no later than 90 days after its transaction date. This is the default rule. The stock edge is
+For `recommend --as-of t --rule summed-edge`, a purchase (or sale) is active when it was disclosed by `t` and `t` is no later than 90 days after its **disclosure** date. This is the default rule. The stock edge is
 
 ```text
-edge = A (m - mu)
+edge = A_buy (m - mu) - A_sell max(m - mu, 0)
 ```
 
-where `A` marks active member-stock purchases and `m` is the member posterior mean. The summed-edge rule ranks by this edge and reports uncertainty plus entry/current price references. The price references are informational; the entry-price rule is undecided. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
+where `A_buy` and `A_sell` mark active member-stock purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). The summed-edge rule ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 (members cannot be told apart) `recommend` prints a warning and ranks by the buyers' unit-weighted raw mean excess over `mu`. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
 
 `recommend` also accepts `--rule oldtool-july` and `--rule oldtool-august`. Each reconstructs its corresponding historical member-track-record ranking over a 90-day public-disclosure window. It ranks every ticker with at least two distinct buyers and a positive score, shows `num_buyers` so three-or-more-buyer names are visible, and prints the window size (purchases, tickers, latest disclosure) and how many tickers the positive-only filter removed. If no ticker has two buyers it prints the top single-buyer tickers, labelled as such. Top-20 cap. The two variants retain their different training windows. The port uses Bioguide identity and current purchase eligibility; its output prints those adaptations and the legacy label convention. The July port applies a positive-only filter even though that filter was absent from its original version.
 
@@ -96,8 +96,6 @@ excess return = (stock_exit / stock_entry - 1)
 ```
 
 Q1 is used to estimate and test member informedness. Q2 is a separate measure of what a follower might have experienced after public disclosure; it is not used by the current member score or `member-score-eval`, and it is not a complete realized-portfolio return. A price label is complete only when both stock and SPY have the required endpoints. Missing or immature windows stay missing rather than becoming zero or shortened returns.
-
-An explicitly evidenced terminal event may use the security's actual final trading session, with SPY on that same session. Such an outcome is usable only after both its exit and the evidence's public availability date; stale price tails alone are not terminal evidence. This path is programmatic only until a caller supplies that evidence.
 
 ### What is mathematically solid
 
@@ -180,9 +178,10 @@ resume the coordinator and publish a fresh snapshot. Do not bypass the lease
 or infer permission from a process-name scan. Maintenance edits to a working
 database do not by themselves replace an already published read version.
 
-Price certification and rebaseline reporting use a pinned published snapshot.
-Their `--apply` mode instead acquires the maintenance lease, then computes,
-validates, and applies its plan using one working-database connection. A plan
+`scripts/certify_price_generations.py` dry-runs on a pinned published snapshot.
+Its `--apply` mode instead acquires the maintenance lease, makes a reflink copy of
+the database under `data/backups/`, then computes, validates, and applies its plan
+using one working-database connection. A plan
 computed from an older published version is never reused for mutation. If
 ownership is busy, request a handoff; do not retry against a snapshot as a
 write substitute.

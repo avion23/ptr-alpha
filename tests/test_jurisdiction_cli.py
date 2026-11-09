@@ -50,9 +50,9 @@ def test_jurisdiction_eval_records_one_contrast_and_preserves_prior_results(tmp_
     assert not (tmp_path / "congress.duckdb.snapshots").exists()
 
 
-def test_summed_edge_recommendations_show_jurisdiction_for_active_purchases(tmp_path, monkeypatch):
+def _recommend_output(monkeypatch, member_outcomes):
     rows = []
-    for person, outcomes in (("A", (10.0, 12.0)), ("B", (-10.0, -12.0))):
+    for person, outcomes in member_outcomes:
         for year, outcome in zip((2023, 2024), outcomes):
             rows.append({"person_id": person, "ticker": "OLD", "transaction_date": pd.Timestamp(year, 1, 3),
                          "disclosure_date": pd.Timestamp(year, 1, 10), "q1": outcome, "q1_status": "ok",
@@ -83,9 +83,23 @@ def test_summed_edge_recommendations_show_jurisdiction_for_active_purchases(tmp_
     monkeypatch.setattr("analyzer.committee_jurisdiction.load_jurisdiction",
                         lambda: (SimpleNamespace(summarize_purchases=summarize), {"sic_basis": "synthetic current SIC"}))
     result = CliRunner().invoke(cli.app, ["recommend", "--as-of", "2026-08-31"])
+    return result, summarized, db
+
+
+def test_summed_edge_recommendations_show_jurisdiction_for_active_purchases(tmp_path, monkeypatch):
+    result, summarized, db = _recommend_output(
+        monkeypatch, (("A", (10.0, 12.0)), ("B", (-10.0, -12.0)))
+    )
     assert result.exit_code == 0, result.output
     assert "jurisdiction_within_buyers" in result.output
     assert "within" in result.output
     assert len(summarized) == 1
     assert summarized[0]["ticker"].tolist() == ["EX"]
     assert db.closed
+
+
+def test_recommend_prints_raw_ranking_with_warning_when_tau2_is_zero(monkeypatch):
+    result, _, _ = _recommend_output(monkeypatch, (("A", (10.0, 14.0)), ("B", (14.0, 10.0))))
+    assert result.exit_code == 0, result.output
+    assert "WARNING: tau^2 == 0" in result.output
+    assert "EX" in result.output

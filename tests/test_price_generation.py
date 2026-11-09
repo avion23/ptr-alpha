@@ -160,8 +160,8 @@ def test_split_adjusted_close_needs_no_factor_and_factor_steps_are_not_splits():
         {"fetch-a": unadjusted_close, "fetch-b": unadjusted_close.copy()},
         pd.DataFrame(columns=["ex_date", "cash_amount"]),
     )
-    assert not result["certified"]
-    assert "raw split-like jump lacks factor evidence" in result["reason"]
+    assert result["certified"]
+    assert result["stats"]["raw_jump_dates"] == ["2024-01-03"]
 
 
 def test_dividend_on_first_stored_session_needs_no_unavailable_prior_close():

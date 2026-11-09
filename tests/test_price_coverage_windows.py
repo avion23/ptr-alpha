@@ -537,15 +537,14 @@ def test_missing_adjustment_factors_are_not_repaired(connection):
     assert result.reason is WindowUnavailableReason.INVALID_GENERATION_EVIDENCE
 
 
-def test_split_like_unadjusted_close_path_fails_certification(connection):
+def test_large_one_day_move_without_factor_step_is_a_genuine_move(connection):
     days = (ENTRY, date(2024, 1, 3), EXIT)
     _generation(connection, "AAA", "g1", days, [100.0, 50.0, 51.0], [1.0] * 3)
     _generation(connection, "AAA", "g2", days, [200.0, 100.0, 102.0], [2.0] * 3)
 
     result = _window(connection, exit_date=EXIT)
 
-    assert isinstance(result, WindowUnavailable)
-    assert result.reason is WindowUnavailableReason.WINDOW_NOT_COMPARABLE
+    assert isinstance(result, ComparablePriceWindow)
 
 
 def test_one_stored_generation_reports_insufficient_independent_evidence(connection):

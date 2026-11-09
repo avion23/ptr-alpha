@@ -4,7 +4,7 @@ No database is opened. Inventory Python ASTs in src/ and scripts/ (not docs or
 comments). Exemptions below are exact path:qualified-function -> site counts,
 with an inline reason; never exempt a whole module. A new site in an existing
 exempt function also requires review. Caller-owned loaders remain monitored at
-every call site. Prefer canonical_decision/canonical_as_of to new exemptions.
+every call site. Prefer an explicit `with db.canonical_as_of(day):` to new exemptions.
 
 This is an architectural tripwire, not SQL/data-flow verification: dynamic SQL,
 reflection, and cross-module aliases still require review and behavioral tests.
@@ -104,26 +104,15 @@ def inventory(source, path):
     """Yield (owner, line, protected) for SQL strings and loader calls."""
     tree = ast.parse(source, filename=path)
 
-    def walk(node, owner="<module>", protected=False, scopes=frozenset()):
+    def walk(node, owner="<module>", protected=False):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             owner = node.name if owner == "<module>" else f"{owner}.{node.name}"
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                protected = any(isinstance(d, ast.Call) and
-                                _name(d.func) == "canonical_decision"
-                                for d in node.decorator_list)
-                # The existing helpers bind conditional canonical_as_of contexts.
-                scopes = frozenset(
-                    target.id for stmt in ast.walk(node)
-                    if isinstance(stmt, ast.Assign)
-                    and any(isinstance(c, ast.Call) and _name(c.func) == "canonical_as_of"
-                            for c in ast.walk(stmt.value))
-                    for target in stmt.targets if isinstance(target, ast.Name)
-                )
+                protected = False
         if isinstance(node, (ast.With, ast.AsyncWith)):
             protected = protected or any(
-                (isinstance(item.context_expr, ast.Name) and item.context_expr.id in scopes)
-                or (isinstance(item.context_expr, ast.Call)
-                    and _name(item.context_expr.func) == "canonical_as_of")
+                isinstance(item.context_expr, ast.Call)
+                and _name(item.context_expr.func) == "canonical_as_of"
                 for item in node.items
             )
         # JoinedStr must be inspected as one SQL fragment, without counting its
@@ -143,7 +132,7 @@ def inventory(source, path):
                 # as well as checking the helper's underlying read above.
                 yield f"{path}:{owner}", node.lineno, True
         for child in ast.iter_child_nodes(node):
-            yield from walk(child, owner, protected, scopes)
+            yield from walk(child, owner, protected)
 
     yield from walk(tree)
 
@@ -178,22 +167,18 @@ def test_inventory_detects_new_unscoped_readers():
         assert sites and not any(protected for _, _, protected in sites)
 
 
-def test_inventory_recognizes_only_scoped_sites():
+def test_inventory_recognizes_only_explicit_scope_blocks():
     source = '''
-@canonical_decision("as_of")
-def decorated(db, as_of):
-    return db.get_transactions(2025)
-
-def context(db, as_of):
+def silent_fallback(db, as_of):
     scope = db.canonical_as_of(as_of) if hasattr(db, "canonical_as_of") else nullcontext()
     with scope:
         db.get_transactions(2025)
-    db.get_transactions(2025)
 
 def direct(db, as_of):
     with db.canonical_as_of(as_of):
         db.conn.execute(f"SELECT * FROM canonical_transactions WHERE id = {1}")
+    db.get_transactions(2025)
 '''
     assert [protected for _, _, protected in inventory(source, "synthetic.py")] == [
-        True, True, False, True,
+        False, True, False,
     ]

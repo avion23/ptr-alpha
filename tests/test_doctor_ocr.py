@@ -121,7 +121,7 @@ class MonitoringChecksContractTest(TestCase):
     def test_end_to_end_surface_is_unchanged(self):
         con = duckdb.connect(":memory:")
         self.assertEqual(
-            2, len(end_to_end_checks(con)),
+            2, len(end_to_end_checks(con, TODAY)),
             "the end-to-end contract must not grow silently",
         )
 

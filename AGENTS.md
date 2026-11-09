@@ -24,7 +24,11 @@ Everything else serves the chain: filings -> rows -> ticker, member, price -> me
 - Electronic House filings (doc id starts `20`, 5,692 filings) have a text layer. The deterministic parser reads them. No model call is needed.
 - Scanned House filings (doc id starts `8` or `9`, 2,029 filings) are images, often handwritten. Tesseract and Docling do not read them (measured 2026-11-06: 9 accepted of 4,176 attempts). They need a vision model.
 - The pipeline's vision lane calls Z.AI `glm-5.3-flash` over the Z.AI API (`python -m analyzer.cli pipeline`). In code and the database the lane is named `glm`; in prose say "the Z.AI vision lane".
+- The lane's code is `src/analyzer/ocr/`: `glm.py` (Z.AI client), `workers.py`, `coordinator.py` (queue and run loop), `normalization.py` and `ingestion.py` (row validation and admission). Nothing in `src/` imports from `scripts/`.
+- A failed read has a kind (`FailureKind` in `ocr/contracts.py`). Rate limits and network errors are retried, at most three times per filing per run; three failures in a row stop the lane for that run, and the run exits and publishes. Only a wrong document is permanent.
+- A read that reports no transactions resolves the filing as empty only when no stored read of that filing reported rows.
 - Admission is per row. A transcribed row with no finding from the deterministic validators is admitted; a row with a finding is left out and does not block its siblings. A filing with no admitted row stays `needs_review` with the specific reason.
+- `refresh` and the cron jobs fetch and parse electronic filings only; they never call a vision model.
 - Canonical data lives in `data/congress.duckdb`. One writer at a time (owner lock). Readers use the snapshot named in `data/congress.duckdb.published.json`.
 - A trade is usable for scoring only with a person id, a resolved ticker and a price series. The share of purchases that have all three is the main data-quality number (`member-score` prints it). A price generation is comparable when its returns agree at 1e-3 tolerance; one valid fetch certifies, and the weekly price merge does not demote.
 
@@ -54,7 +58,7 @@ The model is specified in `docs/core-algorithm.md`. In short:
 - The stock signal is `A (m - mu)`: the purchase matrix times the members' posterior edge over the average member.
 - Returns after public disclosure are not the yardstick for the member score (owner decision 2026-11-06).
 - Walk-forward only. A score used at time t may use only trades disclosed before t whose outcome window closed before t.
-- One implementation of the return calculation, one of the member score, one of the stock signal.
+- One implementation of the return calculation, one of the member score, one of the stock signal. They are `excess_return.py` and `member_score.py`; `trade_eligibility.py` decides which rows count and names the reason for each exclusion. `recommend` has one rule.
 - Validity is measured, not assumed: every evaluation run reports whether a member's score predicts that member's own later purchases. Report every variant tried, with uncertainty over months or members, not rows.
 
 ## Verify

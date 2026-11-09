@@ -313,7 +313,7 @@ def test_invalid_working_scope_cannot_replace_valid_zero_scope_publication(tmp_p
 
 
 def test_cron_module_entrypoint_runs_actual_spawn_worker_without_api(tmp_path):
-    from tests.test_glm_stage import make_pdf
+    from tests.test_glm import make_pdf
 
     root = Path(__file__).resolve().parents[1]
     data = tmp_path / "data"

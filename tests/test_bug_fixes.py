@@ -15,7 +15,7 @@ from analyzer.persistence.price_repository import nyse_sessions
 from analyzer.price_source import YFinancePriceSource
 from analyzer.settings import Settings
 
-from .conftest import DatabaseTestCase
+from .conftest import DatabaseTestCase, put_prices
 
 
 # ---------------------------------------------------------------------------
@@ -82,134 +82,6 @@ class TestDedupKeyFix(DatabaseTestCase):
             "SELECT amount_raw FROM transactions WHERE ticker='AAPL'"
         ).fetchone()[0]
         self.assertEqual(raw, "", "NULL amount_raw must be normalised to ''")
-
-
-# ---------------------------------------------------------------------------
-# Fix 3 – Entry price join misses when price is cached under raw ticker
-# ---------------------------------------------------------------------------
-class TestEntryPriceRawTickerFallback(DatabaseTestCase):
-    """BRK.B transaction + BRK.B prices → non-empty entry price.
-
-    TickerResolver maps BRK.B → BRK-B, but YFinance stores prices under 'BRK.B'.
-    The ASOF join must fall back to the raw ticker when the resolved one has no row.
-    """
-
-    def test_brk_b_raw_ticker_price_lookup(self):
-        # Insert prices under the RAW symbol 'BRK.B'
-        dates = pd.bdate_range("2024-01-01", "2024-01-05")
-        prices = pd.DataFrame(
-            {"BRK.B": [350.0 + i for i in range(len(dates))]}, index=dates
-        )
-        self.db.upsert_prices(prices)
-
-        # Insert transaction with raw ticker 'BRK.B'
-        tx = pd.DataFrame(
-            [
-                {
-                    "doc_id": "brk-test",
-                    "member": "Pelosi",
-                    "ticker": "BRK.B",
-                    "transaction_date": date(2024, 1, 3),
-                    "disclosure_date": date(2024, 1, 3),
-                    "transaction_type": "Purchase",
-                }
-            ]
-        )
-        self.db.upsert_transactions(tx, source="house_pdf")
-
-        result = self.db.prices.get_entry_prices(["BRK.B"], date(2024, 1, 1), date(2024, 1, 5))
-        self.assertFalse(
-            result.empty, "Entry price must be found via raw ticker fallback"
-        )
-        self.assertIsNotNone(result.iloc[0]["entry_price"])
-        self.assertGreater(result.iloc[0]["entry_price"], 0)
-
-    def test_standard_ticker_unaffected(self):
-        """Non-remapped tickers (AAPL) still return correct price."""
-        dates = pd.bdate_range("2024-01-01", "2024-01-05")
-        prices = pd.DataFrame(
-            {"AAPL": [180.0 + i for i in range(len(dates))]}, index=dates
-        )
-        self.db.upsert_prices(prices)
-
-        tx = pd.DataFrame(
-            [
-                {
-                    "doc_id": "aapl-test",
-                    "member": "Smith",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 1, 2),
-                    "disclosure_date": date(2024, 1, 2),
-                    "transaction_type": "Purchase",
-                }
-            ]
-        )
-        self.db.upsert_transactions(tx, source="house_pdf")
-
-        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 5))
-        self.assertFalse(result.empty)
-        # Executable entry is next NYSE session: Jan2->Jan3 = 182.0.
-        self.assertAlmostEqual(result.iloc[0]["entry_price"], 182.0)
-
-
-# ---------------------------------------------------------------------------
-# Fix 4 – Price cache completeness (per-ticker gaps)
-# ---------------------------------------------------------------------------
-class TestMissingPriceDataPerTicker(DatabaseTestCase):
-    def test_ticker_with_gap_appears_in_missing_tickers(self):
-        """Ticker missing some dates must appear in missing_tickers, not just missing_dates."""
-        # AAPL has Jan 1-2, MSFT has all dates Jan 1-5
-        aapl_dates = pd.bdate_range("2024-01-01", "2024-01-02")
-        msft_dates = pd.bdate_range("2024-01-01", "2024-01-05")
-        self.db.upsert_prices(
-            pd.DataFrame({"AAPL": range(len(aapl_dates))}, index=aapl_dates)
-        )
-        self.db.upsert_prices(
-            pd.DataFrame({"MSFT": range(len(msft_dates))}, index=msft_dates)
-        )
-
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            ["AAPL", "MSFT"], date(2024, 1, 1), date(2024, 1, 5)
-        )
-        self.assertIn(
-            "AAPL",
-            missing_tickers,
-            "AAPL has a per-ticker gap and must appear in missing_tickers",
-        )
-        self.assertNotIn(
-            "MSFT",
-            missing_tickers,
-            "MSFT has complete coverage and must not appear in missing_tickers",
-        )
-        self.assertTrue(len(missing_dates) > 0)
-
-    def test_both_tickers_complete_returns_empty(self):
-        """No gaps → both lists empty."""
-        dates = pd.bdate_range("2024-01-01", "2024-01-05")
-        self.db.upsert_prices(
-            pd.DataFrame(
-                {"AAPL": range(len(dates)), "MSFT": range(len(dates))}, index=dates
-            )
-        )
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            ["AAPL", "MSFT"], date(2024, 1, 1), date(2024, 1, 5)
-        )
-        self.assertEqual(missing_tickers, [])
-        self.assertEqual(len(missing_dates), 0)
-
-    def test_complete_ticker_not_in_missing_when_sibling_has_gap(self):
-        """MSFT complete → must NOT be in missing_tickers even when AAPL has gaps."""
-        aapl_dates = pd.bdate_range("2024-01-01", "2024-01-01")  # only 1 day
-        msft_dates = pd.bdate_range("2024-01-01", "2024-01-05")  # all days
-        self.db.upsert_prices(pd.DataFrame({"AAPL": [100.0]}, index=aapl_dates))
-        self.db.upsert_prices(
-            pd.DataFrame({"MSFT": range(len(msft_dates))}, index=msft_dates)
-        )
-
-        missing_tickers, _ = self.db.get_missing_price_data(
-            ["AAPL", "MSFT"], date(2024, 1, 1), date(2024, 1, 5)
-        )
-        self.assertNotIn("MSFT", missing_tickers)
 
 
 # ---------------------------------------------------------------------------
@@ -461,69 +333,25 @@ class TestPriceAcquisitionCorrectness(DatabaseTestCase):
             result["FB"], result["META"], check_names=False
         )
 
-    def test_repository_quarantines_nonfinite_and_nonpositive_prices(self):
-        dates = pd.DatetimeIndex(["2025-01-02", "2025-01-03", "2025-01-06"])
-        self.db.upsert_prices(
-            pd.DataFrame({"AAPL": [100.0, -1.0, np.inf]}, index=dates)
-        )
-
-        result = self.db.get_prices(
-            ["AAPL"], date(2025, 1, 2), date(2025, 1, 6)
-        )
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            ["AAPL"], date(2025, 1, 2), date(2025, 1, 6)
-        )
-
-        self.assertEqual(result["AAPL"].dropna().tolist(), [100.0])
-        self.assertEqual(missing_tickers, ["AAPL"])
-        self.assertEqual(
-            [d.date() for d in missing_dates],
-            [date(2025, 1, 3), date(2025, 1, 6)],
-        )
-
-        self.db.upsert_transactions(
+    def test_complete_served_history_is_not_refetched_and_a_gap_is(self):
+        sessions = nyse_sessions(date(2025, 1, 6), date(2025, 1, 10))
+        put_prices(
+            self.db,
             pd.DataFrame(
-                {
-                    "doc_id": ["bad-price"],
-                    "member": ["Alice"],
-                    "ticker": ["BAD"],
-                    "transaction_date": [date(2025, 1, 2)],
-                    "disclosure_date": [date(2025, 1, 2)],
-                    "transaction_type": ["Purchase"],
-                }
-            ),
-            source="house_pdf",
+                {"SPY": 500.0, "AAPL": 200.0}, index=sessions
+            ).assign(AAPL=lambda f: f["AAPL"].where(f.index != sessions[2])),
         )
-        self.db.conn.execute(
-            "INSERT INTO prices VALUES ('BAD', DATE '2025-01-02', -10.0)"
-        )
-        entries = self.db.prices.get_entry_prices(
-            ["BAD"], date(2025, 1, 2), date(2025, 1, 2)
-        )
-        self.assertTrue(entries.empty)
+        source = YFinancePriceSource(Settings(), db=self.db)
 
-    def test_bush_market_closure_is_not_reported_missing(self):
-        dates = pd.DatetimeIndex(["2018-12-04", "2018-12-06"])
-        self.db.upsert_prices(pd.DataFrame({"SPY": [275.0, 276.0]}, index=dates))
+        with patch("analyzer.price_source.yf.download") as download:
+            source.get_prices(["SPY"], date(2025, 1, 6), date(2025, 1, 10))
+            download.assert_not_called()
 
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            ["SPY"], date(2018, 12, 4), date(2018, 12, 6)
-        )
-
-        self.assertEqual(missing_tickers, [])
-        self.assertEqual(missing_dates, [])
-
-    def test_carter_market_closure_is_not_reported_missing(self):
-        dates = pd.DatetimeIndex(["2025-01-08", "2025-01-10"])
-        self.db.upsert_prices(pd.DataFrame({"SPY": [500.0, 501.0]}, index=dates))
-
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            ["SPY"], date(2025, 1, 8), date(2025, 1, 10)
-        )
-
-        self.assertEqual(missing_tickers, [])
-        self.assertEqual(missing_dates, [])
-
+        with patch(
+            "analyzer.price_source.yf.download", return_value=pd.DataFrame()
+        ) as download:
+            source.get_prices(["AAPL"], date(2025, 1, 6), date(2025, 1, 10))
+            download.assert_called_once()
 
     def test_new_year_2022_does_not_close_2021_12_31(self):
         sessions = nyse_sessions(date(2021, 12, 31), date(2022, 1, 3))

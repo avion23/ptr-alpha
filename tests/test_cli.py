@@ -37,7 +37,7 @@ class TestHouseRefreshOwnership(unittest.TestCase):
                             return _summary
 
                         source = SimpleNamespace(db=owner, fetch_and_cache_pdfs=fetch)
-                        result = acquire_house_archives(source, [2026], all_years=False, refresh_metadata=False)
+                        result = acquire_house_archives(source, [2026], all_years=False, refresh_metadata=False, current_year=2026)
                         self.assertEqual(result.success, not fails)
                         self.assertIs(source.db, owner)
                         self.assertEqual(owner.conn.execute("SELECT 1").fetchone(), (1,))
@@ -285,7 +285,7 @@ class TestHealthEndToEndFreshness(unittest.TestCase):
         from analyzer.cli import end_to_end_freshness
 
         checks = end_to_end_freshness(
-            SimpleNamespace(transaction_source=None), "unused"
+            SimpleNamespace(transaction_source=None), date(2026, 11, 9)
         )
         self.assertEqual("UNKNOWN", checks[0].mark)
         self.assertFalse(checks[0].ok)

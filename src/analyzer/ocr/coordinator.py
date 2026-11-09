@@ -265,7 +265,7 @@ def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
 
 
 def _engine_model_for(result) -> str:
-    """Persist the actual model; manual is not a Gemini or VisionB provider lane."""
+    """``engines_attempted`` of the parse run: the model that produced the reading."""
     if result.work.lane is ExtractionLane.MANUAL:
         model = result.evidence.get("model")
         reader_id = result.evidence.get("reader_id")
@@ -278,16 +278,41 @@ def _engine_model_for(result) -> str:
             raise ValueError("manual result lacks model/reader attribution")
         return model
     if result.work.lane is ExtractionLane.GLM:
-        return "visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
+        from analyzer.ocr.glm import ENGINE_PREFIX
+
+        return ENGINE_PREFIX + str(result.evidence.get("staging_record", {}).get("model", "glm"))
     from analyzer.ocr.common import MODEL
 
     return MODEL
 
 
+MAX_RETRY_ATTEMPTS_PER_RUN = 3  # per document; also consecutive failures that stop a lane for the run
+
+
+def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
+    """Largest row count any stored read of this filing reported (any lane, any generation)."""
+    from analyzer.ocr.workers import load_result
+
+    paths = db.conn.execute("""SELECT DISTINCT r.path FROM extraction_results r
+        JOIN extraction_attempts a ON a.attempt_id = r.attempt_id
+        WHERE json_extract_string(a.envelope, '$.doc_id') = ?
+          AND CAST(json_extract_string(a.envelope, '$.archive_year') AS INTEGER) = ?""",
+        [work.doc_id, work.archive_year]).fetchall()
+    return max((len(load_result(path).rows) for (path,) in paths), default=0)
+
+
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
-                       data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
-    """Ingest the registered delivery: validated rows are admitted, without document review."""
-    from analyzer.ocr.ingestion import final_ocr_projection, insert_transactions_outcome
+                       data_dir: Path, source, canonical_docs: set[str] | None = None,
+                       retry_exhausted: bool = False) -> str:
+    """Ingest the registered delivery: validated rows are admitted, without document review.
+
+    ``retry_exhausted`` ends a retry_wait result as requeueable needs_review:
+    the document used its retry attempts of this run.
+    """
+    from analyzer.ocr.ingestion import (
+        final_ocr_projection, glm_staging_record_path, insert_transactions_outcome,
+        publish_glm_staging_record,
+    )
     from analyzer.ocr.normalization import normalize_candidate
     from analyzer.ocr.workers import admission_decision, row_validated_version
 
@@ -312,16 +337,21 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             db.work.finish(receipt, "blocked", "source generation/artifact is no longer current")
         return "needs_review" if finished else "blocked"
     if result.outcome == ExtractionOutcome.RETRY_WAIT:
+        if retry_exhausted:
+            reason = f"{result.detail}; {MAX_RETRY_ATTEMPTS_PER_RUN} attempts this run"
+            db.work.finish(receipt, "needs_review", reason)
+            return "needs_review"
         delay = result.retry_after if result.retry_after is not None else 60
         db.work.finish(receipt, "retry_wait", result.detail,
                        retry_at=datetime.now() + timedelta(seconds=delay))
         return "retry_wait"
     if not finished and work.lane == ExtractionLane.GLM and result.evidence.get("staging_record"):
-        from scripts import glm_stage
+        from analyzer.ocr.glm import staging_record_sha256
+
         record = result.evidence["staging_record"]
-        existing = glm_stage.load_staging_record(data_dir, work.archive_year, work.doc_id)
-        if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
-            glm_stage.publish_staging_record(data_dir, record)
+        live = glm_staging_record_path(data_dir, work.archive_year, work.doc_id)
+        if not live.exists() or staging_record_sha256(json.loads(live.read_text(encoding="utf-8"))) != staging_record_sha256(record):
+            publish_glm_staging_record(data_dir, record)
     manual_error = None
     if work.lane is ExtractionLane.MANUAL:
         try:
@@ -333,9 +363,6 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
     gate = admission_decision(result)
     if manual_error:
         gate = {"allowed": False, "reason": manual_error}
-    local_uncertain = (work.lane == ExtractionLane.LOCAL
-                       and result.evidence.get("artifact_verified") is True
-                       and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
     # Deterministic rows already have the local cascade schema, not the OCR
     # schema. _save_parse_results owns their existing complete-rowset
     # consolidation/validation, so do not OCR-normalize them a second time.
@@ -351,12 +378,8 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         if manual_error
         else result.outcome.value if candidate is None else candidate["status"]
     )
-    if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
-        permanent = ((status == "blocked" or result.outcome == ExtractionOutcome.BLOCKED)
-                     and not local_uncertain) or gate["reason"] in {
-            "extraction recipe changed", "artifact verification evidence missing"}
-        disposition = "blocked" if permanent else "needs_review"
-        reason = gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate)
+
+    def refuse(disposition: str, reason: str) -> str:
         if finished:
             # The registered result stays immutable; its work row shows the current reason.
             db.conn.execute("UPDATE extraction_work SET detail = ?, updated_at = CURRENT_TIMESTAMP "
@@ -364,17 +387,24 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             return "needs_review"
         db.work.finish(receipt, disposition, reason)
         return disposition
+
+    if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
+        # Permanent only when no later decision on this task can differ: the
+        # worker found a broken binding, or the result lacks its binding proof.
+        permanent = result.outcome is ExtractionOutcome.BLOCKED or gate["reason"] in {
+            "extraction recipe changed", "artifact verification evidence missing"}
+        return refuse("blocked" if permanent else "needs_review",
+                      gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
     if work.lane != ExtractionLane.LOCAL:
         blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
         if blocked:
-            if not finished:
-                db.work.finish(receipt, "needs_review", blocked)
-            return "needs_review"
-    if finished:
-        receipt["admission_decision"] = {
-            "predecessor": predecessor, "result": result,
-            "spool": str(data_dir / "pipeline" / "admission-decisions"),
-        }
+            return refuse("needs_review", blocked)
+    if status == "verified_empty":
+        # An empty read must not hide trades another read saw; no extra read is spent.
+        reported = _stored_row_reads(db, work)
+        if reported:
+            return refuse("needs_review",
+                          f"empty read conflicts with a stored read reporting {reported} rows")
     if local_candidate:
         source._save_parse_results(
             work.archive_year,
@@ -384,32 +414,40 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             work.generation_id, recipe=work.extraction_recipe, receipt=receipt,
         )
     else:
-        model = _engine_model_for(result)
-        try:
-            projection = final_ocr_projection(work, candidate["rows"])
-        except ValueError as exc:
-            if not finished:
-                db.work.finish(receipt, "needs_review", str(exc))
-            return "needs_review"
+        admitted, projection, projection_findings = final_ocr_projection(work, candidate["rows"])
+        if projection_findings:
+            candidate["findings"]["invalid_projection"] = projection_findings
+        if candidate["rows"] and not admitted:
+            return refuse("needs_review", _refusal_reason(result, candidate))
+        if finished:
+            receipt["admission_decision"] = {
+                "predecessor": predecessor, "result": result,
+                "spool": str(data_dir / "pipeline" / "admission-decisions"),
+            }
         insert_transactions_outcome(
-            work.doc_id, work.archive_year, work.member, candidate["rows"],
+            work.doc_id, work.archive_year, work.member, admitted,
             conn=db.conn, receipt=receipt, evidence=result.evidence,
             admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
                            normalization_recipe=candidate["normalization_recipe"],
                            raw_row_count=candidate["raw_row_count"],
                            member_disagreement=candidate["member_disagreement"],
                            cleared_notification_claims=sum(
-                               1 for row in candidate["rows"] if row["cleared_notification_claim"]),
-                           dropped_rows={key: len(value) if isinstance(value, list) else value
-                                         for key, value in candidate["findings"].items()}),
+                               1 for row in admitted if row["cleared_notification_claim"]),
+                           dropped_rows=_dropped(candidate)),
             raw_count=candidate["raw_row_count"],
             parser_version=row_validated_version(work.extraction_recipe),
             artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
-            engine_model=model, checkpoint=False,
+            engine_model=_engine_model_for(result), checkpoint=False,
         )
     if not db.work.is_finished(receipt):
         raise RuntimeError("canonical persistence did not atomically finish its result receipt")
     return db.work.effective_admission_decision(receipt)["state"]
+
+
+def _dropped(candidate) -> dict:
+    """Dropped-row counts by finding."""
+    return {key: len(value) if isinstance(value, list) else value
+            for key, value in candidate["findings"].items()}
 
 
 def _refusal_reason(result, candidate) -> str:
@@ -417,9 +455,8 @@ def _refusal_reason(result, candidate) -> str:
     if candidate["document_findings"]:
         return "document rejected: " + json.dumps(candidate["document_findings"], sort_keys=True)
     if result.rows:
-        dropped = {key: len(value) if isinstance(value, list) else value
-                   for key, value in candidate["findings"].items()}
-        return f"no row passed validation (0 of {len(result.rows)}): " + json.dumps(dropped, sort_keys=True)
+        return (f"no row passed validation (0 of {len(result.rows)}): "
+                + json.dumps(_dropped(candidate), sort_keys=True))
     return result.detail or result.outcome.value
 
 
@@ -515,7 +552,7 @@ def run_pipeline(
                                    lane=lane, extraction_recipe=recipe)
                     db.work.register(work, priority=priority)
 
-            def receive(path):
+            def receive(path, retry_exhausted=False):
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
@@ -526,7 +563,8 @@ def run_pipeline(
                     return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
                 prior = predecessor["state"] if predecessor is not None else "extracted"
-                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source, canonical_docs)
+                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source,
+                                           canonical_docs, retry_exhausted)
                 if state == "accepted":
                     canonical_docs.add(key[2])
                 generation = (result.work.archive_year, result.work.generation_id)
@@ -758,6 +796,12 @@ def run_pipeline(
             glm_rate_retries = set()
             # Exhaustion stops this run, not a later explicit run after renewal.
             quota_exhausted = set()
+            # A document is attempted at most MAX_RETRY_ATTEMPTS_PER_RUN times per run,
+            # and a lane that fails that often in a row is not dispatched again this
+            # run: with the provider down the run ends instead of cycling retry_wait.
+            retry_attempts: dict[tuple, int] = {}
+            lane_failures = dict.fromkeys(lanes, 0)
+            unavailable = set()
             for envelope, delay, result_path in db.conn.execute("""SELECT w.envelope,
                     epoch(w.retry_at - CURRENT_TIMESTAMP), r.path FROM extraction_work w
                     LEFT JOIN extraction_results r ON r.result_id = w.result_id
@@ -777,7 +821,8 @@ def run_pipeline(
             def rate_retry_wakeup():
                 # Only this run's current eligible rate-limited bindings can
                 # keep a bulk GLM drain alive. claim() still owns retry_at.
-                if ExtractionLane.GLM in quota_exhausted or not glm_rate_retries:
+                if (ExtractionLane.GLM in quota_exhausted or ExtractionLane.GLM in unavailable
+                        or not glm_rate_retries):
                     return None
                 delays = []
                 for envelope, delay in db.conn.execute("""SELECT envelope,
@@ -804,7 +849,7 @@ def run_pipeline(
                         seed(item)
                 wakeups = []
                 for lane in lanes:
-                    if lane in quota_exhausted:
+                    if lane in quota_exhausted or lane in unavailable:
                         continue
                     limit = glm_limit if lane == ExtractionLane.GLM else capacities[lane]
                     free = limit - sum(w.lane == lane for w in running.values())
@@ -829,7 +874,7 @@ def run_pipeline(
                             wakeups.append(retry_wakeup)
                 if not running:
                     if not seeds_done:
-                        if (lanes[0] in quota_exhausted
+                        if (lanes[0] in quota_exhausted or lanes[0] in unavailable
                                 or time.monotonic() < lane_backoff[lanes[0]]):
                             break
                         continue
@@ -852,8 +897,19 @@ def run_pipeline(
                     result = load_result(path)
                     if result.work != work:
                         raise ValueError("worker returned a different work identity")
-                    receive(path)
                     code = provider_code(result) if work.lane == ExtractionLane.GLM else None
+                    retrying = result.outcome == ExtractionOutcome.RETRY_WAIT
+                    if retrying:
+                        retry_attempts[binding(work)] = retry_attempts.get(binding(work), 0) + 1
+                        # Z.AI 1302 is a request-rate limit: the lane halves its
+                        # concurrency below instead of stopping.
+                        if code != "1302":
+                            lane_failures[work.lane] += 1
+                            if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
+                                unavailable.add(work.lane)
+                    else:
+                        lane_failures[work.lane] = 0
+                    receive(path, retrying and retry_attempts[binding(work)] >= MAX_RETRY_ATTEMPTS_PER_RUN)
                     if work.lane == ExtractionLane.GLM and code == "1308":
                         quota_exhausted.add(work.lane)
                     elif result.outcome == ExtractionOutcome.RETRY_WAIT and code == "1302":
@@ -883,4 +939,6 @@ def run_pipeline(
                     "snapshot": publication,
                     **({"APIquota_exhausted": True,
                         "exhausted_lanes": sorted(lane.value for lane in quota_exhausted)}
-                       if quota_exhausted else {})}
+                       if quota_exhausted else {}),
+                    **({"unavailable_lanes": sorted(lane.value for lane in unavailable)}
+                       if unavailable else {})}

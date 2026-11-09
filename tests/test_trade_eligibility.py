@@ -1,11 +1,11 @@
 import pandas as pd
 import pytest
 
-from analyzer.member_ranking.buyer_scoring import (
+from analyzer.trade_eligibility import (
     _UNSUPPORTED_ASSET_RE,
     equity_rejection_reason,
     PTR_PURCHASE_BELOW_FLOOR_REASON,
-    prepare_consensus_purchases,
+    prepare_trades,
     purchase_below_ptr_floor_reason,
 )
 
@@ -177,8 +177,8 @@ def test_non_equity_marker_regex_does_not_match_stock_or_option_markers():
 
 
 
-def test_consensus_excludes_sales_before_counting_buyers():
-    prepared = prepare_consensus_purchases(
+def test_prepare_trades_excludes_sales_before_counting_buyers():
+    prepared = prepare_trades(
         _transactions(
             ("Alice", "Bob", "Carol"),
             transaction_types=["Purchase", "Sale", "Purchase"],
@@ -209,8 +209,8 @@ def test_ptr_purchase_floor_only_blocks_positive_subfloor_congressional_purchase
     transactions["amount_midpoint"] = [898.16, 8000.50, None, 1001.0, 898.16]
     transactions.loc[4, "transaction_type"] = "Sale"
 
-    prepared = prepare_consensus_purchases(transactions)
-    prepared_with_blocked = prepare_consensus_purchases(
+    prepared = prepare_trades(transactions)
+    prepared_with_blocked = prepare_trades(
         transactions, include_below_floor=True
     )
     assert prepared["member"].tolist() == ["Band A", "Unknown Amount", "Boundary"]
@@ -229,25 +229,25 @@ def test_ptr_purchase_floor_only_blocks_positive_subfloor_congressional_purchase
     assert purchase_below_ptr_floor_reason("form4", "Purchase", 898.16) is None
 
 
-def test_consensus_excludes_non_equity_provenance_rows_before_counting():
+def test_prepare_trades_excludes_non_equity_provenance_rows_before_counting():
     transactions = _transactions(("Alice", "Bob", "Carol"))
     transactions["ticker_origin"] = ["official", "non_equity", "official"]
 
-    prepared = prepare_consensus_purchases(transactions)
+    prepared = prepare_trades(transactions)
 
     assert prepared["member"].tolist() == ["Alice", "Carol"]
 
 
-def test_consensus_excludes_option_instrument_rows_before_counting():
+def test_prepare_trades_excludes_option_instrument_rows_before_counting():
     transactions = _transactions(("Alice", "Option Buyer", "Carol"))
     transactions["instrument_type"] = ["stock", "call", "put"]
 
-    prepared = prepare_consensus_purchases(transactions)
+    prepared = prepare_trades(transactions)
 
     assert prepared["member"].tolist() == ["Alice"]
 
 
-def test_consensus_private_safe_and_existing_fund_boundary():
+def test_prepare_trades_private_safe_and_existing_fund_boundary():
     transactions = _transactions(
         ("Stock", "Private", "Raw SAFE", "Fund"),
         disclosure_dates=["2024-05-10"] * 4,
@@ -256,11 +256,11 @@ def test_consensus_private_safe_and_existing_fund_boundary():
     transactions["asset_description"] = [
         "Apple (AAPL) [ST]", "Private security", "LLC Description: convertible SAFE", "Fund",
     ]
-    prepared = prepare_consensus_purchases(transactions)
+    prepared = prepare_trades(transactions)
     assert prepared["member"].tolist() == ["Stock"]
 
 
-def test_consensus_rejects_misclassified_stock_option_from_raw_evidence():
+def test_prepare_trades_rejects_misclassified_stock_option_from_raw_evidence():
     transactions = _transactions(("Stock Buyer", "Class Option", "Legacy Option"))
     transactions["instrument_type"] = ["stock", "stock", "stock"]
     transactions["raw_asset_class"] = ["Stock", "Stock Option", None]
@@ -270,7 +270,7 @@ def test_consensus_rejects_misclassified_stock_option_from_raw_evidence():
         "Apple Inc Common StockOption Type: PutStrike price:$145.00",
     ]
 
-    prepared = prepare_consensus_purchases(transactions)
+    prepared = prepare_trades(transactions)
 
     assert prepared["member"].tolist() == ["Stock Buyer"]
 

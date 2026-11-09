@@ -52,18 +52,22 @@ Row admission does not depend on a sampler, document verdict, paired readers,
 or promotion approval. Do not add publication holds or scheduled transcription
 jobs. Model names and valid JSON alone are not source-fidelity evidence.
 
-The dedicated nightly transcription job was removed. The existing acquisition
-wrapper still passes `--gemini-ocr` to refresh; that is a remaining configured
-provider-use decision, not a new job added by the manual-reading workflow.
-Changes to the remaining cron entries are tracked in worklog row `cron_remaining`.
+There is no scheduled transcription: no installed job calls a vision or OCR
+lane. Scanned filings are read only by explicit runs.
 
 - `cron/crontab.txt` — source of truth (`@REPO@` placeholder).
 - `cron/install.sh` — dry-run diff / `-y` apply with timestamped backup.
-- `cron/weekly_prices.sh` — Tue/Thu/Sat 00:17 UTC: refresh + merge + snapshot.
-  The 17-minute offset keeps starts away from the
-  04:30 UTC Tue/Sat acquisition. With the latest completed weekday close
-  one day old at refresh, the worst pre-refresh age is four calendar days;
-  `tests/test_cron_contract.py` checks the schedule arithmetic.
+- `cron/weekly_prices.sh` — Tue/Thu/Sat 00:17 UTC: refresh prices, merge into
+  canonical (`--merge-into`), publish a price snapshot. The 17-minute offset
+  keeps starts away from the 04:30 UTC Tue/Sat acquisition. With the latest
+  completed weekday close one day old at refresh, the worst pre-refresh age is
+  four calendar days; `tests/test_cron_contract.py` checks the schedule
+  arithmetic.
+- `cron/acquire_house.sh` — Tue/Sat 04:30 UTC: skips (exit 0) if another
+  canonical writer is running; otherwise `analyzer.cli refresh --year <current
+  year>` (House Clerk fetch + deterministic parse; no vision/OCR call), then
+  `scripts/doctor.py`. Logs under `data/logs/acquire-house-cron/<date>/`, last
+  7 run dirs kept; exits with the refresh status, else the doctor's.
 - Price attempts are never automatically pruned. Failed retries, same-day
   attempts, reports, logs, and snapshot generations remain under
   `data/logs/prices-cron`; storage therefore grows until an operator resolves
@@ -71,7 +75,7 @@ Changes to the remaining cron entries are tracked in worklog row `cron_remaining
   cleanup command is provided. Any future GC requires explicit operator
   authorization and must preserve original attempt/evidence and avoid active
   attempts or artifact-bound generations.
-- `cron/daily_doctor.sh` — daily 05:00 UTC: doctor, log and heartbeat.
+- `cron/daily_doctor.sh` — daily 05:00 UTC: runs `scripts/doctor.py`, logs, writes the heartbeat.
 
 Historical wrappers remain under `data/logs/*` (gitignored, retired).
 

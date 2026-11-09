@@ -120,7 +120,8 @@ class TickerOverlayRepository:
             )
         """)
 
-    def apply_ticker_fills(self, manifest: str | Path, *, canonical_as_of) -> dict[str, int]:
+    def apply_ticker_fills(self, manifest: str | Path) -> dict[str, int]:
+        """Fill tickers on the connection's current canonical rows; the caller scopes the date."""
         rows = _read_manifest(manifest)
         counts = {
             "manifest_rows": len(rows),
@@ -130,91 +131,90 @@ class TickerOverlayRepository:
             "stale": 0,
             "conflict": 0,
         }
-        with canonical_as_of(date.today()):
-            if not rows:
-                return counts
+        if not rows:
+            return counts
 
-            self.conn.execute("""
-                CREATE TEMP TABLE ticker_fill_manifest (
-                    transaction_id BIGINT,
-                    doc_id VARCHAR,
-                    source VARCHAR,
-                    chamber VARCHAR,
-                    source_record_id VARCHAR,
-                    source_row_id VARCHAR,
-                    ingestion_generation VARCHAR,
-                    artifact_sha256 VARCHAR,
-                    transaction_date DATE,
-                    asset_description VARCHAR,
-                    raw_asset_description VARCHAR,
-                    instrument_type VARCHAR,
-                    ticker VARCHAR,
-                    resolution_reason VARCHAR,
-                    resolution_support INTEGER,
-                    resolver_provenance VARCHAR
-                )
-            """)
+        self.conn.execute("""
+            CREATE TEMP TABLE ticker_fill_manifest (
+                transaction_id BIGINT,
+                doc_id VARCHAR,
+                source VARCHAR,
+                chamber VARCHAR,
+                source_record_id VARCHAR,
+                source_row_id VARCHAR,
+                ingestion_generation VARCHAR,
+                artifact_sha256 VARCHAR,
+                transaction_date DATE,
+                asset_description VARCHAR,
+                raw_asset_description VARCHAR,
+                instrument_type VARCHAR,
+                ticker VARCHAR,
+                resolution_reason VARCHAR,
+                resolution_support INTEGER,
+                resolver_provenance VARCHAR
+            )
+        """)
+        try:
+            self.conn.executemany(
+                "INSERT INTO ticker_fill_manifest VALUES (" + ", ".join("?" for _ in range(16)) + ")",
+                rows,
+            )
+            self.conn.execute("BEGIN TRANSACTION")
             try:
-                self.conn.executemany(
-                    "INSERT INTO ticker_fill_manifest VALUES (" + ", ".join("?" for _ in range(16)) + ")",
-                    rows,
+                comparisons = " AND ".join(
+                    f"m.{field} IS NOT DISTINCT FROM c.{field}"
+                    for field in _IDENTITY_FIELDS
                 )
-                self.conn.execute("BEGIN TRANSACTION")
-                try:
-                    comparisons = " AND ".join(
-                        f"m.{field} IS NOT DISTINCT FROM c.{field}"
-                        for field in _IDENTITY_FIELDS
-                    )
-                    states = self.conn.execute(f"""
-                        SELECT m.transaction_id,
-                               CASE
-                                 WHEN c.id IS NULL OR NOT ({comparisons}) THEN 'stale'
-                                 WHEN raw.ticker IS NOT NULL THEN 'existing_ticker'
-                                 WHEN c.ticker IS NULL THEN 'apply'
-                                 WHEN c.ticker = m.ticker THEN 'already_applied'
-                                 ELSE 'conflict'
-                               END
-                        FROM ticker_fill_manifest m
-                        LEFT JOIN canonical_transactions c ON c.id = m.transaction_id
-                        LEFT JOIN transactions raw ON raw.id = m.transaction_id
-                        ORDER BY m.transaction_id
-                    """).fetchall()
-                    for _, state in states:
-                        if state != "apply":
-                            counts[state] += 1
+                states = self.conn.execute(f"""
+                    SELECT m.transaction_id,
+                           CASE
+                             WHEN c.id IS NULL OR NOT ({comparisons}) THEN 'stale'
+                             WHEN raw.ticker IS NOT NULL THEN 'existing_ticker'
+                             WHEN c.ticker IS NULL THEN 'apply'
+                             WHEN c.ticker = m.ticker THEN 'already_applied'
+                             ELSE 'conflict'
+                           END
+                    FROM ticker_fill_manifest m
+                    LEFT JOIN canonical_transactions c ON c.id = m.transaction_id
+                    LEFT JOIN transactions raw ON raw.id = m.transaction_id
+                    ORDER BY m.transaction_id
+                """).fetchall()
+                for _, state in states:
+                    if state != "apply":
+                        counts[state] += 1
 
-                    # Reject the complete snapshot rather than partially applying stale rows.
-                    if counts["stale"] or counts["conflict"]:
-                        self.conn.execute("COMMIT")
-                        return counts
-
-                    applied = self.conn.execute(f"""
-                        INSERT INTO ticker_overlay (
-                            transaction_id, doc_id, source, chamber, source_record_id,
-                            source_row_id, ingestion_generation, artifact_sha256,
-                            transaction_date, asset_description, raw_asset_description,
-                            instrument_type, ticker, resolver_provenance,
-                            resolution_reason, resolution_support, applied_at
-                        )
-                        SELECT m.transaction_id, m.doc_id, m.source, m.chamber,
-                               m.source_record_id, m.source_row_id, m.ingestion_generation,
-                               m.artifact_sha256, m.transaction_date, m.asset_description,
-                               m.raw_asset_description, m.instrument_type, m.ticker,
-                               CAST(m.resolver_provenance AS JSON), m.resolution_reason,
-                               m.resolution_support, CURRENT_TIMESTAMP
-                        FROM ticker_fill_manifest m
-                        JOIN canonical_transactions c ON c.id = m.transaction_id
-                        JOIN transactions raw ON raw.id = m.transaction_id
-                        WHERE raw.ticker IS NULL
-                          AND c.ticker IS NULL
-                          AND {comparisons}
-                        RETURNING transaction_id
-                    """).fetchall()
+                # Reject the complete snapshot rather than partially applying stale rows.
+                if counts["stale"] or counts["conflict"]:
                     self.conn.execute("COMMIT")
-                    counts["applied"] = len(applied)
-                except Exception:
-                    self.conn.execute("ROLLBACK")
-                    raise
-            finally:
-                self.conn.execute("DROP TABLE IF EXISTS ticker_fill_manifest")
+                    return counts
+
+                applied = self.conn.execute(f"""
+                    INSERT INTO ticker_overlay (
+                        transaction_id, doc_id, source, chamber, source_record_id,
+                        source_row_id, ingestion_generation, artifact_sha256,
+                        transaction_date, asset_description, raw_asset_description,
+                        instrument_type, ticker, resolver_provenance,
+                        resolution_reason, resolution_support, applied_at
+                    )
+                    SELECT m.transaction_id, m.doc_id, m.source, m.chamber,
+                           m.source_record_id, m.source_row_id, m.ingestion_generation,
+                           m.artifact_sha256, m.transaction_date, m.asset_description,
+                           m.raw_asset_description, m.instrument_type, m.ticker,
+                           CAST(m.resolver_provenance AS JSON), m.resolution_reason,
+                           m.resolution_support, CURRENT_TIMESTAMP
+                    FROM ticker_fill_manifest m
+                    JOIN canonical_transactions c ON c.id = m.transaction_id
+                    JOIN transactions raw ON raw.id = m.transaction_id
+                    WHERE raw.ticker IS NULL
+                      AND c.ticker IS NULL
+                      AND {comparisons}
+                    RETURNING transaction_id
+                """).fetchall()
+                self.conn.execute("COMMIT")
+                counts["applied"] = len(applied)
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+        finally:
+            self.conn.execute("DROP TABLE IF EXISTS ticker_fill_manifest")
         return counts

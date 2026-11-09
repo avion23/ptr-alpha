@@ -1,6 +1,6 @@
 """OCR pipeline observability: doctor staging checks + freshness.
 
-``glm_stage.py stage`` exits 0 even when individual documents error. These
+A pipeline run exits 0 even when individual documents error. These
 tests pin the fail-loud monitors that close that gap: staging disposition
 counts with stale parse errors, OCR staging freshness, and House ingestion freshness.
 
@@ -121,7 +121,7 @@ class MonitoringChecksContractTest(TestCase):
     def test_end_to_end_surface_is_unchanged(self):
         con = duckdb.connect(":memory:")
         self.assertEqual(
-            2, len(end_to_end_checks(con)),
+            2, len(end_to_end_checks(con, TODAY)),
             "the end-to-end contract must not grow silently",
         )
 

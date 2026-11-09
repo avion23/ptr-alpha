@@ -18,7 +18,6 @@ COMMANDS = (
     "member-score",
     "recommend",
     "member-score-eval",
-    "jurisdiction-eval",
 )
 
 

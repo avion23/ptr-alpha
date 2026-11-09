@@ -35,7 +35,6 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 from analyzer.persistence.database import Database
-from analyzer.interfaces import TransactionSource
 from analyzer.member_names import chamber_scoped_member_key, canonical_member_key
 from analyzer.models import Chamber, ReportOutcome, TickerOrigin
 from analyzer.parsing.cells import (
@@ -201,6 +200,14 @@ class SenateRefreshSummary:
             )
 
 
+# The Senate eFD has no verified-empty report; ReportOutcome.NO_TXS is House-only.
+_SENATE_OUTCOMES = (
+    ReportOutcome.PARSED,
+    ReportOutcome.PAPER_ONLY,
+    ReportOutcome.UNAVAILABLE,
+    ReportOutcome.FAILED,
+)
+
 class SenateEFDError(Exception):
     pass
 
@@ -220,7 +227,7 @@ class SenateEFDBlockedError(SenateEFDError):
     """Raised when efdsearch blocks the client or the backend fails."""
 
 
-class SenateEFDSource(TransactionSource):
+class SenateEFDSource:
     """Scrapes official Senate PTR filings from efdsearch.senate.gov."""
 
     def __init__(
@@ -257,12 +264,6 @@ class SenateEFDSource(TransactionSource):
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.close()
         return False
-
-    def get_transactions(self, year: int) -> pd.DataFrame:
-        """Read cached official Senate eFD rows; an empty cache is empty."""
-        df = self.db.get_transactions(year, source="senate_efd")
-        logger.info("Loaded %d cached Senate eFD transactions for %d", len(df), year)
-        return df
 
     def _request_with_retry(
         self,
@@ -771,7 +772,7 @@ class SenateEFDSource(TransactionSource):
         self._open_session()
         reports = self._search_reports(start_date, end_date)
         normalized_reports: list[pd.DataFrame] = []
-        counts = {outcome: 0 for outcome in ReportOutcome}
+        counts = {outcome: 0 for outcome in _SENATE_OUTCOMES}
         self.report_inventory = []
         for report in reports:
             doc_id = self._path_to_doc_id(report["report_path"])
@@ -1306,7 +1307,7 @@ class SenateEFDSource(TransactionSource):
         }
         report_hashes: dict[str, str] = {}
         report_bindings: dict[str, tuple[str, str, pd.Timestamp, ReportOutcome]] = {}
-        outcome_counts = {outcome.value: 0 for outcome in ReportOutcome}
+        outcome_counts = {outcome.value: 0 for outcome in _SENATE_OUTCOMES}
         transaction_counts = df.groupby("source_record_id").size().to_dict()
         for report in self.report_inventory:
             actual_report_fields = set(report)

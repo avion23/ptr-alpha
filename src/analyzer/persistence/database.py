@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,7 +14,6 @@ import duckdb
 import pandas as pd
 
 from analyzer.exceptions import AnalysisError
-from analyzer.member_names import canonical_member_key
 from analyzer.persistence.canonical_view import create_canonical_view, terminal_run_exists
 from analyzer.persistence.metadata_repository import MetadataRepository
 from analyzer.persistence.ownership import (
@@ -23,46 +21,22 @@ from analyzer.persistence.ownership import (
     publication_pointer,
     resolve_read_path,
 )
-from analyzer.persistence.parse_run_repository import (
-    ParseRunRepository,
-    backfill_parse_run_sources,
-)
+from analyzer.persistence.parse_run_repository import ParseRunRepository
 from analyzer.persistence.price_repository import PriceRepository
+from analyzer.persistence.schema import init_schema
+from analyzer.persistence.source_refresh_validation import validate_source_refresh_transactions
 from analyzer.persistence.source_report_repository import SourceReportRepository
 from analyzer.persistence.ticker_overlay_repository import TickerOverlayRepository
 from analyzer.persistence.transaction_repository import (
-    SOURCE_TRANSACTION_COLUMNS,
     TransactionRepository,
 )
 from analyzer.persistence.work_repository import WorkRepository
 
+from analyzer.row_history import archive_rows
 from analyzer.ticker_resolver import TickerResolver
 
 
 logger = logging.getLogger(__name__)
-
-_SOURCE_REPORTS_COLUMNS = """
-    ingestion_generation VARCHAR NOT NULL,
-    source VARCHAR NOT NULL,
-    chamber VARCHAR NOT NULL,
-    source_record_id VARCHAR NOT NULL,
-    report_path VARCHAR,
-    member VARCHAR,
-    official_filing_date DATE,
-    outcome VARCHAR NOT NULL CHECK (
-        outcome IN ('parsed', 'no_txs', 'paper_only', 'unavailable', 'failed')
-    ),
-    artifact_sha256 VARCHAR,
-    landing_sha256 VARCHAR,
-    paper_artifact_url VARCHAR,
-    paper_artifact_sha256 VARCHAR,
-    error_message VARCHAR,
-    raw_row_count INTEGER NOT NULL,
-    accepted_row_count INTEGER NOT NULL,
-    rejected_row_count INTEGER NOT NULL,
-    UNIQUE (ingestion_generation, source, chamber, source_record_id)
-"""
-
 
 @dataclass(frozen=True, slots=True)
 class TransactionReplacementCounts:
@@ -98,8 +72,8 @@ class Database:
                 create_canonical_view(self.conn, temporary=True)
             else:
                 self._ticker_overlay.init_schema()
-                self._init_schema()
-            if not read_only:
+                init_schema(self.conn)
+                create_canonical_view(self.conn, temporary=False)
                 self.work.init_schema()
         except Exception as error:
             if hasattr(self, "conn"):
@@ -231,189 +205,6 @@ class Database:
         with self.canonical_as_of(as_of):
             return self._ticker_overlay.apply_ticker_fills(manifest)
 
-    # -- schema init (stays here) ---------------------------------------------
-
-    def _init_schema(self):
-        self._init_metadata_table()
-        self._init_house_archive_tables()
-        self._init_pdf_tables()
-        self._init_source_reports_table()
-        # DuckDB retains a dropped unique index's checks until commit.
-        for index in ("idx_tx_unique", "idx_tx_unique_v2", "idx_tx_unique_v3"):
-            self.conn.execute(f"DROP INDEX IF EXISTS {index}")
-        self.conn.execute("BEGIN TRANSACTION")
-        try:
-            self._init_transactions_table()
-            self.conn.execute("COMMIT")
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-        create_canonical_view(self.conn, temporary=False)
-        self._init_prices_table()
-        self._init_dividends_table()
-
-    def _init_metadata_table(self) -> None:
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS metadata (
-                doc_id VARCHAR PRIMARY KEY,
-                archive_year INTEGER,
-                first_name VARCHAR,
-                last_name VARCHAR,
-                filing_date TIMESTAMP,
-                filing_type VARCHAR,
-                fetched_at TIMESTAMP
-            )
-        """)
-        columns = {
-            row[1] for row in self.conn.execute("PRAGMA table_info('metadata')").fetchall()
-        }
-        if "archive_year" not in columns:
-            self.conn.execute("ALTER TABLE metadata ADD COLUMN archive_year INTEGER")
-        # No index on archive_year. metadata is ~33k rows (a seq scan is
-        # microseconds), and on DuckDB 1.5.5 the ART index corrupts under the
-        # bulk delete/upsert cycle in MetadataRepository.replace_archive: the
-        # index silently stops matching rows the table still holds, so
-        # `WHERE archive_year = ?` returns fewer rows than `GROUP BY` sees,
-        # and replace_archive then reads a stale id set through the same
-        # index. Dropping it removes the failure class entirely.
-        self.conn.execute("DROP INDEX IF EXISTS idx_metadata_archive_year")
-
-    def _init_house_archive_tables(self) -> None:
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS house_archive_generations (
-                archive_year INTEGER,
-                generation_id VARCHAR,
-                metadata_sha256 VARCHAR,
-                metadata_http_status INTEGER,
-                metadata_etag VARCHAR,
-                metadata_last_modified VARCHAR,
-                metadata_count INTEGER,
-                ptr_count INTEGER,
-                parse_status VARCHAR DEFAULT 'incomplete',
-                promoted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (archive_year, generation_id)
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS house_generation_metadata (
-                archive_year INTEGER,
-                generation_id VARCHAR,
-                doc_id VARCHAR,
-                first_name VARCHAR,
-                last_name VARCHAR,
-                filing_date TIMESTAMP,
-                filing_type VARCHAR,
-                fetched_at TIMESTAMP,
-                PRIMARY KEY (archive_year, generation_id, doc_id)
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS house_pdf_artifacts (
-                archive_year INTEGER,
-                doc_id VARCHAR,
-                generation_id VARCHAR,
-                artifact_sha256 VARCHAR,
-                http_status INTEGER,
-                etag VARCHAR,
-                last_modified VARCHAR,
-                content_length BIGINT,
-                acquired_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (archive_year, doc_id, generation_id)
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS house_archive_quarantine (
-                archive_year INTEGER,
-                doc_id VARCHAR,
-                generation_id VARCHAR,
-                reason VARCHAR,
-                artifact_sha256 VARCHAR,
-                quarantine_path VARCHAR,
-                removed_house_rows INTEGER,
-                quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS house_transaction_quarantine (
-                archive_year INTEGER,
-                doc_id VARCHAR,
-                generation_id VARCHAR,
-                transaction_id BIGINT,
-                transaction_json JSON,
-                reason VARCHAR,
-                quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        generation_columns = {
-            row[1]
-            for row in self.conn.execute(
-                "PRAGMA table_info('house_archive_generations')"
-            ).fetchall()
-        }
-        if "parse_status" not in generation_columns:
-            self.conn.execute(
-                "ALTER TABLE house_archive_generations "
-                "ADD COLUMN parse_status VARCHAR DEFAULT 'incomplete'"
-            )
-        if "completed_at" not in generation_columns:
-            self.conn.execute("ALTER TABLE house_archive_generations ADD COLUMN completed_at TIMESTAMP")
-
-    def _init_transactions_table(self) -> None:
-        self.conn.execute("""
-            CREATE SEQUENCE IF NOT EXISTS tx_id_seq START 1
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY DEFAULT nextval('tx_id_seq'),
-                doc_id VARCHAR,
-                member VARCHAR,
-                ticker VARCHAR,
-                transaction_date DATE,
-                disclosure_date DATE,
-                transaction_type VARCHAR,
-                owner_code VARCHAR,
-                amount_raw VARCHAR,
-                amount_midpoint DOUBLE,
-                instrument_type VARCHAR,
-                strike_price DOUBLE,
-                expiry_date VARCHAR,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                chamber VARCHAR,
-                source_record_id VARCHAR,
-                source_row_id VARCHAR,
-                official_filing_date DATE,
-                available_date DATE,
-                notification_date DATE,
-                amends_source_record_id VARCHAR,
-                raw_transaction_subtype VARCHAR,
-                ticker_origin VARCHAR,
-                raw_asset_class VARCHAR,
-                raw_asset_description VARCHAR,
-                ingestion_generation VARCHAR,
-                artifact_sha256 VARCHAR
-            )
-        """)
-        self.conn.execute("DROP INDEX IF EXISTS idx_tx_unique")
-        self.conn.execute("DROP INDEX IF EXISTS idx_tx_unique_v2")
-        self.conn.execute("DROP INDEX IF EXISTS idx_tx_unique_v3")
-        self._ensure_transaction_columns()
-        self.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_source_row_unique "
-            "ON transactions(source, chamber, source_record_id, source_row_id, ingestion_generation)"
-        )
-
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tx_year ON transactions(EXTRACT(YEAR FROM disclosure_date))"
-        )
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tx_ticker ON transactions(ticker)"
-        )
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tx_member ON transactions(member)"
-        )
-        self.conn.execute("CREATE TABLE IF NOT EXISTS transaction_versions AS "
-                          "SELECT *, CURRENT_TIMESTAMP AS retired_at FROM transactions WHERE FALSE")
-
     @contextmanager
     def canonical_as_of(self, as_of: date):
         """Select rowsets promoted AND accepted by the end of this day.
@@ -434,229 +225,6 @@ class Database:
         finally:
             create_canonical_view(self.conn, previous, temporary=True)
             self._canonical_as_of = previous
-
-    def _init_prices_table(self) -> None:
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS prices (
-                ticker VARCHAR,
-                date DATE,
-                close DOUBLE,
-                PRIMARY KEY (ticker, date)
-            )
-        """)
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_prices_ticker ON prices(ticker)"
-        )
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_prices_date ON prices(date)")
-
-    def _init_dividends_table(self) -> None:
-        """Cash ex-dividend events for the ex-div entry gate (R9).
-
-        Populated at refresh from provider corporate actions; scoring blocks
-        tickers with an ex-div inside the contamination window. Missing rows
-        mean unknown, never clean — the gate only fires on known events.
-        """
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS dividends (
-                ticker VARCHAR,
-                ex_date DATE,
-                cash_amount DOUBLE,
-                PRIMARY KEY (ticker, ex_date)
-            )
-        """)
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_dividends_ticker ON dividends(ticker)"
-        )
-
-    def _init_pdf_tables(self) -> None:
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS pdf_parse_runs (
-                doc_id VARCHAR,
-                year INTEGER,
-                parser_version VARCHAR,
-                status VARCHAR,
-                engines_attempted VARCHAR,
-                raw_row_count INTEGER,
-                transaction_count INTEGER,
-                error_message VARCHAR,
-                artifact_sha256 VARCHAR,
-                ingestion_generation VARCHAR,
-                parsed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        columns = {
-            row[1]
-            for row in self.conn.execute(
-                "PRAGMA table_info('pdf_parse_runs')"
-            ).fetchall()
-        }
-        if "artifact_sha256" not in columns:
-            self.conn.execute(
-                "ALTER TABLE pdf_parse_runs ADD COLUMN artifact_sha256 VARCHAR"
-            )
-        if "ingestion_generation" not in columns:
-            self.conn.execute(
-                "ALTER TABLE pdf_parse_runs "
-                "ADD COLUMN ingestion_generation VARCHAR"
-            )
-        if "rowset_created_at" not in columns:
-            self.conn.execute("ALTER TABLE pdf_parse_runs ADD COLUMN rowset_created_at TIMESTAMP")
-            tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
-            if "parse_run_versions" in tables:
-                self.conn.execute("ALTER TABLE parse_run_versions ADD COLUMN rowset_created_at TIMESTAMP")
-                # Keep INSERT ... SELECT * archives in base-table column order.
-                self.conn.execute("CREATE OR REPLACE TABLE parse_run_versions AS SELECT * EXCLUDE (retired_at), retired_at FROM parse_run_versions")
-        if "source" not in columns:
-            self.conn.execute("ALTER TABLE pdf_parse_runs ADD COLUMN source VARCHAR")
-            tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
-            if "parse_run_versions" in tables:
-                self.conn.execute("ALTER TABLE parse_run_versions ADD COLUMN source VARCHAR")
-                self.conn.execute("CREATE OR REPLACE TABLE parse_run_versions AS SELECT * EXCLUDE (retired_at), retired_at FROM parse_run_versions")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS parse_run_versions AS "
-                          "SELECT *, CURRENT_TIMESTAMP AS retired_at FROM pdf_parse_runs WHERE FALSE")
-        for table in ("pdf_parse_runs", "parse_run_versions"):
-            backfill_parse_run_sources(self.conn, table)
-
-    def _init_source_reports_table(self) -> None:
-        self.conn.execute(f"""
-            CREATE TABLE IF NOT EXISTS source_reports (
-                {_SOURCE_REPORTS_COLUMNS}
-            )
-        """)
-        source_columns = {
-            row[1]
-            for row in self.conn.execute(
-                "PRAGMA table_info('source_reports')"
-            ).fetchall()
-        }
-        if "source" not in source_columns:
-            self._migrate_source_reports_source_identity()
-        self._migrate_source_reports_outcome_constraint()
-
-    def _migrate_source_reports_source_identity(self) -> None:
-        self._rebuild_source_reports(add_source_identity=True)
-
-    def _migrate_source_reports_outcome_constraint(self) -> None:
-        """Rebuild source_reports when its outcome CHECK lacks ``no_txs``."""
-        checks = self.conn.execute(
-            """
-            SELECT expression
-            FROM duckdb_constraints()
-            WHERE table_name = 'source_reports' AND constraint_type = 'CHECK'
-            """
-        ).fetchall()
-        if any("no_txs" in str(expression).lower() for (expression,) in checks):
-            return
-
-        self._rebuild_source_reports()
-
-    def _rebuild_source_reports(self, add_source_identity: bool = False) -> None:
-        self.conn.execute("BEGIN TRANSACTION")
-        try:
-            if add_source_identity:
-                self.conn.execute(
-                    "ALTER TABLE source_reports ADD COLUMN source VARCHAR"
-                )
-                self.conn.execute(
-                    "UPDATE source_reports SET source = 'legacy' WHERE source IS NULL"
-                )
-            self.conn.execute(f"""
-                CREATE TABLE source_reports_migration (
-                    {_SOURCE_REPORTS_COLUMNS}
-                )
-            """)
-            self.conn.execute("""
-                INSERT INTO source_reports_migration
-                SELECT
-                    ingestion_generation, source, chamber, source_record_id,
-                    report_path, member, official_filing_date, outcome,
-                    artifact_sha256, landing_sha256, paper_artifact_url,
-                    paper_artifact_sha256, error_message, raw_row_count,
-                    accepted_row_count, rejected_row_count
-                FROM source_reports
-            """)
-            self.conn.execute("DROP TABLE source_reports")
-            self.conn.execute(
-                "ALTER TABLE source_reports_migration RENAME TO source_reports"
-            )
-            self.conn.execute("COMMIT")
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-
-    def _ensure_transaction_columns(self) -> None:
-        existing_columns = {
-            row[1]
-            for row in self.conn.execute("PRAGMA table_info('transactions')").fetchall()
-        }
-        required_columns = {
-            "acceptance_datetime": "TIMESTAMP",
-            "owner_code": "VARCHAR",
-            "amount_raw": "VARCHAR",
-            "amount_midpoint": "DOUBLE",
-            "instrument_type": "VARCHAR",
-            "strike_price": "DOUBLE",
-            "expiry_date": "VARCHAR",
-            "asset_description": "VARCHAR",
-            "source": "VARCHAR",
-            "chamber": "VARCHAR",
-            "source_record_id": "VARCHAR",
-            "source_row_id": "VARCHAR",
-            "source_report_path": "VARCHAR",
-            "member_key": "VARCHAR",
-            "chamber_member_key": "VARCHAR",
-
-            "official_filing_date": "DATE",
-            "available_date": "DATE",
-            "notification_date": "DATE",
-            "amends_source_record_id": "VARCHAR",
-            "raw_transaction_subtype": "VARCHAR",
-            "ticker_origin": "VARCHAR",
-            "raw_ticker": "VARCHAR",
-            "ticker_candidate": "VARCHAR",
-            "raw_asset_class": "VARCHAR",
-            "raw_asset_description": "VARCHAR",
-            "raw_owner": "VARCHAR",
-
-            "ingestion_generation": "VARCHAR",
-            "artifact_sha256": "VARCHAR",
-        }
-        for column, column_type in required_columns.items():
-            if column not in existing_columns:
-                self.conn.execute(
-                    f"ALTER TABLE transactions ADD COLUMN {column} {column_type}"
-                )
-                tables = {r[0] for r in self.conn.execute("SHOW TABLES").fetchall()}
-                if "transaction_versions" in tables:
-                    self.conn.execute(
-                        f"ALTER TABLE transaction_versions ADD COLUMN {column} {column_type}"
-                    )
-                    # Archives use SELECT *: retired_at must remain last.
-                    self.conn.execute(
-                        "CREATE OR REPLACE TABLE transaction_versions AS "
-                        "SELECT * EXCLUDE (retired_at), retired_at FROM transaction_versions"
-                    )
-
-        from analyzer.row_history import archive_rows
-
-        archive_rows(self.conn, "transactions", """source IS NULL AND (doc_id IN (
-            SELECT doc_id FROM pdf_parse_runs WHERE parser_version LIKE 'v4-gemini%')
-            OR doc_id LIKE 'ct-%')""")
-        self.conn.execute("""
-            UPDATE transactions
-            SET source = 'gemini_ocr', created_at = CURRENT_TIMESTAMP
-            WHERE source IS NULL
-              AND doc_id IN (
-                  SELECT doc_id FROM pdf_parse_runs
-                  WHERE parser_version LIKE 'v4-gemini%'
-              )
-        """)
-        self.conn.execute("""
-            UPDATE transactions
-            SET source = 'capitol_trades', created_at = CURRENT_TIMESTAMP
-            WHERE source IS NULL
-              AND doc_id LIKE 'ct-%'
-        """)
 
     # -- delegating facade methods (backward compatibility) --------------------
 
@@ -791,8 +359,6 @@ class Database:
                     f"House archive {archive_year} generation {generation_id} "
                     f"still has {len(unresolved)} unresolved artifacts"
                 )
-            from analyzer.row_history import archive_rows
-
             archive_rows(self.conn, "house_archive_generations",
                          "archive_year = ? AND generation_id = ?", [archive_year, generation_id])
             self.conn.execute(
@@ -1380,7 +946,7 @@ class Database:
         self.source_reports.validate_replacement(
             ingestion_generation, source, chamber, reports
         )
-        self._validate_source_refresh_transactions(
+        validate_source_refresh_transactions(
             transactions=transactions,
             reports=reports,
             source=source,
@@ -1409,290 +975,6 @@ class Database:
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
-
-    @staticmethod
-    def _validate_source_refresh_transactions(
-        *,
-        transactions: pd.DataFrame,
-        reports: pd.DataFrame,
-        source: str,
-        chamber: str,
-        ingestion_generation: str,
-    ) -> None:
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError("source must be a non-empty string")
-
-        actual_columns = set(transactions.columns)
-        expected_columns = set(SOURCE_TRANSACTION_COLUMNS)
-        missing = expected_columns - actual_columns
-        unexpected = actual_columns - expected_columns
-        if missing or unexpected:
-            raise ValueError(
-                "source transaction columns must match the persistence schema; "
-                f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
-            )
-        if not transactions["chamber"].eq(chamber).all():
-            raise ValueError(
-                "all source transactions must match the persistence chamber"
-            )
-        if not transactions["ingestion_generation"].eq(ingestion_generation).all():
-            raise ValueError(
-                "all source transactions must match the ingestion generation"
-            )
-
-        required_values = [
-            "doc_id",
-            "source_record_id",
-            "source_row_id",
-            "source_report_path",
-            "member",
-            "member_key",
-            "chamber_member_key",
-            "transaction_date",
-            "disclosure_date",
-            "official_filing_date",
-            "available_date",
-            "transaction_type",
-            "raw_transaction_subtype",
-            "amount_raw",
-            "raw_asset_description",
-            "ticker_origin",
-            "artifact_sha256",
-        ]
-        if transactions[required_values].isna().any().any():
-            raise ValueError("source transaction provenance values are incomplete")
-
-        for column in [
-            "source_record_id",
-            "source_row_id",
-            "source_report_path",
-            "member",
-        ]:
-            invalid = transactions[column].map(
-                lambda value: not isinstance(value, str) or not value.strip()
-            )
-            if invalid.any():
-                raise ValueError(f"{column} must be a non-empty string")
-
-        duplicate_rows = transactions.duplicated(
-            subset=["source_record_id", "source_row_id"], keep=False
-        )
-        if duplicate_rows.any():
-            duplicates = transactions.loc[
-                duplicate_rows, ["source_record_id", "source_row_id"]
-            ].drop_duplicates()
-            rendered = [
-                f"{row.source_record_id}/{row.source_row_id}"
-                for row in duplicates.itertuples(index=False)
-            ]
-            raise ValueError(
-                "duplicate source row identities are not allowed: "
-                + ", ".join(rendered[:10])
-            )
-
-        Database._validate_ticker_origin_matrix(transactions)
-
-        report_index = reports.set_index("source_record_id")
-        transaction_report_ids = set(transactions["source_record_id"])
-        unknown_reports = transaction_report_ids - set(report_index.index)
-        if unknown_reports:
-            raise ValueError(
-                "source transactions have no report inventory entry: "
-                + ", ".join(sorted(str(value) for value in unknown_reports)[:10])
-            )
-
-        senate_path = re.compile(
-            r"^/search/view/ptr/"
-            r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/$"
-        )
-        if source == "senate_efd":
-            for report in reports.itertuples(index=False):
-                match = senate_path.fullmatch(str(report.report_path))
-                if match is None or match.group(1) != report.source_record_id:
-                    raise ValueError(
-                        "Senate report_path must be the canonical path for "
-                        f"source_record_id: {report.source_record_id}"
-                    )
-
-        binding_columns = [
-            "source_record_id",
-            "source_report_path",
-            "doc_id",
-            "member",
-            "member_key",
-            "chamber_member_key",
-            "artifact_sha256",
-            "official_filing_date",
-            "available_date",
-            "disclosure_date",
-        ]
-        for row in transactions[binding_columns].itertuples(index=False):
-            report = report_index.loc[row.source_record_id]
-            if row.source_report_path != report["report_path"]:
-                raise ValueError(
-                    "source transaction report path does not match inventory: "
-                    f"{row.source_record_id}"
-                )
-            if row.member != report["member"]:
-                raise ValueError(
-                    "source transaction member does not match report inventory: "
-                    f"{row.source_record_id}"
-                )
-            expected_member_key = canonical_member_key(row.member)
-            expected_chamber_key = f"{chamber.strip().lower()}:{expected_member_key}"
-            if (
-                row.member_key != expected_member_key
-                or row.chamber_member_key != expected_chamber_key
-            ):
-                raise ValueError(
-                    "source transaction member keys do not match bound member"
-                )
-            if source == "senate_efd" and row.doc_id != row.source_record_id:
-                raise ValueError(
-                    "Senate source transaction doc_id must equal source_record_id"
-                )
-            if row.artifact_sha256 != report["landing_sha256"]:
-                raise ValueError(
-                    "source transaction artifact hash does not match report landing hash: "
-                    f"{row.source_record_id}"
-                )
-
-            report_date = pd.to_datetime(
-                report["official_filing_date"], errors="coerce"
-            )
-            bound_dates = [
-                pd.to_datetime(value, errors="coerce")
-                for value in (
-                    row.official_filing_date,
-                    row.available_date,
-                    row.disclosure_date,
-                )
-            ]
-            if pd.isna(report_date) or any(pd.isna(value) for value in bound_dates):
-                raise ValueError("report-bound dates must be valid dates")
-            if any(value.date() != report_date.date() for value in bound_dates):
-                raise ValueError(
-                    "source transaction dates do not match report inventory: "
-                    f"{row.source_record_id}"
-                )
-
-        actual_counts = transactions["source_record_id"].value_counts().to_dict()
-        for report in reports.itertuples(index=False):
-            actual = int(actual_counts.get(report.source_record_id, 0))
-            accepted = int(report.accepted_row_count)
-            if actual != accepted:
-                raise ValueError(
-                    "accepted transaction count does not match report inventory: "
-                    f"{report.source_record_id} expected={accepted} actual={actual}"
-                )
-            if actual and report.outcome != "parsed":
-                raise ValueError(
-                    "transactions may only map to parsed report outcomes: "
-                    f"{report.source_record_id}"
-                )
-
-    @staticmethod
-    def _validate_ticker_origin_matrix(transactions: pd.DataFrame) -> None:
-        valid_ticker = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
-        reserved = {
-            "COUPON",
-            "BOND",
-            "BONDS",
-            "NOTE",
-            "NOTES",
-            "STOCK",
-            "TICKER",
-        }
-        allowed_origins = {
-            "official",
-            "asset_description",
-            "unverified",
-            "non_equity",
-            "missing",
-            "invalid",
-        }
-
-        def is_null(value: object) -> bool:
-            return bool(pd.isna(value))
-
-        def is_valid(value: object) -> bool:
-            return isinstance(value, str) and valid_ticker.fullmatch(value) is not None
-
-        for row in transactions[
-            ["ticker", "ticker_candidate", "ticker_origin", "raw_ticker"]
-        ].itertuples(index=False):
-            ticker = row.ticker
-            candidate = row.ticker_candidate
-            origin = row.ticker_origin
-            raw_ticker = (
-                row.raw_ticker.strip().upper()
-                if isinstance(row.raw_ticker, str) and row.raw_ticker.strip()
-                else None
-            )
-            if origin not in allowed_origins:
-                raise ValueError(f"unknown ticker_origin: {origin}")
-            if origin == "official":
-                if (
-                    not is_valid(ticker)
-                    or not is_null(candidate)
-                    or raw_ticker != ticker
-                ):
-                    raise ValueError(
-                        "official ticker origin has inconsistent raw values"
-                    )
-                continue
-            if origin == "asset_description":
-                if (
-                    not is_valid(ticker)
-                    or ticker in reserved
-                    or not is_null(candidate)
-                    or raw_ticker not in {None, "--"}
-                ):
-                    raise ValueError(
-                        "asset_description ticker origin has inconsistent raw values"
-                    )
-                continue
-            if origin == "unverified":
-                if (
-                    not is_null(ticker)
-                    or not is_valid(candidate)
-                    or candidate in reserved
-                    or raw_ticker not in {None, "--"}
-                ):
-                    raise ValueError(
-                        "unverified ticker origin has inconsistent raw values"
-                    )
-                continue
-            if origin in {"non_equity", "missing"}:
-                if (
-                    not is_null(ticker)
-                    or not is_null(candidate)
-                    or raw_ticker not in {None, "--"}
-                ):
-                    raise ValueError(
-                        f"{origin} ticker origin has inconsistent raw values"
-                    )
-                continue
-
-            if not is_null(ticker):
-                raise ValueError("invalid ticker origin must not set canonical ticker")
-            if (
-                not is_null(candidate)
-                and is_valid(candidate)
-                and candidate not in reserved
-            ):
-                raise ValueError("invalid ticker origin has a valid ticker candidate")
-            if is_null(candidate):
-                if (
-                    raw_ticker is None
-                    or raw_ticker == "--"
-                    or (is_valid(raw_ticker) and raw_ticker not in reserved)
-                ):
-                    raise ValueError(
-                        "invalid ticker origin requires a rejected raw ticker"
-                    )
-            elif raw_ticker not in {None, "--"}:
-                raise ValueError("invalid inferred candidate contradicts raw_ticker")
 
     # -- lifecycle ------------------------------------------------------------
 

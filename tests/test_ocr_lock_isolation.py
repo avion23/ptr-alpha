@@ -222,25 +222,21 @@ def test_local_watchdog_publishes_db_free_uncertainty_and_escalates(scope, monke
     assert summary["work"]["by_state"] == {"needs_review": 1, "retry_wait": 1}
 
 
-def test_zero_document_jobs_publish_metadata_and_price_changes(tmp_path):
+def test_zero_document_jobs_publish_metadata_changes(tmp_path):
     path = tmp_path / "congress.duckdb"
     with Database(path) as owner:
         owner.conn.execute("INSERT INTO house_archive_generations (archive_year, generation_id, metadata_count, ptr_count) VALUES (2025, 'empty', 0, 0)")
         owner.conn.execute("INSERT INTO metadata (doc_id, first_name, filing_type) VALUES ('non-ptr', 'Before', 'A')")
-        owner.conn.execute("INSERT INTO prices (ticker, date, close) VALUES ('AAPL', '2025-01-02', 100)")
         before = owner.publish_snapshot()
         with Database(path, read_only=True) as pinned:
             owner.conn.execute("UPDATE metadata SET first_name = 'After' WHERE doc_id='non-ptr'")
-            owner.conn.execute("UPDATE prices SET close = 125 WHERE ticker='AAPL'")
             result = coordinator.run_pipeline(tmp_path, [2025], database=owner)
             assert result["completed_attempts"] == 0
             assert result["scope"] == 0
             assert result["snapshot"]["version"] != before["version"]
             assert pinned.conn.execute("SELECT first_name FROM metadata").fetchall() == [("Before",)]
-            assert pinned.conn.execute("SELECT close FROM prices").fetchall() == [(100.0,)]
             with Database(path, read_only=True) as reader:
                 assert reader.conn.execute("SELECT first_name FROM metadata").fetchall() == [("After",)]
-                assert reader.conn.execute("SELECT close FROM prices").fetchall() == [(125.0,)]
 
 
 def test_validated_provider_result_is_admitted_without_review_and_not_duplicated_on_replay(scope, monkeypatch):

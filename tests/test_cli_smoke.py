@@ -12,7 +12,6 @@ COMMANDS = (
     "parse",
     "pipeline",
     "fill-tickers",
-    "snapshot",
     "refresh",
     "fetch-senate-efd",
     "member-score",

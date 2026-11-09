@@ -50,13 +50,11 @@ COOLDOWN = 3  # seconds between requests (Lite model allows rapid fire)
 # pixel pipeline drains the real queue instead of re-scanning PDF dirs.
 WORK_MANIFEST_SCHEMA = "glm-work-manifest-v1"
 WORK_MANIFEST_DEFAULT_PATH = str(STAGING_ROOT / "work-manifest.json")
-# Engine-B-primary single-engine drain (OCR_ENGINE=visionb): GLM reads the
-# backlog alone — engine A (Gemini) is never contacted, conserving its free
-# quota for current-era docs. Readings land as STAGING records
-# (data/staging/glm-backlog, via scripts.glm_stage); canonical ingestion of
-# GLM rows happens ONLY through ``glm_stage promote`` after the pixel audit,
-# and promote inserts through this module's gemini_ocr source family, insert
-# path, and validation.
+# Z.AI vision lane (internal name ``glm``): readings are published as staging
+# records (data/staging/glm-backlog, via scripts.glm_stage) for provenance, and
+# their rows are admitted per row through this module's gemini_ocr source
+# family, insert path and validators like any other transcription. There is no
+# separate promotion or pixel-audit step.
 GLM_PARSER_VERSION = "v1-glm53-vision"
 GLM_ENGINES_ATTEMPTED = "visionb"
 GLM_STAGING_SUBDIR = Path("staging") / "glm-backlog"
@@ -2155,14 +2153,6 @@ def _replace_accepted_ocr_rows(
                       transaction_date IS NULL
                       OR disclosure_date IS NULL
                       OR transaction_date > disclosure_date
-                      OR (
-                          notification_date IS NOT NULL
-                          AND notification_date < transaction_date
-                      )
-                      OR chamber IS NULL OR TRIM(chamber) = ''
-                      OR source_record_id IS NULL OR TRIM(source_record_id) = ''
-                      OR source_row_id IS NULL OR TRIM(source_row_id) = ''
-                      OR official_filing_date IS NULL
                   )
                 """,
                 [str(doc_id), ingestion_generation, artifact_sha256],

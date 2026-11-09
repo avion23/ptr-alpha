@@ -47,15 +47,14 @@ EXEMPT = {
     "scripts/audit_generation.py:check_source_row_ids": 4,  # Stored identity audit.
     "scripts/backfill_tickers.py:_backfill_owned": 3,  # Owner-held current repair with row archival.
     "scripts/cleanup_tickers.py:_cleanup_owned": 8,  # Owner-held current ticker repair and counts.
-    "scripts/ocr_triage.py:load_unresolved_artifacts": 1,  # Current OCR work queue.
     "src/analyzer/ocr/ingestion.py:record_failed_ocr_attempt": 1,  # Ingestion provenance.
     "src/analyzer/ocr/ingestion.py:get_ocr_work_items": 3,  # Current OCR work queue.
     "src/analyzer/ocr/ingestion.py:_insert_transactions": 1,  # Ingestion no-txs row retirement.
     "src/analyzer/ocr/ingestion.py:_replace_accepted_ocr_rows": 5,  # Persistence/deduplication/history repair.
     "src/analyzer/ocr/ingestion.py:_verified_final_admission": 1,  # Owner-held exact current SQL rowset verification inside admission transaction.
-    "scripts/quarantine_model_admissions.py:quarantine": 2,  # Owner-held scoped withdrawal compares current receipts and pinned baseline; never a decision reader.
     "src/analyzer/ocr/ingestion.py:record_parse_run": 1,  # Ingestion provenance.
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
+    "scripts/reread_targets.py:reread_targets": 3,  # Read-only selection of filings that need a fresh vision read.
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 2,  # Stored results never replace a document that already has canonical rows.
     "scripts/purge_phantom_rows.py:<module>": 1,  # Duplicate-detection SQL constant.
     "scripts/purge_phantom_rows.py:purge_phantom_rows": 3,  # Current duplicate repair.

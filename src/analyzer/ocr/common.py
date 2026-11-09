@@ -157,12 +157,16 @@ def _raw_cell_columns(text: str) -> list[list[str]]:
         raise ValueError("expected nonempty header list")
     paths = []
     tree = {}
-    for column in columns:
+    for position, column in enumerate(columns, 1):
         path = [column] if isinstance(column, str) else column
         if not isinstance(path, list) or not path or any(
-            not isinstance(part, str) or not part.strip() for part in path
+            not isinstance(part, str) for part in path
         ):
-            raise ValueError("expected nonempty literal header path")
+            raise ValueError("expected literal header path")
+        # Forms have untitled columns (row numbers, blank spacers). A blank
+        # heading is not a heading: drop it from the path; a wholly blank path
+        # is named by position so its cells stay addressable.
+        path = [part for part in path if part.strip()] or [f"column_{position}"]
         node = tree
         for part in path:
             if None in node:
@@ -181,7 +185,10 @@ def parse_gemini_output(
     """Parse all pages; a COLUMNS prelude binds only to its immediately next PAGE."""
     if not isinstance(output, str) or not output.strip():
         raise GeminiOutputError("empty_response")
-    schema_version = 4 if "SCHEMA: 4" in output.splitlines() else 3
+    # A COLUMNS declaration exists only in schema 4; a model that emits one but
+    # forgets the SCHEMA line has still answered in schema 4.
+    schema_version = 4 if any(line.strip() == "SCHEMA: 4" or line.strip().startswith("COLUMNS:")
+                              for line in output.splitlines()) else 3
 
     # Attachment-capable models may emit reasoning before the requested
     # schema. Parse only the final MEMBER block; that block still must satisfy
@@ -193,7 +200,16 @@ def parse_gemini_output(
         if line.strip().upper().startswith("MEMBER:")
     ]
     if member_starts:
-        output = "\n".join(raw_lines[member_starts[-1] :])
+        # A COLUMNS declaration the model put ahead of its MEMBER line is part
+        # of the answer, not reasoning; keep it for the first page.
+        header_columns = [line for line in raw_lines[: member_starts[-1]]
+                          if line.strip().startswith("COLUMNS:")]
+        block = raw_lines[member_starts[-1] :]
+        if header_columns:
+            first_page = next((index for index, line in enumerate(block)
+                               if line.strip().upper().startswith("PAGE:")), len(block))
+            block = block[:first_page] + header_columns[-1:] + block[first_page:]
+        output = "\n".join(block)
 
     lines = output.splitlines()
     next_nonempty_line: list[str | None] = [None] * len(lines)
@@ -269,12 +285,8 @@ def parse_gemini_output(
             # A declaration directly before PAGE is that page's local prelude,
             # never a global schema and never inherited by a later page.
             if current_page is None or (next_line and next_line.upper().startswith("PAGE:")):
-                if declared_page_count is None or not (
-                    next_line and next_line.upper().startswith("PAGE:")
-                ):
-                    raise GeminiOutputError(
-                        f"line {line_number}: page-local COLUMNS prelude must immediately precede PAGE"
-                    )
+                # Before any page, or directly before the next PAGE: the
+                # declaration is that next page's prelude, never inherited.
                 if pending_page_columns is not None:
                     raise GeminiOutputError(f"line {line_number}: duplicate pending COLUMNS")
                 pending_page_columns = columns
@@ -850,16 +862,16 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         if filing and parsed_date > filing:
             rejections["date_out_of_window"] += 1
             continue
-        if notification_date is not None and notification_date < parsed_date:
-            rejections["notification_before_transaction"] += 1
-            continue
         cleaned = dict(tx)
-        # OCR can faithfully copy a filer typo (8220049 has 11/01/30), or
-        # propagate it into adjacent cells. Keep the lot, not an unverifiable
-        # notification claim. Clear aliases too so revalidation is idempotent.
+        # OCR can faithfully copy a filer typo (8220049 has 11/01/30, 8216909
+        # has a notification "01/08/19" for trades of 12/2019 filed 2020-01-15),
+        # or propagate it into adjacent cells. Nothing downstream uses the
+        # notification date, so keep the row, not the impossible claim. Clear
+        # aliases too so revalidation is idempotent.
         if notification_date is not None and (
             notification_date > (as_of_date if as_of_date is not None else date.today())
             or (filing is not None and notification_date > filing)
+            or notification_date < parsed_date
         ):
             cleaned["notif_date"] = None
             for alias in ("notification_date", "disclosure_date"):

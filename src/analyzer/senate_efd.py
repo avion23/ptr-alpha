@@ -823,6 +823,7 @@ class SenateEFDSource(TransactionSource):
                     )
                 else:
                     accepted_row_count = len(normalized_report)
+                    rejected_row_count = normalized_report.attrs.get("rejected_row_count", 0)
                     normalized_reports.append(normalized_report)
 
             counts[result.outcome] += 1
@@ -1020,12 +1021,14 @@ class SenateEFDSource(TransactionSource):
             if duplicate_count:
                 rejected += duplicate_count
                 frame = frame.loc[~duplicate_mask].copy()
-        if rejected:
+        if rejected and frame.empty:
             raise SenateRowValidationError(
                 raw_count=len(trades),
-                accepted_count=len(frame),
+                accepted_count=0,
                 rejected_count=rejected,
             )
+        # Admission is per row: a rejected row never hides its valid siblings.
+        frame.attrs["rejected_row_count"] = rejected
         return frame
 
     @staticmethod

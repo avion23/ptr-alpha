@@ -624,7 +624,7 @@ def test_duplicate_official_row_ids_fail_report_classification():
     assert "duplicate source row IDs" in result.error_message
 
 
-def test_malformed_row_fails_its_report_and_complete_refresh(monkeypatch):
+def test_malformed_row_is_left_out_without_failing_its_report(monkeypatch):
     good = {
         key: value
         for key, value in _raw_trade().items()
@@ -658,28 +658,25 @@ def test_malformed_row_fails_its_report_and_complete_refresh(monkeypatch):
     )
     monkeypatch.setattr("analyzer.senate_efd.time.sleep", lambda _: None)
 
-    with pytest.raises(SenateEFDError, match="failed=1"):
-        source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
+    frame = source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
 
+    # Per-row admission: the malformed row is counted and left out; its sibling lands.
+    assert len(frame) == 1
     assert source.last_refresh_summary == SenateRefreshSummary(
-        found=1, parsed=0, paper_only=0, unavailable=0, failed=1
+        found=1, parsed=1, paper_only=0, unavailable=0, failed=0
     )
     assert source.report_inventory[0]["artifact_sha256"] == "a" * 64
     assert source.report_inventory[0]["raw_row_count"] == 2
     assert source.report_inventory[0]["accepted_row_count"] == 1
     assert source.report_inventory[0]["rejected_row_count"] == 1
-    assert (
-        "raw=2, accepted=1, rejected=1" in source.report_inventory[0]["error_message"]
-    )
+    assert source.report_inventory[0]["error_message"] is None
 
 
-def test_direct_normalization_rejects_any_malformed_row_atomically():
-    with pytest.raises(SenateRowValidationError) as exc_info:
-        _source()._normalize([_raw_trade(), _raw_trade(transaction_date="not-a-date")])
+def test_direct_normalization_keeps_valid_rows_and_counts_the_malformed_one():
+    frame = _source()._normalize([_raw_trade(), _raw_trade(transaction_date="not-a-date")])
 
-    assert exc_info.value.raw_count == 2
-    assert exc_info.value.accepted_count == 1
-    assert exc_info.value.rejected_count == 1
+    assert len(frame) == 1
+    assert frame.attrs["rejected_row_count"] == 1
 
 
 def test_save_refuses_database_that_would_drop_provenance():

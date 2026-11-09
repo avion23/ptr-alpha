@@ -212,15 +212,14 @@ def test_a_stored_result_never_duplicates_a_canonical_house_pdf_document(env):
     assert db.conn.execute(CANON, ["local"]).fetchall() == [("local:r1", "house_pdf")]
 
 
-def test_a_quarantined_document_stays_out_whichever_task_offers_a_result(env):
+def test_an_earlier_withdrawn_decision_does_not_keep_a_later_valid_read_out(env):
+    """A needs_review decision on one result is history, not a document verdict."""
     db, root = env
     first = register(db, root, "q")
     withdraw(db, first, root)
     sibling = register(db, root, "q", ExtractionLane.GLM, new_document=False)
-    assert ingest(db, bundle(sibling, [row()]), root) == "needs_review"
-    assert db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='q'").fetchone() == (0,)
-    detail, = db.conn.execute("SELECT detail FROM extraction_work WHERE task_id=?", [sibling.task_id]).fetchone()
-    assert "withdrawn" in detail
+    assert ingest(db, bundle(sibling, [row()]), root) == "accepted"
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='q'").fetchone() == (1,)
 
 
 def test_a_normal_run_publishes_one_snapshot_not_one_per_admitted_document(env, monkeypatch):
@@ -299,3 +298,31 @@ def test_annotated_cells_that_agree_with_the_typed_value_produce_no_finding(type
 ])
 def test_cells_that_disagree_or_cannot_be_read_still_produce_a_finding(typed, cells, reason):
     assert cell_findings(typed, cells) == [reason]
+
+
+def test_an_explicitly_named_failed_read_is_attempted_again(env, monkeypatch):
+    """A scan whose only read failed validation must be able to leave needs_review."""
+    db, root = env
+    work = register(db, root, "retry", ExtractionLane.GLM)
+    assert ingest(db, bundle(work, [BAD]), root) == "needs_review"
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+
+    def read_again(claimed, spool_dir):
+        return workers._publish(bundle(claimed, [row()]), spool_dir)
+
+    monkeypatch.setattr(workers, "extract_document", read_again)
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1,
+                             refresh_recipe=True, extract_doc_ids=["retry"])
+    assert db.conn.execute("SELECT status FROM extraction_work WHERE task_id=?", [work.task_id]).fetchone() == ("accepted",)
+    assert db.conn.execute("SELECT COUNT(*) FROM canonical_transactions WHERE doc_id='retry'").fetchone() == (1,)
+
+
+def test_a_failed_read_is_not_retried_without_being_named(env, monkeypatch):
+    db, root = env
+    work = register(db, root, "stay", ExtractionLane.GLM)
+    assert ingest(db, bundle(work, [BAD]), root) == "needs_review"
+    db.conn.execute("UPDATE house_archive_generations SET metadata_count=1, ptr_count=1")
+    dispatched = []
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: dispatched.append(a))
+    coordinator.run_pipeline(root, [2025], database=db, local_workers=0, glm_workers=1)
+    assert not dispatched

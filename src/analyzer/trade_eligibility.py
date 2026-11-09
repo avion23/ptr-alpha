@@ -1,4 +1,4 @@
-"""Production consensus scoring from public congressional disclosures."""
+"""Which disclosed trades are usable equity trades, and with which resolved ticker and member."""
 
 from __future__ import annotations
 
@@ -7,18 +7,14 @@ import re
 
 import pandas as pd
 
-from analyzer._memo import df_memoize
-from analyzer.exceptions import AnalysisError
 from analyzer.member_names import member_identity_groups, member_identity_key
 from analyzer.models import TransactionType
 from analyzer.parsing.cells import extract_instrument_type
 from analyzer.ticker_resolver import TickerResolver
 
-CONSENSUS_LOOKBACK_DAYS = 28
-
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
 _TICKER_RESOLVER = TickerResolver()
-_REJECTED_TICKER_STATUSES = frozenset({"unresolved", "quarantined", "acquired"})
+_REJECTED_TICKER_STATUSES = frozenset({"unresolved", "acquired"})
 _NON_EQUITY_TICKERS = frozenset(
     {
         "BOND",
@@ -129,7 +125,7 @@ def _normalize_ticker_text(value) -> str | None:
 
 
 
-def prepare_consensus_purchases(
+def prepare_trades(
     transactions_df: pd.DataFrame,
     *,
     include_below_floor: bool = False,
@@ -302,6 +298,8 @@ def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
     if normalized in _NON_EQUITY_TICKERS:
         return None, "non_equity_ticker"
     resolution = _TICKER_RESOLVER.resolve(normalized, trade_date)
+    if resolution.status == "quarantined":
+        return None, "ambiguous_parser_token"
     if resolution.status in _REJECTED_TICKER_STATUSES or resolution.status in {
         "date_required",
         "pre_listing",

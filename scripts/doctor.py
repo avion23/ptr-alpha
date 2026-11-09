@@ -43,9 +43,9 @@ CRONTAB_CONTRACT = REPO / "cron" / "crontab.txt"
 HEARTBEAT_MAX_AGE_HOURS = 36
 COMPARABLE_MAX_DROP = 0.10
 
-def check(canonical) -> list[FreshnessCheck]:
+def check(canonical, today: date) -> list[FreshnessCheck]:
     return [
-        *monitoring_checks(canonical),
+        *monitoring_checks(canonical, today),
         _comparable_prices(canonical),
         _heartbeat(),
         _crontab_contract(),
@@ -165,14 +165,15 @@ def main() -> int:
         return 1
     import duckdb
 
+    today = date.today()
     canonical = duckdb.connect(str(read_path), read_only=True)
     try:
-        results = check(canonical)
+        results = check(canonical, today)
     finally:
         canonical.close()
 
     failed = 0
-    print(f"doctor ({date.today().isoformat()}):")
+    print(f"doctor ({today.isoformat()}):")
     for row in results:
         print(f"  [{row.mark}] {row.name}: {row.detail}")
         failed += not row.ok

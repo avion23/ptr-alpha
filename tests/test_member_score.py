@@ -490,7 +490,7 @@ def test_cli_explains_a_date_without_matured_units(monkeypatch):
 
 
 def test_purchase_preparation_reports_why_a_row_is_unusable():
-    from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
+    from analyzer.trade_eligibility import prepare_trades
 
     day = pd.Timestamp("2022-03-01")
     rows = pd.DataFrame(
@@ -505,15 +505,15 @@ def test_purchase_preparation_reports_why_a_row_is_unusable():
             "amount_midpoint": 50000.0,
         }
     )
-    kept = prepare_consensus_purchases(rows, keep_excluded=True)
+    kept = prepare_trades(rows, keep_excluded=True)
     reasons = kept["_exclusion_reason"]
     assert reasons.isna().tolist() == [True, False, False, False, False]
     assert reasons.iloc[1:].tolist() == ["non_equity_ticker", "no_ticker", "non_equity_instrument", "blank_member"]
-    assert len(prepare_consensus_purchases(rows)) == 1
+    assert len(prepare_trades(rows)) == 1
 
 
 def test_call_options_count_as_purchases_of_the_underlying_and_puts_are_excluded():
-    from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
+    from analyzer.trade_eligibility import prepare_trades
 
     day = pd.Timestamp("2022-03-01")
     rows = pd.DataFrame(
@@ -535,11 +535,11 @@ def test_call_options_count_as_purchases_of_the_underlying_and_puts_are_excluded
             "amount_midpoint": 50000.0,
         }
     )
-    kept = prepare_consensus_purchases(rows, keep_excluded=True, options=True)
+    kept = prepare_trades(rows, keep_excluded=True, options=True)
     assert kept["_exclusion_reason"].isna().tolist() == [True, True, False, False, True]
     assert kept["_exclusion_reason"].dropna().tolist() == ["put_option", "put_option"]
     assert kept["_is_option"].tolist() == [True, True, False, False, False]
-    plain = prepare_consensus_purchases(rows, keep_excluded=True)
+    plain = prepare_trades(rows, keep_excluded=True)
     assert plain["_exclusion_reason"].tolist()[:3] == ["option"] * 3
 
 

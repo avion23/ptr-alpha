@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from analyzer.canonical_scope import canonical_decision
 from analyzer.excess_return import (
     StartRule,
     comparable_price_rows,
@@ -20,7 +19,7 @@ from analyzer.excess_return import (
     return_window,
 )
 from analyzer.member_names import MemberResolver
-from analyzer.member_ranking.buyer_scoring import prepare_consensus_purchases
+from analyzer.trade_eligibility import prepare_trades
 from analyzer.member_score import (
     MEMBER_SOURCES,
     add_returns,
@@ -185,7 +184,6 @@ def price_episodes(db, episodes: pd.DataFrame) -> pd.DataFrame:
     return priced
 
 
-@canonical_decision("canonical_date")
 def load_priced_episodes(
     db,
     people: list[dict],
@@ -199,60 +197,61 @@ def load_priced_episodes(
     per-decision frame would be empty). Point in time is enforced per episode by
     its disclosure and Q1-exit dates, not by the row set.
     """
-    trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
-    purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
-    tx = pd.to_datetime(purchases["transaction_date"], errors="coerce")
-    disclosed = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
-    invalid_dates = int((tx.isna() | disclosed.isna() | (tx > disclosed)).sum())
-    prepared = prepare_consensus_purchases(
-        trades, include_below_floor=True, keep_excluded=True, options=True
-    )
-    below_floor = prepared["_ptr_floor_blocked_reason"].notna()
-    unusable = prepared["_exclusion_reason"].notna()
-    below_floor = below_floor & ~unusable
-    eligible = prepared.loc[~below_floor & ~unusable]
+    with db.canonical_as_of(canonical_date):
+        trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
+        purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
+        tx = pd.to_datetime(purchases["transaction_date"], errors="coerce")
+        disclosed = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
+        invalid_dates = int((tx.isna() | disclosed.isna() | (tx > disclosed)).sum())
+        prepared = prepare_trades(
+            trades, include_below_floor=True, keep_excluded=True, options=True
+        )
+        below_floor = prepared["_ptr_floor_blocked_reason"].notna()
+        unusable = prepared["_exclusion_reason"].notna()
+        below_floor = below_floor & ~unusable
+        eligible = prepared.loc[~below_floor & ~unusable]
 
-    episodes, no_person = build_episodes(eligible, MemberResolver(people))
-    names = {
-        person["id"]: person["name"].get("official_full")
-        or f"{person['name'].get('first', '')} {person['name']['last']}"
-        for person in people
-    }
-    funnel = {
-        "purchase_rows": len(purchases),
-        "invalid_dates": invalid_dates,
-        "below_ptr_floor": int(below_floor.sum()),
-        "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
-        "no_person_id": sum(no_person.values()),
-        "no_person_id_by_reason": no_person,
-        "eligible_rows": len(eligible) - sum(no_person.values()),
-        "episodes": len(episodes),
-    }
+        episodes, no_person = build_episodes(eligible, MemberResolver(people))
+        names = {
+            person["id"]: person["name"].get("official_full")
+            or f"{person['name'].get('first', '')} {person['name']['last']}"
+            for person in people
+        }
+        funnel = {
+            "purchase_rows": len(purchases),
+            "invalid_dates": invalid_dates,
+            "below_ptr_floor": int(below_floor.sum()),
+            "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
+            "no_person_id": sum(no_person.values()),
+            "no_person_id_by_reason": no_person,
+            "eligible_rows": len(eligible) - sum(no_person.values()),
+            "episodes": len(episodes),
+        }
 
-    priced = price_episodes(db, episodes)
-    return priced, names, funnel
+        priced = price_episodes(db, episodes)
+        return priced, names, funnel
 
 
-@canonical_decision("canonical_date")
 def load_sale_episodes(db, people: list[dict], canonical_date: date):
     """Return (sale episodes, funnel) from a read-only db; sales are never priced.
 
     Same rows, person resolution and equity/call-option rules as the purchases
     (puts excluded); sale episodes only feed the stock signal.
     """
-    trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
-    prepared = prepare_consensus_purchases(
-        trades, keep_excluded=True, options=True, transaction_type=TransactionType.SALE
-    )
-    unusable = prepared["_exclusion_reason"].notna()
-    episodes, no_person = build_episodes(prepared.loc[~unusable], MemberResolver(people))
-    funnel = {
-        "sale_rows": len(prepared),
-        "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
-        "no_person_id": sum(no_person.values()),
-        "episodes": len(episodes),
-    }
-    return episodes, funnel
+    with db.canonical_as_of(canonical_date):
+        trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
+        prepared = prepare_trades(
+            trades, keep_excluded=True, options=True, transaction_type=TransactionType.SALE
+        )
+        unusable = prepared["_exclusion_reason"].notna()
+        episodes, no_person = build_episodes(prepared.loc[~unusable], MemberResolver(people))
+        funnel = {
+            "sale_rows": len(prepared),
+            "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
+            "no_person_id": sum(no_person.values()),
+            "episodes": len(episodes),
+        }
+        return episodes, funnel
 
 
 def latest_closes(db, tickers: list[str], as_of) -> pd.Series:

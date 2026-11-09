@@ -33,9 +33,6 @@ LOADERS = {
 # Exact exemptions, with reasons. Counts are AST sites, not source line numbers.
 EXEMPT = {
     "scripts/audit_generation.py:_get_unresolved_house_doc_ids": 1,  # Current ingestion audit.
-    "scripts/purge_unaccepted_house_rowsets.py:<module>": 2,  # One-time contamination report (report-only default; reads the leak it measures).
-    "scripts/purge_unaccepted_house_rowsets.py:main": 1,  # Read-only preview before acquiring maintenance ownership.
-    "scripts/purge_unaccepted_house_rowsets.py:_purge_owned": 4,  # Owner-held contamination cleanup with transaction_versions archival.
     "scripts/audit_generation.py:check_canary_counts": 1,  # Current canary inventory.
     "scripts/audit_generation.py:check_date_domain": 6,  # Validate stored date domains, not decisions.
     "scripts/audit_generation.py:check_duplicate_policy": 1,  # Economic-duplicate audit.
@@ -46,7 +43,6 @@ EXEMPT = {
     "scripts/audit_generation.py:check_source_report_equation": 4,  # Ingestion reconciliation.
     "scripts/audit_generation.py:check_source_row_ids": 4,  # Stored identity audit.
     "scripts/backfill_tickers.py:_backfill_owned": 3,  # Owner-held current repair with row archival.
-    "scripts/cleanup_tickers.py:_cleanup_owned": 8,  # Owner-held current ticker repair and counts.
     "src/analyzer/ocr/ingestion.py:record_failed_ocr_attempt": 1,  # Ingestion provenance.
     "src/analyzer/ocr/ingestion.py:get_ocr_work_items": 3,  # Current OCR work queue.
     "src/analyzer/ocr/ingestion.py:_insert_transactions": 1,  # Ingestion no-txs row retirement.
@@ -56,8 +52,6 @@ EXEMPT = {
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
     "scripts/reread_targets.py:reread_targets": 3,  # Read-only selection of filings that need a fresh vision read.
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 2,  # Stored results never replace a document that already has canonical rows.
-    "scripts/purge_phantom_rows.py:<module>": 1,  # Duplicate-detection SQL constant.
-    "scripts/purge_phantom_rows.py:purge_phantom_rows": 3,  # Current duplicate repair.
     "scripts/rebuild_staged.py:_canonical_view_diff_counts": 1,  # View-equivalence audit.
     "scripts/rebuild_staged.py:_house_inventory_rows": 1,  # Ingestion inventory.
     "scripts/rebuild_staged.py:finalize": 2,  # Ingestion finalization counts.
@@ -65,16 +59,9 @@ EXEMPT = {
     "scripts/rebuild_staged.py:repair_audit_gaps": 9,  # Current ingestion repair.
     "scripts/rebuild_staged.py:_verify_shared_database_audits": 2,  # Staged chronology and source identity only.
     "scripts/rebuild_staged.py:_verify_senate_phase": 4,  # Senate generation/report reconciliation only.
-    "scripts/reconcile_untickered.py:_canonical_rows": 1,  # Current untickered reconciliation.
-    "scripts/evaluate_ticker_identity.py:official_pairs": 1,  # Fixed published-snapshot quality benchmark, not a trading decision.
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
-    "scripts/evaluate_ticker_identity.py:download_roster": 1,  # Snapshot name inventory for roster alias downloads only.
-    "scripts/evaluate_ticker_identity.py:write_enrichment": 1,  # Derived view on a new scratch reflink; source rows untouched.
-    "scripts/evaluate_ticker_identity.py:enrich": 5,  # Full-snapshot coverage/preservation audit, never a point-in-time score.
-    "scripts/evaluate_ticker_issuer.py:apply_copy": 7,  # Pinned-snapshot copy coverage and row preservation; never a score or trading decision.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
-    "scripts/reparse_all.py:_persisted_house_generation_counts": 1,  # Ingestion reconciliation.
     "src/analyzer/persistence/database.py:Database._init_canonical_transactions_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/database.py:Database._init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.

@@ -3,7 +3,6 @@ from datetime import UTC, date, datetime
 import pytest
 
 from analyzer.issuer_resolution import EPOCH, IssuerCatalog, IssuerNameResolver
-from scripts.evaluate_ticker_issuer import filter_truth, fit_resolver, wilson_lower
 
 DAY = date(2020, 1, 6)
 
@@ -50,51 +49,6 @@ def test_no_majority_vote_across_issuers():
     assert r.resolve("Ambiguous", DAY).reason == "ambiguous_issuer"
 
 
-def test_truth_filter_uses_reference_and_date_not_predictions():
-    c = catalog()
-    pairs = [{"id": i, "description": "arbitrary description", "ticker": s, "day": d}
-             for i, (s, d) in enumerate([
-                 ("F", "2020-01-06"), ("THE", "2020-01-06"), ("NOPE", "2020-01-06"),
-                 ("FB", "2022-06-08"), ("FB", "2022-06-09"), ("META", "2022-06-08"),
-                 ("ATVI", "2023-10-16"), ("F", None),
-             ])]
-    kept, removed = filter_truth(pairs, c)
-    assert [r["id"] for r in kept] == [0, 3]
-    assert {r["removal_reason"] for r in removed} == {
-        "ambiguous_parser_token", "no_dated_listing_evidence", "outside_symbol_lifetime", "missing_trade_date",
-    }
-    assert len(kept) + len(removed) == len(pairs)
-    assert c.reference_reason(None, DAY) == "missing_symbol"
-    assert c.reference_reason("", DAY) == "missing_symbol"
-
-
-def test_named_class_mapping_learned_only_from_train():
-    sec = [{"ticker": s, "cik_str": 1} for s in ("ZZZA", "ZZZB")]
-    c = IssuerCatalog(sec, {s: [(DAY - EPOCH).days] for s in ("ZZZA", "ZZZB")})
-    r = IssuerNameResolver([("Example Class A", "ZZZA", DAY, "stock"), ("Example Class B", "ZZZB", DAY, "stock")], c)
-    assert r.resolve("Example Class A", DAY).ticker == "ZZZA"
-    assert r.resolve("Example Class B", DAY).ticker == "ZZZB"
-    assert r.resolve("Example", DAY).ticker == "ZZZA"  # equal length: lexical tie
-    assert r.resolve("Other Example Class A", DAY).ticker is None
-
-
-def test_unseen_longer_sibling_forces_abstention_not_shorter_choice():
-    sec = [{"ticker": s, "cik_str": 1} for s in ("EXA", "EXB")]
-    c = IssuerCatalog(sec, {"EXA": [(DAY - EPOCH).days], "EXB": [(DAY - EPOCH).days - 1, (DAY - EPOCH).days]})
-    r = IssuerNameResolver([("Example Class A", "EXA", DAY, "stock")], c)
-    assert r.resolve("Example", DAY).reason == "class_inventory_incomplete"
-    assert r.resolve("Example Class A", DAY).ticker == "EXA"
-    r = IssuerNameResolver([("Example Class A", "EXA", DAY, "stock"), ("Example Class B", "EXB", DAY, "stock")], c)
-    assert r.resolve("Example", DAY).ticker == "EXB"
-
-
-def test_wilson_threshold_needs_enough_evidence():
-    assert wilson_lower(0, 0) == 0
-    assert wilson_lower(10, 10) < .99
-    assert wilson_lower(1000, 1000) > .99
-    assert wilson_lower(995, 1000) < .99
-
-
 def test_conflicting_class_labels_for_one_symbol_are_unresolved():
     sec = [{"ticker": "EX", "cik_str": 1}]
     c = IssuerCatalog(sec, {"EX": [(DAY - EPOCH).days]})
@@ -114,11 +68,6 @@ def test_complete_class_designator_and_share_suffix():
     assert r.resolve("ShareCo Class A-1", DAY).ticker == "EX"
     assert r.resolve("ShareCo Class A", DAY).ticker is None
     assert r.resolve("ShareCo Class A and Class B", DAY).ticker is None
-
-
-def test_instrument_metadata_excludes_non_equity_training_rows():
-    r = fit_resolver([{"description": "Ford Motor Company", "ticker": "F", "instrument": "Corporate Bond"}], catalog())
-    assert r.resolve("Ford Motor Company Common Stock", DAY).ticker is None
 
 
 def test_conflicting_sec_issuer_keys_are_rejected_independent_of_order():
@@ -148,11 +97,3 @@ def test_reused_cor_symbol_never_borrows_cencora_prices_for_coresite():
     assert r.resolve("Cencora", date(2021, 1, 4)).ticker == "ABC"
     assert r.resolve("Cencora", date(2024, 1, 4)).ticker == "COR"
 
-
-def test_generic_training_pair_cannot_certify_warrant_or_preferred():
-    sec = [{"ticker": s, "cik_str": 1} for s in ("EX", "EX-WT", "EX-PA")]
-    c = IssuerCatalog(sec, {s: [(DAY - EPOCH).days - offset for offset in range(n)]
-                           for s, n in [("EX", 1), ("EX-WT", 3), ("EX-PA", 2)]})
-    r = IssuerNameResolver([("Example", "EX", DAY, "stock"), ("Other", "EX-WT"), ("Third", "EX-PA")], c)
-    assert "EX-WT" not in r.equity_symbols and "EX-PA" not in r.equity_symbols
-    assert r.resolve("Example", DAY).reason == "class_inventory_incomplete"

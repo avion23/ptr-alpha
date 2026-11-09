@@ -86,15 +86,13 @@ class TickerResolver:
         "ROBL": "RBLX",  # Verified Roblox Corporation parser artifact.
         "WARN": "WBD",  # Verified Warner Bros. Discovery parser artifact.
     }
-    QUARANTINED_TICKERS: frozenset[str] = frozenset(
+    # Parser artifacts that are not asset identities: owner codes, company-name
+    # prefixes and tokens observed for several different assets.
+    AMBIGUOUS_PARSER_TOKENS: frozenset[str] = frozenset(
         {
             "SP",  # Owner code and company-name prefix; not an asset identity.
             "ALLI",  # Observed for both private Alliant Holdings and public ARLP.
             "MATT",  # Observed for a Matthews International mutual fund.
-        }
-    )
-    SUSPICIOUS_TICKERS: frozenset[str] = frozenset(
-        {
             "THE",
             "NEW",
             "MARY",
@@ -140,10 +138,7 @@ class TickerResolver:
 
         trade_date = _normalize_trade_date(trade_date)
         normalized = raw_ticker.strip().upper()
-        if (
-            normalized in self.QUARANTINED_TICKERS
-            or normalized in self.SUSPICIOUS_TICKERS
-        ):
+        if normalized in self.AMBIGUOUS_PARSER_TOKENS:
             return TickerResolution(
                 raw_ticker=raw_ticker,
                 price_symbol=normalized,

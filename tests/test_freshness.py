@@ -43,18 +43,18 @@ class PriceFreshnessTest(TestCase):
 
     def test_current_prices_pass(self):
         con = _conn_with_prices(_fresh_session())
-        check = price_freshness(con)
+        check = price_freshness(con, date.today())
         self.assertTrue(check.ok, check.detail)
 
     def test_stale_prices_fail(self):
         con = _conn_with_prices(_fresh_session() - timedelta(days=30))
-        check = price_freshness(con)
+        check = price_freshness(con, date.today())
         self.assertFalse(check.ok)
         self.assertIn("sessions back", check.detail)
 
     def test_empty_prices_fail_closed(self):
         con = _conn_with_prices(None)
-        self.assertFalse(price_freshness(con).ok)
+        self.assertFalse(price_freshness(con, date.today()).ok)
 
 
 class DividendsPopulatedTest(TestCase):
@@ -82,7 +82,7 @@ class DividendsPopulatedTest(TestCase):
         )
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2010-01-01', 0.5)")
 
-        checks = {check.name: check for check in monitoring_checks(con)}
+        checks = {check.name: check for check in monitoring_checks(con, date.today())}
         self.assertTrue(checks["dividends.populated"].ok)
         self.assertEqual("dividends rows: 1", checks["dividends.populated"].detail)
 
@@ -93,7 +93,7 @@ class DividendsPopulatedTest(TestCase):
                     return SimpleNamespace(fetchone=lambda: (1,))
                 raise RuntimeError("query unavailable")
 
-        checks = end_to_end_checks(BrokenDividendQuery())
+        checks = end_to_end_checks(BrokenDividendQuery(), date.today())
         population = next(c for c in checks if c.name == "dividends.populated")
         self.assertEqual("UNKNOWN", population.mark)
         self.assertFalse(population.ok)
@@ -109,7 +109,7 @@ class DividendsPopulatedTest(TestCase):
 class EndToEndChecksTest(TestCase):
     def test_never_raises_on_unexpected_schema(self):
         con = duckdb.connect(":memory:")  # no tables at all
-        checks = end_to_end_checks(con)
+        checks = end_to_end_checks(con, date.today())
         self.assertEqual(
             ["prices.freshness", "dividends.populated"],
             [c.name for c in checks],
@@ -125,5 +125,5 @@ class EndToEndChecksTest(TestCase):
             "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
         )
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
-        checks = {c.name: c for c in end_to_end_checks(con)}
+        checks = {c.name: c for c in end_to_end_checks(con, date.today())}
         self.assertTrue(all(c.ok for c in checks.values()), dict(checks))

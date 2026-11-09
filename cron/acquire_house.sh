@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Current-year House PTR acquisition: fetch → parse → Gemini OCR for zero-row
-# docs (the pipeline's primary purpose — catching CURRENT skilled-insider
-# filings). NOT installed by default: it writes canonical, so it must not
-# overlap `refresh --all-years` or the manual drains. Proposed schedule:
-# twice weekly (e.g. 04:30 UTC Tue/Sat) after the backlog drain completes.
-# Activate with: bash cron/install.sh -y   (after adding to cron/crontab.txt)
+# Current-year House PTR acquisition: `refresh --year` (fetch + deterministic
+# parse). Installed via cron/crontab.txt: 04:30 UTC Tue/Sat. It performs no
+# vision/OCR transcription; scanned filings are read only by explicit runs.
 set -u
 
 readonly repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,12 +21,12 @@ cd "$repo"
 
 # Refuse to run while another canonical writer is active (best-effort: the
 # all-years refresh and the backlog drain hold long write windows).
-if pgrep -f 'refresh --all-years|glm_stage.py stage' >/dev/null 2>&1; then
+if pgrep -f 'refresh --all-years' >/dev/null 2>&1; then
     printf 'another canonical writer is active; skipping this window\n'
     exit 0
 fi
 
-timeout 10000 python3 -m analyzer.cli refresh --year "$year" --gemini-ocr
+timeout 10000 python3 -m analyzer.cli refresh --year "$year"
 rc=$?
 printf 'acquire-house done: exit=%d\n' "$rc"
 

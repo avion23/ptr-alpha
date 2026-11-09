@@ -148,7 +148,7 @@ class IssuerCatalog:
             return "missing_trade_date"
         if not symbol:
             return "missing_symbol"
-        if symbol in TickerResolver.SUSPICIOUS_TICKERS | TickerResolver.QUARANTINED_TICKERS:
+        if symbol in TickerResolver.AMBIGUOUS_PARSER_TOKENS:
             return "ambiguous_parser_token"
         if not re.fullmatch(r"[A-Z][A-Z0-9-]{0,9}", symbol):
             return "invalid_symbol_syntax"

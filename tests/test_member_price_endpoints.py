@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, date, datetime
@@ -86,12 +87,16 @@ def _load_episodes(monkeypatch, conn, episodes):
         def __init__(self):
             self.conn = conn
 
+        @contextmanager
+        def canonical_as_of(self, as_of):
+            yield
+
         def get_transactions_by_date_range(self, *args, **kwargs):
             return trades.copy()
 
     monkeypatch.setattr(
         member_score_data,
-        "prepare_consensus_purchases",
+        "prepare_trades",
         lambda frame, **kwargs: frame.assign(
             _ptr_floor_blocked_reason=None, _exclusion_reason=None
         ),

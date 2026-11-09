@@ -389,7 +389,7 @@ def test_ocr_mutations_preserve_accepted_historical_rows(stored, mutation):
         receipt, _ = coordinator._register_receipt(db, result, Path(workers._publish(result, str(path.parent / "pipeline"))))
         candidate = normalize_candidate(work, result)
         admission = dict(raw_result_id=receipt["result_id"], work=work.to_dict(),
-                         projection=ops.final_ocr_projection(work, candidate["rows"]),
+                         projection=ops.final_ocr_projection(work, candidate["rows"])[1],
                          normalization_recipe=candidate["normalization_recipe"], raw_row_count=len(rows),
                          dropped_rows={}, cleared_notification_claims=0, member_disagreement=None)
         ops.insert_transactions_outcome(

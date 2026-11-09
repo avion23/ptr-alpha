@@ -3,6 +3,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,8 @@ import pandas as pd
 
 from analyzer.models import TickerOrigin
 from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
+from analyzer.price_source import set_generation_states, store_generations
 
 
 def make_ocr_output(member="Jane Doe", **overrides):
@@ -118,6 +121,29 @@ def make_raw_trade(ingestion_generation, **overrides):
     }
     trade.update(overrides)
     return trade
+
+
+def put_prices(
+    db, prices: pd.DataFrame, status: Comparability = Comparability.COMPARABLE, factor: float = 1.0
+) -> None:
+    """Serve each column of a date-by-ticker close frame as that ticker's generation."""
+    entries, states = [], []
+    for ticker in prices.columns:
+        close = prices[ticker].dropna().astype(float)
+        generation = f"test:{ticker}"
+        entries.append((ticker, generation, close, pd.Series(factor, index=close.index), PRICE_BASIS))
+        states.append((ticker, generation, status, None, "test fixture"))
+    store_generations(db, entries)
+    set_generation_states(db, states)
+
+
+def seed_price(con, ticker: str, day, status: Comparability = Comparability.COMPARABLE) -> None:
+    """One served close of ``ticker`` on ``day`` in a raw connection."""
+    put_prices(
+        SimpleNamespace(conn=con),
+        pd.DataFrame({ticker: [1.0]}, index=pd.DatetimeIndex([day])),
+        status,
+    )
 
 
 class DatabaseTestCase(unittest.TestCase):

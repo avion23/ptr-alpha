@@ -28,6 +28,7 @@ if __name__ == "__main__":
             sys.path.insert(0, _entry)
 
 from analyzer.freshness import FreshnessCheck, monitoring_checks  # noqa: E402
+from analyzer.persistence.price_repository import Comparability  # noqa: E402
 from analyzer.persistence.ownership import OwnershipError, resolve_read_path  # noqa: E402
 
 CANONICAL = Path(os.environ.get("DOCTOR_CANONICAL", str(REPO / "data" / "congress.duckdb")))
@@ -63,7 +64,8 @@ def _comparable_prices(conn, state_path: Path | None = None) -> FreshnessCheck:
     state_path = state_path or COMPARABLE_STATE
     try:
         count = conn.execute(
-            "SELECT COUNT(*) FROM price_generation_state WHERE comparability = 'comparable'"
+            "SELECT COUNT(*) FROM price_generation_state WHERE comparability = ?",
+            [Comparability.COMPARABLE.value],
         ).fetchone()[0]
     except Exception as exc:
         return FreshnessCheck.unknown(name, f"unavailable: {type(exc).__name__}: {exc}")

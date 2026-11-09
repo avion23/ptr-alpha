@@ -26,7 +26,7 @@ LOADERS = {
     "get_skill_history", "get_by_year", "get_house_by_year", "get_by_date_range",
     "load_member_trades", "_member_variants", "_load_actor_members",
     "_unpromoted_transaction_source", "_load_unpromoted_rows",
-    "_analysis_transactions", "get_entry_prices",
+    "_analysis_transactions",
     "get_for_doc", "get_transactions_for_doc",
 }
 
@@ -77,7 +77,6 @@ EXEMPT = {
     "src/analyzer/house_refresh.py:complete_house_refresh": 1,  # Refresh reporting and generation finalization, not decision selection.
     "src/analyzer/house_refresh.py:house_refresh_counts": 2,  # Refresh before/after population counts, not decision selection.
     "src/analyzer/persistence/parse_run_repository.py:ParseRunRepository.upsert": 1,  # Ingestion timestamp provenance.
-    "src/analyzer/persistence/price_repository.py:PriceRepository.get_entry_prices": 2,  # Caller-owned repository loader.
     "src/analyzer/row_history.py:accept_corrections": 2,  # Acceptance-history maintenance itself.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.count_for_docs": 1,  # Current document audit.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_date_range": 1,  # Caller-owned repository loader.

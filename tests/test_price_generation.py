@@ -6,37 +6,38 @@ import pandas as pd
 import pytest
 
 from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import PRICE_BASIS, Comparability, PriceRepository
 from analyzer.price_source import (
-    _merge_price_generation,
-    _set_generation_state,
-    _store_generation,
+    MergeAction,
+    ServedGeneration,
+    _merge_fetched_generations,
     canonical_price_hash,
     certify_adjusted_price_generations,
     certify_generations_jointly,
     ensure_price_generation_schema,
-    price_generation_state,
-    price_generation_schema_exists,
+    merge_generation,
+    merge_price_database,
     publish_price_generation_certification,
+    set_generation_states,
+    store_generations,
 )
 
+from .conftest import put_prices
 
-def test_generation_absence_is_not_a_failed_database_read():
-    from types import SimpleNamespace
 
+def test_a_database_without_the_generation_store_has_no_prices():
     conn = duckdb.connect(":memory:")
-    db = SimpleNamespace(conn=conn)
     try:
-        assert not price_generation_schema_exists(db)
-        conn.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
-        assert price_generation_state(db, "AAA")["generation_id"] is None
-        conn.execute("DROP TABLE prices")
-        with pytest.raises(duckdb.Error):
-            price_generation_state(db, "AAA")
+        repository = PriceRepository(conn)
+        assert not repository.has_generation_store()
+        assert repository.latest_date() is None
+        assert repository.session_days() == {}
+        assert repository.served_closes(["AAA"], date(2024, 1, 1), date(2024, 2, 1)).empty
+        assert repository.close_matrix(["AAA"], date(2024, 1, 1), date(2024, 2, 1)).empty
     finally:
         conn.close()
     with pytest.raises(duckdb.Error):
-        price_generation_schema_exists(db)
-
+        repository.has_generation_store()
 
 
 def _certification_fetch(closes, factors=None):
@@ -176,17 +177,35 @@ def test_dividend_on_first_stored_session_needs_no_unavailable_prior_close():
     assert result["certified"]
 
 
+def _state(db, ticker):
+    return db.conn.execute(
+        "SELECT served_generation, comparability, alternate_generation, reason "
+        "FROM price_generation_state WHERE ticker=?",
+        [ticker],
+    ).fetchone()
+
+
+def _frame(closes, factor=1.0, start="2024-01-02"):
+    dates = pd.date_range(start, periods=len(closes), freq="B")
+    return pd.DataFrame({"close": closes, "adjustment_factor": factor}, index=dates)
+
+
+def _served(frame, status=Comparability.COMPARABLE, basis=PRICE_BASIS):
+    return ServedGeneration("served", basis, status, frame)
+
+
 def test_certified_spy_generation_is_published_through_state_machinery(tmp_path):
-    db = Database(tmp_path / "certified-spy.duckdb")
     dates = pd.date_range("2024-01-02", periods=3, freq="B")
     values = pd.Series([100.0, 101.0, 102.0], index=dates)
     factors = pd.Series(1.0, index=dates)
-    try:
-        ensure_price_generation_schema(db)
-        _store_generation(db, "SPY", "fetch-a", values, factors, "yfinance-adjusted-close-v1")
-        _store_generation(db, "SPY", "fetch-b", values, factors, "yfinance-adjusted-close-v1")
-        _set_generation_state(db, "SPY", "legacy-spy", "unknown", "fetch-a", "legacy raw")
-        old = price_generation_state(db, "SPY")
+    with Database(tmp_path / "certified-spy.duckdb") as db:
+        store_generations(db, [
+            ("SPY", "fetch-a", values, factors, PRICE_BASIS),
+            ("SPY", "fetch-b", values, factors, PRICE_BASIS),
+        ])
+        set_generation_states(
+            db, [("SPY", "legacy-spy", Comparability.UNKNOWN, "fetch-a", "legacy raw")]
+        )
         fetch = pd.DataFrame({
             "date": dates,
             "close": values.to_numpy(),
@@ -197,456 +216,210 @@ def test_certified_spy_generation_is_published_through_state_machinery(tmp_path)
             pd.DataFrame(columns=["ex_date", "cash_amount"]),
         )
         assert certification["certified"]
+        old = {
+            "generation_id": "legacy-spy",
+            "comparability_status": Comparability.UNKNOWN,
+        }
 
         published = publish_price_generation_certification(db, "SPY", certification, old)
 
         assert published["generation_id"] == "fetch-b"
-        assert price_generation_state(db, "SPY")["generation_id"] == "fetch-b"
-        assert price_generation_state(db, "SPY")["comparability_status"] == "comparable"
-        assert "certified yfinance-adjusted-close-v1" in price_generation_state(db, "SPY")["reason"]
-    finally:
-        db.close()
+        served, status, _, reason = _state(db, "SPY")
+        assert (served, status) == ("fetch-b", "comparable")
+        assert "certified yfinance-adjusted-close-v1" in reason
 
 
 def test_successful_recertification_preserves_comparable_served_pointer(tmp_path):
-    db = Database(tmp_path / "preserve-served.duckdb")
-    try:
+    with Database(tmp_path / "preserve-served.duckdb") as db:
         ensure_price_generation_schema(db)
-        _set_generation_state(db, "SPY", "served", "comparable")
+        set_generation_states(db, [("SPY", "served", Comparability.COMPARABLE, None, None)])
         certification = {
             "certified": True,
             "generation_id": "newer-alternate",
             "reason": "certified synthetic paths",
         }
+        old = {"generation_id": "served", "comparability_status": Comparability.COMPARABLE}
 
-        published = publish_price_generation_certification(
-            db, "SPY", certification, price_generation_state(db, "SPY")
-        )
+        published = publish_price_generation_certification(db, "SPY", certification, old)
 
         assert published["generation_id"] == "served"
-        assert price_generation_state(db, "SPY")["generation_id"] == "served"
-        assert price_generation_state(db, "SPY")["comparability_status"] == "comparable"
-    finally:
-        db.close()
+        assert _state(db, "SPY")[:2] == ("served", "comparable")
 
 
-def _store_generation_rowwise(db, ticker, generation, series, factors, basis):
-    """Pre-bulk implementation, retained only as a parity oracle."""
-    ensure_price_generation_schema(db)
-    value_hash = canonical_price_hash(ticker, series, basis, generation)
-    db.conn.execute(
-        "INSERT INTO price_generations(ticker,generation,basis,value_hash) "
-        "VALUES (?,?,?,?) ON CONFLICT(ticker,generation) DO UPDATE "
-        "SET value_hash=excluded.value_hash,basis=excluded.basis",
-        [ticker, generation, basis, value_hash],
-    )
-    rows = []
-    for day, close in series.dropna().sort_index().items():
-        factor = factors.get(day, float("nan"))
-        rows.append((ticker, generation, pd.Timestamp(day).date(), float(close),
-                     float(factor) if pd.notna(factor) else None, basis))
-    if rows:
-        db.conn.executemany(
-            "INSERT INTO price_generation_values VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(ticker,generation,date) DO UPDATE SET "
-            "close=excluded.close, adjustment_factor=excluded.adjustment_factor, "
-            "basis=excluded.basis", rows,
-        )
-    return value_hash
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_bulk_generation_matches_rowwise_headers_values_hash_and_upsert(tmp_path, empty):
-    db = Database(tmp_path / "parity.duckdb")
+def test_store_generations_upserts_one_generation_and_hashes_its_values(tmp_path):
     dates = pd.to_datetime(["2024-01-04", "2024-01-02", "2024-01-03", "2024-01-05"])
     prices = pd.Series([103.125, 100.25, float("nan"), 104.5], index=dates)
     factors = pd.Series([0.49, float("nan"), 1.0, 0.98], index=dates)
-    if empty:
-        prices = prices.iloc[:0]
-    try:
-        ensure_price_generation_schema(db)
-        # Both implementations see the same transaction timestamp, so even the
-        # complete generation header (including created_at) must match exactly.
-        db.conn.execute("BEGIN")
-        snapshots = []
-        for store in (_store_generation_rowwise, _store_generation):
-            hashes = [store(db, "AAPL", "gen", prices, factors, "adjusted-close-v1")]
-            original_created = db.conn.execute(
-                "SELECT created_at FROM price_generations"
-            ).fetchone()
-            hashes.append(store(db, "AAPL", "gen", prices + 0.125,
-                                factors * 0.5, "updated-basis"))
-            assert db.conn.execute("SELECT created_at FROM price_generations").fetchone() == original_created
-            snapshots.append((hashes, db.conn.execute(
-                "SELECT * FROM price_generations ORDER BY ticker,generation"
-            ).fetchall(), db.conn.execute(
-                "SELECT * FROM price_generation_values ORDER BY ticker,generation,date"
-            ).fetchall()))
-            db.conn.execute("DELETE FROM price_generation_values")
-            db.conn.execute("DELETE FROM price_generations")
-        assert snapshots[0] == snapshots[1]
-        assert len(snapshots[1][2]) == (0 if empty else 3)
-        if not empty:
-            assert snapshots[1][2][0][3:] == (100.375, None, "updated-basis")
-        db.conn.execute("ROLLBACK")
-    finally:
-        db.close()
+    with Database(tmp_path / "store.duckdb") as db:
+        first_hash, = store_generations(db, [("AAPL", "gen", prices, factors, "adjusted-close-v1")])
+        assert first_hash == canonical_price_hash("AAPL", prices, "adjusted-close-v1", "gen")
+        store_generations(db, [("AAPL", "gen", prices + 0.125, factors * 0.5, "updated-basis")])
+
+        assert db.conn.execute(
+            "SELECT basis FROM price_generations WHERE generation='gen'"
+        ).fetchall() == [("updated-basis",)]
+        rows = db.conn.execute(
+            "SELECT date, close, adjustment_factor, basis FROM price_generation_values ORDER BY date"
+        ).fetchall()
+        assert rows == [
+            (date(2024, 1, 2), 100.375, None, "updated-basis"),
+            (date(2024, 1, 4), 103.25, 0.245, "updated-basis"),
+            (date(2024, 1, 5), 104.625, 0.49, "updated-basis"),
+        ]
+        assert first_hash != canonical_price_hash("AAPL", prices, "adjusted-close-v1", "other")
 
 
-def test_bulk_generation_preserves_outer_transaction_rollback(tmp_path):
-    db = Database(tmp_path / "rollback.duckdb")
+def test_store_generations_follows_an_outer_transaction_rollback(tmp_path):
     prices = pd.Series([100.0], index=pd.to_datetime(["2024-01-02"]))
-    try:
-        ensure_price_generation_schema(db)
-        _store_generation(db, "AAPL", "gen", prices, prices * 0.01, "old-basis")
-        _set_generation_state(db, "AAPL", "gen", "comparable")
-        before = [db.conn.execute(f"SELECT * FROM {table}").fetchall() for table in (
-            "price_generations", "price_generation_values", "price_generation_state"
-        )]
+    with Database(tmp_path / "rollback.duckdb") as db:
+        store_generations(db, [("AAPL", "gen", prices, prices * 0.01, "old-basis")])
+        set_generation_states(db, [("AAPL", "gen", Comparability.COMPARABLE, None, None)])
+        tables = ("price_generations", "price_generation_values", "price_generation_state")
+        before = [db.conn.execute(f"SELECT * FROM {t}").fetchall() for t in tables]
         db.conn.execute("BEGIN")
-        _store_generation(db, "AAPL", "gen", prices + 1, prices * 0.005, "new-basis")
-        _store_generation(db, "AAPL", "new-gen", prices, prices * 0.01, "new-basis")
-        _set_generation_state(db, "AAPL", "new-gen", "unknown")
+        store_generations(db, [
+            ("AAPL", "gen", prices + 1, prices * 0.005, "new-basis"),
+            ("AAPL", "new-gen", prices, prices * 0.01, "new-basis"),
+        ])
+        set_generation_states(db, [("AAPL", "new-gen", Comparability.UNKNOWN, None, None)])
         db.conn.execute("ROLLBACK")
-        after = [db.conn.execute(f"SELECT * FROM {table}").fetchall() for table in (
-            "price_generations", "price_generation_values", "price_generation_state"
-        )]
-        assert after == before
-    finally:
-        db.close()
+        assert [db.conn.execute(f"SELECT * FROM {t}").fetchall() for t in tables] == before
 
 
-def test_failed_generation_does_not_publish_state(tmp_path):
-    db = Database(tmp_path / "failure.duckdb")
-    try:
+def test_failed_store_does_not_publish_state(tmp_path):
+    with Database(tmp_path / "failure.duckdb") as db:
         ensure_price_generation_schema(db)
-        _set_generation_state(db, "AAPL", "served", "comparable")
+        set_generation_states(db, [("AAPL", "served", Comparability.COMPARABLE, None, None)])
         before = db.conn.execute("SELECT * FROM price_generation_state").fetchall()
         with pytest.raises(duckdb.ConstraintException, match="NOT NULL"):
-            _store_generation(db, "AAPL", "bad-gen",
-                              pd.Series([100.0], index=pd.DatetimeIndex([pd.NaT])),
-                              pd.Series(dtype=float), "adjusted-close-v1")
-        # As before, a header may exist after an autocommit failure, but the
-        # helper must never publish it as the served generation.
-        assert db.conn.execute("SELECT generation FROM price_generations").fetchall() == [("bad-gen",)]
+            store_generations(db, [(
+                "AAPL", "bad-gen", pd.Series([100.0], index=pd.DatetimeIndex([pd.NaT])),
+                pd.Series(dtype=float), "adjusted-close-v1",
+            )])
         assert db.conn.execute("SELECT * FROM price_generation_state").fetchall() == before
         assert db.conn.execute("SELECT * FROM price_generation_values").fetchall() == []
-    finally:
-        db.close()
 
 
-def test_generation_hash_and_divergent_merge_are_explicit(tmp_path: Path):
-    db = Database(tmp_path / "prices.duckdb")
-    try:
-        ensure_price_generation_schema(db)
-        dates = pd.date_range("2024-01-02", periods=2, freq="B")
-        old = pd.DataFrame({"AAPL": [100.0, 101.0]}, index=dates)
-        db.upsert_prices(old)
-        generation = "gen-old"
-        _store_generation(
-            db, "AAPL", generation, old.AAPL, pd.Series([1.0, 1.0], index=dates),
-            "adjusted-close-v1",
-        )
-        _set_generation_state(db, "AAPL", generation, "comparable")
+def test_first_generation_of_a_ticker_is_served_comparable():
+    merge = merge_generation("AAA", None, "g1", _frame([100.0, 101.0]))
 
-        same_hash = canonical_price_hash("AAPL", old.AAPL, "adjusted-close-v1", generation)
-        assert same_hash == canonical_price_hash(
-            "AAPL", old.AAPL.copy(), "adjusted-close-v1", generation
-        )
-        assert same_hash != canonical_price_hash(
-            "AAPL", old.AAPL, "adjusted-close-v1", "gen-other"
-        )
-
-        incoming = pd.DataFrame({"AAPL": [50.0, 52.0]}, index=dates)
-        factors = pd.DataFrame({"AAPL": [0.5, 0.5]}, index=dates)
-        merged, states = _merge_price_generation(
-            db, incoming, factors, "adjusted-close-v1", persist=True,
-            cached_prices=old,
-        )
-
-        assert merged.AAPL.tolist() == [100.0, 101.0]
-        assert db.get_prices(["AAPL"], dates[0].date(), dates[-1].date()).AAPL.tolist() == [100.0, 101.0]
-        assert states["AAPL"]["comparability_status"] == "comparable"
-        assert "max normalized relative difference" in states["AAPL"]["reason"]
-        assert "served generation remains comparable" in states["AAPL"]["reason"]
-        assert states["AAPL"]["generation_id"] == generation
-        assert states["AAPL"]["alternate_generation"]
-        persisted_state = price_generation_state(db, "AAPL")
-        assert persisted_state["comparability_status"] == "comparable"
-        assert persisted_state["generation_id"] == generation
-        assert persisted_state["alternate_generation"] == states["AAPL"]["alternate_generation"]
-        assert "served generation remains comparable" in persisted_state["reason"]
-        version_count = db.conn.execute(
-            "SELECT COUNT(*) FROM price_generation_values WHERE ticker='AAPL'"
-        ).fetchone()[0]
-        assert version_count == 4
-    finally:
-        db.close()
+    assert merge.action is MergeAction.PROMOTED
+    assert merge.state[:3] == ("AAA", "g1", Comparability.COMPARABLE)
+    assert merge.added.tolist() == [100.0, 101.0]
 
 
-def test_conflicting_alternate_does_not_clear_existing_unknown_state(tmp_path: Path):
-    db = Database(tmp_path / "already-unknown.duckdb")
+def test_scale_equivalent_fetch_extends_the_served_history_on_the_served_level():
+    served = _served(_frame([100.0, 101.0], factor=0.5))
+    incoming = _frame([50.0, 50.5, 51.0], factor=0.25)
+
+    merge = merge_generation("AAPL", served, "g2", incoming)
+
+    assert merge.action is MergeAction.EXTENDED
+    assert merge.added.tolist() == [102.0]
+    (_, generation, closes, _, basis), = merge.generations
+    assert closes.tolist() == [100.0, 101.0, 102.0]
+    assert basis == PRICE_BASIS
+    assert merge.state[:3] == ("AAPL", generation, Comparability.COMPARABLE)
+
+
+def test_fetch_that_adds_no_session_changes_nothing():
+    served = _served(_frame([100.0, 101.0]))
+
+    merge = merge_generation("AAPL", served, "g2", _frame([100.0, 101.0]))
+
+    assert merge.action is MergeAction.UNCHANGED
+    assert merge.generations == () and merge.state is None
+
+
+def test_divergent_fetch_is_stored_as_alternate_and_never_demotes_comparable():
+    served = _served(_frame([100.0, 101.0, 102.0], factor=1.0))
+
+    merge = merge_generation("AAPL", served, "g2", _frame([50.0, 50.7, 51.0], factor=0.5))
+
+    assert merge.action is MergeAction.REJECTED
+    assert merge.added.empty
+    assert merge.state == (
+        "AAPL", "served", Comparability.COMPARABLE, "g2", merge.reason
+    )
+    assert "served generation remains comparable" in merge.reason
+    assert "max normalized relative difference" in merge.reason
+
+
+def test_history_without_adjustment_factor_evidence_is_not_merged_into():
+    served = _served(_frame([100.0, 101.0], factor=float("nan")))
+
+    merge = merge_generation("AAA", served, "g2", _frame([50.0, 50.5, 51.0], factor=0.5))
+
+    assert merge.action is MergeAction.REJECTED
+    assert "lacks verified adjustment-factor evidence" in merge.reason
+    assert merge.state[2] is Comparability.COMPARABLE
+
+
+def test_unknown_served_generation_stays_unknown_when_a_fetch_conflicts():
+    served = _served(_frame([100.0, 101.0, 102.0]), status=Comparability.UNKNOWN)
+
+    merge = merge_generation("AAPL", served, "g2", _frame([100.0, 101.0, 102.0, 103.0]))
+
+    assert merge.action is MergeAction.REJECTED
+    assert merge.state == ("AAPL", "served", Comparability.UNKNOWN, "g2", merge.reason)
+    assert "not comparable" in merge.reason
+
+
+def test_fetch_path_persists_merges_and_a_read_only_source_writes_nothing(tmp_path):
     dates = pd.date_range("2024-01-02", periods=3, freq="B")
-    try:
-        ensure_price_generation_schema(db)
-        old = pd.Series([100.0, 101.0, 102.0], index=dates)
-        db.upsert_prices(pd.DataFrame({"AAPL": old}))
-        _store_generation(
-            db, "AAPL", "served", old, pd.Series(1.0, index=dates),
-            "adjusted-close-v1",
-        )
-        _set_generation_state(db, "AAPL", "served", "unknown", "prior-alt", "prior conflict")
-        incoming_dates = dates
-        incoming = pd.DataFrame({"AAPL": [50.0, 50.7, 51.0]}, index=incoming_dates)
-        factors = pd.DataFrame({"AAPL": [0.5, 0.5, 0.5]}, index=incoming_dates)
+    cached = pd.DataFrame({"AAPL": [100.0, 101.0]}, index=dates[:2])
+    new_prices = pd.DataFrame({"AAPL": [50.0, 50.5, 51.0]}, index=dates)
+    factors = pd.DataFrame({"AAPL": 0.5}, index=dates)
+    with Database(tmp_path / "fetch.duckdb") as db:
+        put_prices(db, cached)
+        # served history has factor 1.0; scale between fetches is 2.0
+        out = _merge_fetched_generations(db, new_prices, factors, cached, persist=False)
+        assert out["AAPL"].tolist() == [100.0, 101.0, 102.0]
+        assert PriceRepository(db.conn).session_days()["AAPL"] == [19724, 19725]
 
-        _, states = _merge_price_generation(
-            db, incoming, factors, "adjusted-close-v1", persist=True,
-            cached_prices=pd.DataFrame({"AAPL": old}),
-        )
-
-        state = price_generation_state(db, "AAPL")
-        assert states["AAPL"]["comparability_status"] == "unknown"
-        assert state["comparability_status"] == "unknown"
-        assert states["AAPL"]["generation_id"] == state["generation_id"] == "served"
-        assert states["AAPL"]["alternate_generation"] == state["alternate_generation"]
-        assert "existing served generation is not comparable" in state["reason"]
-        assert db.get_prices(["AAPL"], dates[0].date(), dates[-1].date()).AAPL.tolist() == [
-            100.0, 101.0, 102.0
-        ]
-    finally:
-        db.close()
+        out = _merge_fetched_generations(db, new_prices, factors, cached, persist=True)
+        assert out["AAPL"].tolist() == [100.0, 101.0, 102.0]
+        matrix = PriceRepository(db.conn).close_matrix(["AAPL"], dates[0].date(), dates[-1].date())
+        assert matrix["AAPL"].tolist() == [100.0, 101.0, 102.0]
+        assert _state(db, "AAPL")[1] == "comparable"
 
 
-def test_scale_comparable_values_merge_on_served_basis(tmp_path: Path):
-    db = Database(tmp_path / "prices.duckdb")
-    try:
-        ensure_price_generation_schema(db)
-        dates = pd.date_range("2024-01-02", periods=2, freq="B")
-        old = pd.DataFrame({"AAPL": [100.0, 101.0]}, index=dates)
-        prior_return = old.AAPL.iloc[1] / old.AAPL.iloc[0] - 1.0
-        db.upsert_prices(old)
-        _store_generation(
-            db, "AAPL", "served", old.AAPL,
-            pd.Series([0.5, 0.5], index=dates), "adjusted-close-v1",
-        )
-        _set_generation_state(db, "AAPL", "served", "comparable")
-        incoming_dates = dates.append(pd.DatetimeIndex([pd.Timestamp("2024-01-04")]))
-        incoming = pd.DataFrame({"AAPL": [50.0, 50.5, 51.0]}, index=incoming_dates)
-        factors = pd.DataFrame({"AAPL": [0.25, 0.25, 0.25]}, index=incoming_dates)
-
-        merged, states = _merge_price_generation(
-            db, incoming, factors, "adjusted-close-v1", persist=True,
-            cached_prices=old,
-        )
-
-        assert merged.AAPL.tolist() == [100.0, 101.0, 102.0]
-        assert states["AAPL"]["comparability_status"] == "comparable"
-        assert db.conn.execute(
-            "SELECT date, close FROM prices WHERE ticker='AAPL' ORDER BY date"
-        ).fetchall() == [
-            (date(2024, 1, 2), 100.0),
-            (date(2024, 1, 3), 101.0),
-            (date(2024, 1, 4), 102.0),
-        ]
-        assert round(merged.AAPL.iloc[1] / merged.AAPL.iloc[0] - 1.0, 4) == round(prior_return, 4)
-    finally:
-        db.close()
-
-
-def test_merge_does_not_mark_metadata_free_history_comparable(tmp_path: Path):
-    db = Database(tmp_path / "metadata-free.duckdb")
-    dates = pd.date_range("2024-01-02", periods=2, freq="B")
-    try:
-        ensure_price_generation_schema(db)
-        old = pd.Series([100.0, 101.0], index=dates)
-        db.upsert_prices(pd.DataFrame({"AAA": old}))
-        incoming_dates = dates.append(pd.DatetimeIndex([pd.Timestamp("2024-01-04")]))
-        incoming = pd.DataFrame(
-            {"AAA": [50.0, 50.5, 51.0]}, index=incoming_dates
-        )
-        factors = pd.DataFrame(
-            {"AAA": [0.5, 0.5, 0.5]}, index=incoming_dates
-        )
-
-        merged, states = _merge_price_generation(
-            db, incoming, factors, "adjusted-close-v1", persist=True,
-            cached_prices=pd.DataFrame({"AAA": old}),
-        )
-
-        assert merged.AAA.tolist() == [100.0, 101.0]
-        assert states["AAA"]["comparability_status"] == "unknown"
-        assert "lacks verified adjustment-factor metadata" in states["AAA"]["reason"]
-        assert db.conn.execute(
-            "SELECT date, close FROM prices WHERE ticker='AAA' ORDER BY date"
-        ).fetchall() == [(date(2024, 1, 2), 100.0), (date(2024, 1, 3), 101.0)]
-        assert price_generation_state(db, "AAA")["comparability_status"] == "unknown"
-    finally:
-        db.close()
-
-
-
-def test_batched_generation_evidence_preserves_exact_stored_identity(tmp_path):
-    from analyzer.price_source import price_generation_basis_map, price_generation_states
-
-    db = Database(tmp_path / "case-identity.duckdb")
-    dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
-    old = pd.Series([100.0, 101.0], index=dates)
-    factors = pd.Series(0.5, index=dates)
-    try:
-        db.upsert_prices(pd.DataFrame({"AAA": old}))
-        _store_generation(db, "AAA", "old-AAA", old, factors, "old-basis")
-        _set_generation_state(db, "AAA", "old-AAA", "comparable")
-        # SQL identities are case/whitespace sensitive, even on legacy schemas.
-        for ticker in ("aaa", " AAA "):
-            _store_generation(db, ticker, "old-AAA", old, factors, "wrong-basis")
-            _set_generation_state(db, ticker, "wrong-generation", "unknown")
-        assert set(price_generation_states(db)) == {"AAA", "aaa", " AAA "}
-        assert price_generation_basis_map(db)[("AAA", "old-AAA")] == "old-basis"
-        _, states = _merge_price_generation(
-            db, pd.DataFrame({"AAA": [50.0, 51.0]}, index=dates),
-            pd.DataFrame(), "new-basis", persist=True, cached_prices=pd.DataFrame(),
-        )
-        assert states["AAA"]["generation_id"] == "old-AAA"
-        assert price_generation_state(db, " aaa ")["generation_id"] == "old-AAA"
-        assert db.conn.execute(
-            "SELECT basis FROM price_generations WHERE ticker='AAA' AND generation='old-AAA'"
-        ).fetchone() == ("old-basis",)
-        assert db.conn.execute(
-            "SELECT count(*) FROM price_generations WHERE ticker='AAA' AND generation='wrong-generation'"
-        ).fetchone() == (0,)
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("outer_transaction", [False, True])
-def test_merge_generation_failure_retains_per_ticker_write_order(tmp_path, outer_transaction):
-    db = Database(tmp_path / "failure-order.duckdb")
-    dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
-    try:
-        old = pd.DataFrame({"AAA": [100.0, 101.0], "BBB": [200.0, 201.0]}, index=dates)
-        db.upsert_prices(old)
-        ensure_price_generation_schema(db)
-        db.conn.execute("DROP TABLE price_generation_values")
-        db.conn.execute(
-            "CREATE TABLE price_generation_values (ticker VARCHAR, generation VARCHAR, "
-            "date DATE, close DOUBLE, adjustment_factor DOUBLE CHECK (adjustment_factor <= 1), "
-            "basis VARCHAR, PRIMARY KEY(ticker,generation,date))"
-        )
-        for ticker in old:
-            _store_generation(
-                db, ticker, "old-" + ticker, old[ticker],
-                pd.Series(0.5, index=dates), "new-basis",
-            )
-            _set_generation_state(db, ticker, "old-" + ticker, "comparable")
-        if outer_transaction:
-            db.conn.execute("BEGIN")
-        incoming_dates = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
-        with pytest.raises(duckdb.ConstraintException):
-            _merge_price_generation(
-                db, pd.DataFrame({"AAA": [100.0, 101.0, 102.0],
-                                  "BBB": [200.0, 201.0, 202.0],
-                                  "CCC": [50.0, 51.0, 52.0]}, index=incoming_dates),
-                pd.DataFrame({"AAA": [0.5, 0.5, 0.5],
-                              "BBB": [0.5, 0.5, 2.0],
-                              "CCC": [0.5, 0.5, 0.5]}, index=incoming_dates),
-                "new-basis", persist=True, cached_prices=pd.DataFrame(),
-            )
-        if outer_transaction:
-            db.conn.execute("ROLLBACK")
-            assert db.conn.execute("SELECT count(*) FROM prices").fetchone() == (4,)
-            assert db.conn.execute("SELECT count(*) FROM price_generations").fetchone() == (2,)
-            assert db.conn.execute(
-                "SELECT served_generation FROM price_generation_state WHERE ticker='AAA'"
-            ).fetchone() == ("old-AAA",)
-        else:
-            assert db.conn.execute(
-                "SELECT ticker, close FROM prices WHERE date='2024-01-04' ORDER BY ticker"
-            ).fetchall() == [("AAA", 102.0), ("BBB", 202.0)]
-            assert db.conn.execute(
-                "SELECT DISTINCT ticker FROM price_generation_values ORDER BY ticker"
-            ).fetchall() == [("AAA",), ("BBB",)]
-            states = dict(db.conn.execute(
-                "SELECT ticker, served_generation FROM price_generation_state"
-            ).fetchall())
-            assert states["AAA"].startswith("yahoo:")
-            assert states["BBB"] == "old-BBB"
-            assert db.conn.execute(
-                "SELECT ticker FROM price_generations ORDER BY ticker"
-            ).fetchall() == [("AAA",), ("AAA",), ("BBB",), ("BBB",)]
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("conflict", [False, True])
-def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path, conflict):
-    from analyzer.price_source import price_generation_factors
-    from scripts.refresh_prices import merge_temp_into_canonical
-
+def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path):
     canonical = tmp_path / "text-factors.duckdb"
     source = tmp_path / "source.duckdb"
     dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
-    db = Database(canonical)
-    try:
+    with Database(canonical) as db:
         old = pd.Series([100.0, 101.0], index=dates)
-        db.upsert_prices(pd.DataFrame({"AAA": old}))
-        _store_generation(db, "AAA", "old-AAA", old, old * 0.005, "old-basis")
-        _set_generation_state(db, "AAA", "old-AAA", "comparable")
+        store_generations(db, [("AAA", "old-AAA", old, old * 0.005, PRICE_BASIS)])
+        set_generation_states(db, [("AAA", "old-AAA", Comparability.COMPARABLE, None, None)])
         db.conn.execute("ALTER TABLE price_generation_values ALTER adjustment_factor TYPE VARCHAR")
         db.conn.execute("UPDATE price_generation_values SET adjustment_factor='unknown'")
-        assert price_generation_factors(db, {"AAA": "old-AAA"})["AAA"].isna().all()
-    finally:
-        db.close()
-    db = Database(source)
-    try:
-        db.upsert_prices(pd.DataFrame(
-            {"AAA": [50.0 if conflict else 101.0, 102.0]},
-            index=pd.to_datetime(["2024-01-03", "2024-01-04"]),
+    with Database(source) as db:
+        put_prices(db, pd.DataFrame(
+            {"AAA": [101.0, 102.0]}, index=pd.to_datetime(["2024-01-03", "2024-01-04"])
         ))
-    finally:
-        db.close()
-    stats = merge_temp_into_canonical(source, canonical, ["AAA"])
+
+    stats = merge_price_database(source, canonical, ["AAA"])
+
     assert stats["prices_added"] == 0
-    db = Database(canonical, read_only=True)
-    try:
-        state = price_generation_state(db, "AAA")
+    with Database(canonical, read_only=True) as db:
         # A comparable served generation is never demoted by a fetch that
         # fails to verify; the fetch is stored as the alternate.
-        assert state["comparability_status"] == "comparable"
-        assert state["alternate_generation"] is not None
-        assert state["generation_id"] == "old-AAA"
-        assert db.conn.execute(
-            "SELECT adjustment_factor FROM price_generation_values "
-            "WHERE ticker='AAA' AND generation=? AND date='2024-01-02'",
-            [state["generation_id"]],
-        ).fetchone() == ("unknown",)
-    finally:
-        db.close()
+        served, status, alternate, _ = _state(db, "AAA")
+        assert (served, status) == ("old-AAA", "comparable")
+        assert alternate is not None
 
 
 def test_latest_closes_returns_served_close_for_noncomparable_tickers(tmp_path):
     from analyzer.member_score_data import latest_closes
 
-    db = Database(tmp_path / "latest.duckdb")
-    try:
-        ensure_price_generation_schema(db)
-        days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
-        for ticker, status in (("AAA", "comparable"), ("BBB", "unknown")):
-            series = pd.Series([10.0, 11.0, 12.0], index=days)
-            _store_generation(
-                db, ticker, f"g-{ticker}", series, pd.Series(1.0, index=days),
-                "yfinance-adjusted-close-v1",
-            )
-            _set_generation_state(db, ticker, f"g-{ticker}", status)
-        stale = pd.Series([5.0], index=pd.to_datetime(["2023-12-01"]))
-        _store_generation(
-            db, "OLD", "g-OLD", stale, pd.Series(1.0, index=stale.index),
-            "yfinance-adjusted-close-v1",
-        )
-        _set_generation_state(db, "OLD", "g-OLD", "comparable")
+    days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+    with Database(tmp_path / "latest.duckdb") as db:
+        frame = pd.DataFrame({"AAA": [10.0, 11.0, 12.0], "BBB": [10.0, 11.0, 12.0]}, index=days)
+        put_prices(db, frame[["AAA"]])
+        put_prices(db, frame[["BBB"]], Comparability.UNKNOWN)
+        put_prices(db, pd.DataFrame({"OLD": [5.0]}, index=pd.to_datetime(["2023-12-01"])))
 
         closes = latest_closes(db, ["AAA", "BBB", "OLD"], "2024-01-05")
 
         assert closes.to_dict() == {"AAA": 12.0, "BBB": 12.0}
-    finally:
-        db.close()

@@ -28,13 +28,14 @@ from analyzer.member_score import (
 )
 from analyzer.models import TransactionType
 from analyzer.persistence.price_repository import (
+    PRICE_BASIS,
+    Comparability,
     ComparablePriceWindow,
     ComparableWindowEvidence,
     PriceRepository,
     WindowUnavailable,
 )
 from analyzer.price_index import historical_price_exclusion
-from analyzer.price_source import _PRICE_BASIS
 
 _END_OF_DATA = date(2100, 1, 1)
 _ROSTER_FILE = "bioguide_roster.json"
@@ -76,8 +77,8 @@ def _price_selections(
     requested: dict[int, tuple[str, pd.Timestamp, pd.Timestamp]] = {}
     spy = prices.loc[
         prices["ticker"].eq("SPY")
-        & prices["comparability_status"].eq("comparable")
-        & prices["price_generation_basis"].eq(_PRICE_BASIS),
+        & prices["comparability_status"].eq(Comparability.COMPARABLE.value)
+        & prices["price_generation_basis"].eq(PRICE_BASIS),
         "date",
     ]
     latest_spy = pd.to_datetime(spy, errors="coerce").max()

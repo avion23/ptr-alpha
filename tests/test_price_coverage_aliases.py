@@ -11,10 +11,15 @@ from analyzer.price_source import (
     _expand_rename_aliases,
     _resolve_tickers,
     fetch_dividend_events,
-    price_generation_basis,
-    price_generation_state,
     upsert_dividends,
 )
+
+
+def _served(db, ticker):
+    return db.conn.execute(
+        "SELECT served_generation, comparability FROM price_generation_state WHERE ticker=?",
+        [ticker],
+    ).fetchone()
 
 
 def test_verified_provider_aliases_materialize_prices_and_factors():
@@ -60,31 +65,24 @@ def test_verified_provider_aliases_materialize_prices_and_factors():
             pd.testing.assert_series_equal(
                 prices[alias], prices[provider], check_names=False
             )
-            state = price_generation_state(db, alias)
-            provider_state = price_generation_state(db, provider)
-            assert state["comparability_status"] == "comparable"
-            assert provider_state["comparability_status"] == "comparable"
-            assert price_generation_basis(db, alias, state["generation_id"]) == (
-                "yfinance-adjusted-close-v1"
-            )
-            assert price_generation_basis(
-                db, provider, provider_state["generation_id"]
-            ) == "yfinance-adjusted-close-v1"
+            state = _served(db, alias)
+            provider_state = _served(db, provider)
+            assert state[1] == provider_state[1] == "comparable"
             factors = db.conn.execute(
                 "SELECT adjustment_factor FROM price_generation_values "
                 "WHERE ticker=? AND generation=? ORDER BY date",
-                [alias, state["generation_id"]],
+                [alias, state[0]],
             ).fetchall()
             provider_factors = db.conn.execute(
                 "SELECT adjustment_factor FROM price_generation_values "
                 "WHERE ticker=? AND generation=? ORDER BY date",
-                [provider, provider_state["generation_id"]],
+                [provider, provider_state[0]],
             ).fetchall()
             assert factors == provider_factors
             assert [row[0] for row in factors] == pytest.approx([0.98, 0.98])
             assert db.conn.execute(
                 "SELECT basis FROM price_generations WHERE ticker=? AND generation=?",
-                [alias, state["generation_id"]],
+                [alias, state[0]],
             ).fetchone() == ("yfinance-adjusted-close-v1",)
     finally:
         db.close()

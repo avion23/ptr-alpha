@@ -854,19 +854,6 @@ class Database:
     def count_transactions_for_docs(self, doc_ids: list[str]) -> dict[str, int]:
         return self.transactions.count_for_docs(doc_ids)
 
-    def upsert_prices(self, df: pd.DataFrame) -> None:
-        self.prices.upsert(df)
-
-    def get_prices(
-        self, tickers: list[str], start_date: date, end_date: date
-    ) -> pd.DataFrame:
-        return self.prices.get(tickers, start_date, end_date)
-
-    def get_missing_price_data(
-        self, tickers: list[str], start_date: date, end_date: date
-    ) -> tuple[list[str], list[pd.Timestamp]]:
-        return self.prices.get_missing(tickers, start_date, end_date)
-
     def upsert_parse_run(
         self,
         *,

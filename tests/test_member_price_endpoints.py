@@ -21,7 +21,7 @@ from analyzer.persistence.price_repository import (
     PriceRepository,
     nyse_sessions,
 )
-from analyzer.price_source import _PRICE_BASIS
+from analyzer.persistence.price_repository import PRICE_BASIS
 
 
 def _connection():
@@ -47,12 +47,12 @@ def _connection():
 def _add_generation(conn, ticker, generation, days, *, scale=1.0, state=None):
     conn.execute(
         "INSERT INTO price_generations VALUES (?, ?, ?, ?)",
-        [ticker, generation, _PRICE_BASIS, datetime(2024, 1, 1, tzinfo=UTC)],
+        [ticker, generation, PRICE_BASIS, datetime(2024, 1, 1, tzinfo=UTC)],
     )
     conn.executemany(
         "INSERT INTO price_generation_values VALUES (?, ?, ?, ?, ?, ?)",
         [
-            (ticker, generation, day, (100.0 + i) * scale, scale, _PRICE_BASIS)
+            (ticker, generation, day, (100.0 + i) * scale, scale, PRICE_BASIS)
             for i, day in enumerate(days)
         ],
     )
@@ -160,7 +160,7 @@ def test_current_cor_generation_is_excluded_before_fast_global_return():
                     "close": close,
                     "price_generation_id": "served",
                     "comparability_status": "comparable",
-                    "price_generation_basis": _PRICE_BASIS,
+                    "price_generation_basis": PRICE_BASIS,
                 }
             )
     prices = pd.DataFrame(records)
@@ -234,7 +234,7 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
     )
 
     def close(value, generation="g1", status="comparable"):
-        return float(value), generation, status, _PRICE_BASIS
+        return float(value), generation, status, PRICE_BASIS
 
     closes = {}
     windows = {}
@@ -335,7 +335,7 @@ def test_q2_after_disclosure_start_rule_is_unchanged():
                 "close": close,
                 "price_generation_id": "g1",
                 "comparability_status": "comparable",
-                "price_generation_basis": _PRICE_BASIS,
+                "price_generation_basis": PRICE_BASIS,
             }
             for ticker, day, close in [
                 ("AAA", entry, 100.0),

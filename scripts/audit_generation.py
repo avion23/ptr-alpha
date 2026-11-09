@@ -78,7 +78,6 @@ PINNED_CANARY_COUNTS = {
 }
 
 MIN_DATE = date(1900, 1, 1)
-MAX_DATE = date.today() + timedelta(days=1)
 
 # Parse-run statuses that count as a resolved terminal outcome. Anything else
 # (error, rejected, zero_rows, unknown) must fail closed.
@@ -1404,6 +1403,7 @@ def check_date_domain(conn: duckdb.DuckDBPyConnection) -> CheckResult:
         result.violations.append("transactions table missing")
         return result
 
+    max_date = date.today() + timedelta(days=1)
     date_columns = [
         "transaction_date",
         "disclosure_date",
@@ -1423,13 +1423,13 @@ def check_date_domain(conn: duckdb.DuckDBPyConnection) -> CheckResult:
         "ORDER BY doc_id LIMIT 25"
     )
     out_of_domain = conn.execute(
-        sql, [str(MIN_DATE)] * len(date_columns) + [str(MAX_DATE)] * len(date_columns)
+        sql, [str(MIN_DATE)] * len(date_columns) + [str(max_date)] * len(date_columns)
     ).fetchall()
     for row in out_of_domain:
         doc_id, source, row_id = row[0], row[1], row[2]
         result.violations.append(
             f"{doc_id} ({source}, row={row_id}): date out of domain "
-            f"[{MIN_DATE}, {MAX_DATE}]: "
+            f"[{MIN_DATE}, {max_date}]: "
             + ", ".join(
                 f"{column}={value}"
                 for column, value in zip(date_columns, row[3:], strict=True)
@@ -1442,7 +1442,7 @@ def check_date_domain(conn: duckdb.DuckDBPyConnection) -> CheckResult:
                 "SELECT COUNT(*) FROM transactions WHERE "
                 + " OR ".join(checks),
                 [str(MIN_DATE)] * len(date_columns)
-                + [str(MAX_DATE)] * len(date_columns),
+                + [str(max_date)] * len(date_columns),
             ).fetchone()[0]
         )
         if total > len(out_of_domain):

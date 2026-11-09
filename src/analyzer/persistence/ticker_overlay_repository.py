@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 _SOURCES = {"house_pdf", "gemini_ocr", "senate_efd"}
-_RESOLVER_FIELDS = ("accepted_model_revision", "train_sha256", "sec_sha256", "split_sha256", "snapshot_path")
+_RESOLVER_FIELDS = ("method_version", "sec_sha256", "snapshot_path")
 _IDENTITY_FIELDS = (
     "doc_id",
     "source",

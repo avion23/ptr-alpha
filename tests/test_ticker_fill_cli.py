@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from analyzer.asset_ticker_map import AssetResolution
+from analyzer.ticker_fill_model import Fill
 from analyzer.cli import app
 from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import publication_state
@@ -30,16 +30,14 @@ def test_fill_tickers_publishes_only_source_matching_batches(tmp_path, monkeypat
 
     calls = []
 
-    def resolve(description, day, instrument):
-        calls.append((description, day, instrument))
-        return AssetResolution("EX", "longest_usable_class", 7) if instrument == "stock" else AssetResolution(None, "non_equity")
+    provenance = dict(method_version="name-fill-v2", sec_sha256="b" * 64, snapshot_path=str(tmp_path))
 
-    reference = tmp_path / "reference.duckdb"
-    provenance = dict(kind="reconstruction", accepted_model_revision="8ab89a5e",
-                      train_sha256="a" * 64, sec_sha256="b" * 64, split_sha256="c" * 64,
-                      snapshot_path=str(reference), model_dir=str(tmp_path / "model"))
-    monkeypatch.setattr("analyzer.ticker_fill_model.load_frozen_resolver",
-                        lambda *_: (SimpleNamespace(resolve=resolve), provenance))
+    def fill(description, day, instrument, candidate):
+        calls.append((description, day, instrument))
+        return (Fill("EX", "sec_exact", 7), "ok") if instrument == "stock" else (None, "debt")
+
+    monkeypatch.setattr("analyzer.ticker_fill_model.load_filler",
+                        lambda *_: (SimpleNamespace(fill=fill), provenance))
     if stale:
         apply = Database.apply_ticker_fills
 
@@ -50,8 +48,7 @@ def test_fill_tickers_publishes_only_source_matching_batches(tmp_path, monkeypat
         monkeypatch.setattr(Database, "apply_ticker_fills", changed_source)
     manifest = tmp_path / "fills.json"
     result = CliRunner().invoke(app, [
-        "fill-tickers", "--data-dir", str(tmp_path), "--model-dir", str(tmp_path / "model"),
-        "--reference-snapshot", str(reference), "--manifest", str(manifest),
+        "fill-tickers", "--data-dir", str(tmp_path), "--manifest", str(manifest),
     ])
 
     if stale:
@@ -73,7 +70,7 @@ def test_fill_tickers_publishes_only_source_matching_batches(tmp_path, monkeypat
     assert saved["resolver"] == provenance
     assert len(saved["fills"]) == 1
     assert saved["fills"][0]["raw_asset_description"] == ""
-    assert saved["fills"][0]["resolution_support"] == 7
+    assert saved["fills"][0]["resolution_reason"] == "sec_exact"
     assert len(list((tmp_path / "congress.duckdb.snapshots").glob("*.duckdb"))) == 1
     assert not publication_state(path)["owner_active"]
     with Database(path, read_only=True) as db:
@@ -91,10 +88,9 @@ def test_fill_tickers_never_overwrites_an_existing_manifest(tmp_path, monkeypatc
     def unexpected(*_):
         raise AssertionError("existing manifest must be rejected before loading or writing")
 
-    monkeypatch.setattr("analyzer.ticker_fill_model.load_frozen_resolver", unexpected)
+    monkeypatch.setattr("analyzer.ticker_fill_model.load_filler", unexpected)
     result = CliRunner().invoke(app, [
-        "fill-tickers", "--data-dir", str(tmp_path), "--model-dir", str(tmp_path / "model"),
-        "--reference-snapshot", str(tmp_path / "reference.duckdb"), "--manifest", str(manifest),
+        "fill-tickers", "--data-dir", str(tmp_path), "--manifest", str(manifest),
     ])
     assert result.exit_code == 1
     assert "already exists" in result.output

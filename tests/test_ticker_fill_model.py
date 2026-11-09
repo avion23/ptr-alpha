@@ -1,77 +1,43 @@
-import hashlib
-import json
 from datetime import date
 
-import duckdb
-import pytest
+from analyzer.issuer_resolution import IssuerCatalog, IssuerNameResolver
+from analyzer.ticker_fill_model import NameFiller, normalise_name
 
-import analyzer.ticker_fill_model as model
-from analyzer.ticker_fill_model import load_frozen_resolver
-
-
-def fixture(tmp_path):
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    train = [
-        {"description": "Example Corp Common Stock", "ticker": "EX", "day": "2024-01-08", "instrument": "stock"},
-        {"description": "Ford Motor Company", "ticker": "F", "day": "2024-01-08", "instrument": "Corporate Bond"},
-    ]
-    sec = {"0": {"cik_str": 1, "ticker": "EX", "title": "Example Corp"}}
-    train_bytes, sec_bytes = json.dumps(train).encode(), json.dumps(sec).encode()
-    (model_dir / "train.json").write_bytes(train_bytes)
-    (model_dir / "sec-company-tickers.json").write_bytes(sec_bytes)
-    snapshot = tmp_path / "reference.duckdb"
-    with duckdb.connect(str(snapshot)) as conn:
-        conn.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
-        conn.execute("INSERT INTO prices VALUES ('EX', DATE '2024-01-08', 10)")
-    split_bytes = json.dumps({
-        "snapshot": str(snapshot.resolve()),
-        "sec_sha256": hashlib.sha256(sec_bytes).hexdigest(),
-    }).encode()
-    (model_dir / "split.json").write_bytes(split_bytes)
-    return (model_dir, snapshot, hashlib.sha256(train_bytes).hexdigest(),
-            hashlib.sha256(sec_bytes).hexdigest(), hashlib.sha256(split_bytes).hexdigest())
+DAY = date(2024, 6, 4)
+SEC = [
+    {"ticker": "ACME", "cik_str": 1, "title": "Acme Financial Corp"},
+    {"ticker": "TWIN", "cik_str": 2, "title": "Twin Co"},
+    {"ticker": "TWN2", "cik_str": 3, "title": "Twin Inc"},
+    {"ticker": "COMP", "cik_str": 4, "title": "Compass Inc"},
+    {"ticker": "OLD", "cik_str": 5, "title": "Oldco"},
+]
 
 
-def test_loads_frozen_resolver_and_provenance_from_synthetic_snapshot(tmp_path, monkeypatch):
-    model_dir, snapshot, train_hash, sec_hash, split_hash = fixture(tmp_path)
-    monkeypatch.setattr(model, "_TRAIN_SHA256", train_hash)
-    monkeypatch.setattr(model, "_SEC_SHA256", sec_hash)
-    monkeypatch.setattr(model, "_SPLIT_SHA256", split_hash)
-
-    resolver, provenance = load_frozen_resolver(model_dir, snapshot)
-
-    assert resolver.resolve("Example Corp", date(2024, 1, 8), "stock").ticker == "EX"
-    assert provenance == {
-        "kind": "reconstruction",
-        "accepted_model_revision": "8ab89a5e",
-        "model_dir": str(model_dir.resolve()),
-        "train_sha256": train_hash,
-        "sec_sha256": sec_hash,
-        "split_sha256": split_hash,
-        "snapshot_path": str(snapshot.resolve()),
-    }
+def filler():
+    prices = {t: [(date(2024, 6, 4) - date(1970, 1, 1)).days] for t in ("ACME", "TWIN", "TWN2", "COMP")}
+    return NameFiller(IssuerNameResolver([], IssuerCatalog(SEC, prices)), SEC)
 
 
-def test_rejects_mismatched_snapshot_and_stale_inputs(tmp_path, monkeypatch):
-    model_dir, snapshot, train_hash, sec_hash, split_hash = fixture(tmp_path)
-    monkeypatch.setattr(model, "_TRAIN_SHA256", train_hash)
-    monkeypatch.setattr(model, "_SEC_SHA256", sec_hash)
-    monkeypatch.setattr(model, "_SPLIT_SHA256", split_hash)
-    with pytest.raises(FileNotFoundError):
-        load_frozen_resolver(model_dir / "missing", snapshot)
-    with pytest.raises(ValueError, match="snapshot"):
-        load_frozen_resolver(model_dir, tmp_path / "other.duckdb")
+def test_normalisation_aligns_abbreviations_and_suffixes():
+    assert normalise_name("ACME FINL CORP COM") == normalise_name("Acme Financial Corp") == "ACME FINANCIAL"
 
-    monkeypatch.setattr(model, "_TRAIN_SHA256", "0" * 64)
-    with pytest.raises(ValueError, match="train.json hash"):
-        load_frozen_resolver(model_dir, snapshot)
 
-    monkeypatch.setattr(model, "_TRAIN_SHA256", train_hash)
-    (model_dir / "sec-company-tickers.json").write_text("{}")
-    with pytest.raises(ValueError, match="SEC ticker file hash"):
-        load_frozen_resolver(model_dir, snapshot)
+def test_sec_exact_fills_unique_priced_equity():
+    fill, _ = filler().fill("Acme Finl Corp - Common Stock", DAY, "", None)
+    assert (fill.ticker, fill.method) == ("ACME", "sec_exact")
 
-    (model_dir / "split.json").write_text("{}")
-    with pytest.raises(ValueError, match="split.json hash"):
-        load_frozen_resolver(model_dir, snapshot)
+
+def test_abstains_on_ambiguous_unpriced_non_equity_and_class():
+    f = filler()
+    assert f.fill("Twin", DAY, "", None) == (None, "no_match")
+    assert f.fill("Oldco", DAY, "", None) == (None, "no_match")
+    assert f.fill("Acme Financial Corp Bond", DAY, "", None)[1] == "debt"
+    assert f.fill("Acme Financial Corp Class B", DAY, "", None)[0] is None
+
+
+def test_candidate_needs_same_first_word_and_price():
+    f = filler()
+    assert f.fill("Compass Inc CAN", DAY, "", "COMP")[0].method == "ocr_candidate"
+    assert f.fill("Compass Group PLC", DAY, "", "COMP")[0] is None  # a different company
+    assert f.fill("Zebra Group PLC", DAY, "", "COMP")[0] is None
+    assert f.fill("Oldco Ltd", DAY, "", "OLD") == (None, "candidate_unpriced")

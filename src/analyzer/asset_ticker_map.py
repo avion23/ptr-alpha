@@ -360,7 +360,7 @@ def asset_reason(description: str, instrument_type: str = "") -> str | None:
         ("option", r"\b(?:OPTIONS?|CALL|PUT|STRIKE|WARRANTS?)\b"),
         ("private", r"\b(?:PRIVATE|NON.PUBLIC|LLC|LIMITED PARTNERSHIP)\b"),
         ("treasury", r"\b(?:TREASUR\w*|T[- ]?BILL|T[- ]?NOTE|GOVERNMENT SECURITIES)\b|\[GS\]"),
-        ("debt", r"\b(?:BONDS?|NOTES?|MUNI\w*|DEBENTURES?|MTN|DUE|MATUR\w*)\b|\[DB\]|\d\s*%"),
+        ("debt", r"\b(?:BONDS?|NOTES?|MUNI\w*|DEBENTURES?|MTN|DUE|MATUR\w*|HYBRID|PERP(?:ETUAL)?|VAR(?:IABLE)? RT|SUBORD\w*|GUARNT|GUARANTEED|LINKED TO)\b|\[DB\]|\d\s*%"),
         ("fund", r"\b(?:FUNDS?|ETF|ETN|INDEX|MONEY MARKET|PORTFOLIO|UNIT TRUST|UIT)\b|\[(?:MF|EF)\]"),
         ("preferred", r"\b(?:PREFERRED|PREF|PFD|DEPOSITARY SHARES)\b"),
         ("other_non_equity", r"\b(?:CASH|SWEEP|ANNUITY|REAL ESTATE|CRYPTOCURRENCY|FUTURES?)\b"),

@@ -44,10 +44,8 @@ def _seed_row(
 
 def _resolver_provenance():
     return {
-        "accepted_model_revision": "8ab89a5e",
-        "train_sha256": "train-sha",
+        "method_version": "name-fill-v2",
         "sec_sha256": "sec-sha",
-        "split_sha256": "split-sha",
         "snapshot_path": "snapshot-path",
     }
 

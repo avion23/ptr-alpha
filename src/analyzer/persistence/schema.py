@@ -46,7 +46,6 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
     except Exception:
         conn.execute("ROLLBACK")
         raise
-    _init_prices_table(conn)
     _init_dividends_table(conn)
 
 
@@ -408,21 +407,6 @@ def _rebuild_source_reports(conn: duckdb.DuckDBPyConnection, add_source_identity
     except Exception:
         conn.execute("ROLLBACK")
         raise
-
-
-def _init_prices_table(conn: duckdb.DuckDBPyConnection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS prices (
-            ticker VARCHAR,
-            date DATE,
-            close DOUBLE,
-            PRIMARY KEY (ticker, date)
-        )
-    """)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_prices_ticker ON prices(ticker)"
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_prices_date ON prices(date)")
 
 
 def _init_dividends_table(conn: duckdb.DuckDBPyConnection) -> None:

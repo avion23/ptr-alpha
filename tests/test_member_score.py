@@ -218,9 +218,9 @@ def _prices(rows):
 
 
 def _basis():
-    from analyzer.price_source import _PRICE_BASIS
+    from analyzer.persistence.price_repository import PRICE_BASIS
 
-    return _PRICE_BASIS
+    return PRICE_BASIS
 
 
 def test_q1_starts_on_transaction_date_and_q2_on_the_session_after_disclosure():

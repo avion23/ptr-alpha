@@ -743,8 +743,8 @@ class PriceRepository:
         )
 
 
-def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int:
-    """Drop the retired ``prices`` table; return the number of rows it held.
+def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int | None:
+    """Drop the retired ``prices`` table; return the rows it held, None if absent.
 
     Nothing reads or writes it: the generation tables are the price store.
     The caller owns the database lock and the snapshot publication.
@@ -753,7 +753,7 @@ def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int:
         "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name='prices'"
     ).fetchone()[0]
     if not exists:
-        return 0
+        return None
     rows = int(conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0])
     conn.execute("DROP TABLE prices")
     return rows

@@ -25,7 +25,9 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/download.py` | House metadata/PDF acquisition and parse orchestration |
 | `src/analyzer/senate_efd.py` | Official Senate eFD ingestion |
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
-| `src/analyzer/persistence/` | DuckDB database facade and repositories for canonical views, generations, provenance, prices, and parse reports |
+| `src/analyzer/persistence/` | `database.py` (connection, writer lock, snapshot publishing), `schema.py` (tables and migrations), `canonical_view.py` (the as-of canonical view), and one repository per table family |
+| `src/analyzer/price_source.py`, `persistence/price_repository.py` | Price fetch, the generation store (the only price store), the one scale-agreement check and merge |
+| `src/analyzer/excess_return.py` | The one return calculation (Q1, Q2) |
 | `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
 | `src/analyzer/trade_eligibility.py` | Which rows are usable equity purchases or sales, with the exclusion reason |
 | `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), row validation and admission |
@@ -147,9 +149,8 @@ Common commands:
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
 | `ptr-alpha pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |
 | `ptr-alpha health` | Candidate-window coverage and end-product freshness |
-| `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`member-score`, `recommend`, `member-score-eval`, `health`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval` and `health` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication

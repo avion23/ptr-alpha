@@ -265,7 +265,7 @@ def _ingest(db: Database, result, path: Path, data_dir: Path, source) -> str:
 
 
 def _engine_model_for(result) -> str:
-    """Persist the actual model; manual is not a Gemini or VisionB provider lane."""
+    """``engines_attempted`` of the parse run: the model that produced the reading."""
     if result.work.lane is ExtractionLane.MANUAL:
         model = result.evidence.get("model")
         reader_id = result.evidence.get("reader_id")
@@ -278,7 +278,9 @@ def _engine_model_for(result) -> str:
             raise ValueError("manual result lacks model/reader attribution")
         return model
     if result.work.lane is ExtractionLane.GLM:
-        return "visionb/" + str(result.evidence.get("staging_record", {}).get("model", "glm"))
+        from analyzer.ocr.glm import ENGINE_PREFIX
+
+        return ENGINE_PREFIX + str(result.evidence.get("staging_record", {}).get("model", "glm"))
     from analyzer.ocr.common import MODEL
 
     return MODEL
@@ -287,7 +289,10 @@ def _engine_model_for(result) -> str:
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
                        data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
     """Ingest the registered delivery: validated rows are admitted, without document review."""
-    from analyzer.ocr.ingestion import final_ocr_projection, insert_transactions_outcome
+    from analyzer.ocr.ingestion import (
+        final_ocr_projection, glm_staging_record_path, insert_transactions_outcome,
+        publish_glm_staging_record,
+    )
     from analyzer.ocr.normalization import normalize_candidate
     from analyzer.ocr.workers import admission_decision, row_validated_version
 
@@ -317,11 +322,12 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
                        retry_at=datetime.now() + timedelta(seconds=delay))
         return "retry_wait"
     if not finished and work.lane == ExtractionLane.GLM and result.evidence.get("staging_record"):
-        from scripts import glm_stage
+        from analyzer.ocr.glm import staging_record_sha256
+
         record = result.evidence["staging_record"]
-        existing = glm_stage.load_staging_record(data_dir, work.archive_year, work.doc_id)
-        if existing is None or glm_stage.audit_staged_record_sha256(existing) != glm_stage.audit_staged_record_sha256(record):
-            glm_stage.publish_staging_record(data_dir, record)
+        live = glm_staging_record_path(data_dir, work.archive_year, work.doc_id)
+        if not live.exists() or staging_record_sha256(json.loads(live.read_text(encoding="utf-8"))) != staging_record_sha256(record):
+            publish_glm_staging_record(data_dir, record)
     manual_error = None
     if work.lane is ExtractionLane.MANUAL:
         try:
@@ -333,9 +339,6 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
     gate = admission_decision(result)
     if manual_error:
         gate = {"allowed": False, "reason": manual_error}
-    local_uncertain = (work.lane == ExtractionLane.LOCAL
-                       and result.evidence.get("artifact_verified") is True
-                       and result.evidence.get("failure", {}).get("type") == "ParserCascadeError")
     # Deterministic rows already have the local cascade schema, not the OCR
     # schema. _save_parse_results owns their existing complete-rowset
     # consolidation/validation, so do not OCR-normalize them a second time.
@@ -351,12 +354,8 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         if manual_error
         else result.outcome.value if candidate is None else candidate["status"]
     )
-    if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
-        permanent = ((status == "blocked" or result.outcome == ExtractionOutcome.BLOCKED)
-                     and not local_uncertain) or gate["reason"] in {
-            "extraction recipe changed", "artifact verification evidence missing"}
-        disposition = "blocked" if permanent else "needs_review"
-        reason = gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate)
+
+    def refuse(disposition: str, reason: str) -> str:
         if finished:
             # The registered result stays immutable; its work row shows the current reason.
             db.conn.execute("UPDATE extraction_work SET detail = ?, updated_at = CURRENT_TIMESTAMP "
@@ -364,17 +363,18 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             return "needs_review"
         db.work.finish(receipt, disposition, reason)
         return disposition
+
+    if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
+        # Permanent only when no later decision on this task can differ: the
+        # worker found a broken binding, or the result lacks its binding proof.
+        permanent = result.outcome is ExtractionOutcome.BLOCKED or gate["reason"] in {
+            "extraction recipe changed", "artifact verification evidence missing"}
+        return refuse("blocked" if permanent else "needs_review",
+                      gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
     if work.lane != ExtractionLane.LOCAL:
         blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
         if blocked:
-            if not finished:
-                db.work.finish(receipt, "needs_review", blocked)
-            return "needs_review"
-    if finished:
-        receipt["admission_decision"] = {
-            "predecessor": predecessor, "result": result,
-            "spool": str(data_dir / "pipeline" / "admission-decisions"),
-        }
+            return refuse("needs_review", blocked)
     if local_candidate:
         source._save_parse_results(
             work.archive_year,
@@ -384,32 +384,40 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             work.generation_id, recipe=work.extraction_recipe, receipt=receipt,
         )
     else:
-        model = _engine_model_for(result)
-        try:
-            projection = final_ocr_projection(work, candidate["rows"])
-        except ValueError as exc:
-            if not finished:
-                db.work.finish(receipt, "needs_review", str(exc))
-            return "needs_review"
+        admitted, projection, projection_findings = final_ocr_projection(work, candidate["rows"])
+        if projection_findings:
+            candidate["findings"]["invalid_projection"] = projection_findings
+        if candidate["rows"] and not admitted:
+            return refuse("needs_review", _refusal_reason(result, candidate))
+        if finished:
+            receipt["admission_decision"] = {
+                "predecessor": predecessor, "result": result,
+                "spool": str(data_dir / "pipeline" / "admission-decisions"),
+            }
         insert_transactions_outcome(
-            work.doc_id, work.archive_year, work.member, candidate["rows"],
+            work.doc_id, work.archive_year, work.member, admitted,
             conn=db.conn, receipt=receipt, evidence=result.evidence,
             admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
                            normalization_recipe=candidate["normalization_recipe"],
                            raw_row_count=candidate["raw_row_count"],
                            member_disagreement=candidate["member_disagreement"],
                            cleared_notification_claims=sum(
-                               1 for row in candidate["rows"] if row["cleared_notification_claim"]),
-                           dropped_rows={key: len(value) if isinstance(value, list) else value
-                                         for key, value in candidate["findings"].items()}),
+                               1 for row in admitted if row["cleared_notification_claim"]),
+                           dropped_rows=_dropped(candidate)),
             raw_count=candidate["raw_row_count"],
             parser_version=row_validated_version(work.extraction_recipe),
             artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
-            engine_model=model, checkpoint=False,
+            engine_model=_engine_model_for(result), checkpoint=False,
         )
     if not db.work.is_finished(receipt):
         raise RuntimeError("canonical persistence did not atomically finish its result receipt")
     return db.work.effective_admission_decision(receipt)["state"]
+
+
+def _dropped(candidate) -> dict:
+    """Dropped-row counts by finding."""
+    return {key: len(value) if isinstance(value, list) else value
+            for key, value in candidate["findings"].items()}
 
 
 def _refusal_reason(result, candidate) -> str:
@@ -417,9 +425,8 @@ def _refusal_reason(result, candidate) -> str:
     if candidate["document_findings"]:
         return "document rejected: " + json.dumps(candidate["document_findings"], sort_keys=True)
     if result.rows:
-        dropped = {key: len(value) if isinstance(value, list) else value
-                   for key, value in candidate["findings"].items()}
-        return f"no row passed validation (0 of {len(result.rows)}): " + json.dumps(dropped, sort_keys=True)
+        return (f"no row passed validation (0 of {len(result.rows)}): "
+                + json.dumps(_dropped(candidate), sort_keys=True))
     return result.detail or result.outcome.value
 
 

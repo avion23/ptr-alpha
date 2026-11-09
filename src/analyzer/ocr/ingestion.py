@@ -43,20 +43,9 @@ from analyzer.ocr.normalization import (
 DB_PATH = str(DATA_DIR / "congress.duckdb")
 PROGRESS_PATH = str(DATA_DIR / "ocr_progress_gemini_manual.json")
 COOLDOWN = 3  # seconds between requests (Lite model allows rapid fire)
-# Authoritative unresolved-work manifest (FP review finding 8):
-# ``get_ocr_work_items`` is the single source of truth for what still needs
-# an OCR reading; export_work_manifest freezes that selection to a JSON
-# file the staging drain (glm_stage stage --from-manifest) consumes, so the
-# pixel pipeline drains the real queue instead of re-scanning PDF dirs.
-WORK_MANIFEST_SCHEMA = "glm-work-manifest-v1"
-WORK_MANIFEST_DEFAULT_PATH = str(STAGING_ROOT / "work-manifest.json")
-# Z.AI vision lane (internal name ``glm``): readings are published as staging
-# records (data/staging/glm-backlog, via scripts.glm_stage) for provenance, and
-# their rows are admitted per row through this module's gemini_ocr source
-# family, insert path and validators like any other transcription. There is no
-# separate promotion or pixel-audit step.
-GLM_PARSER_VERSION = "v1-glm53-vision"
-GLM_ENGINES_ATTEMPTED = "visionb"
+# Z.AI vision lane (internal name ``glm``): each reading is also published as a
+# staging record under data/staging/glm-backlog for provenance. Its rows are
+# admitted per row through this module's gemini_ocr source family.
 GLM_STAGING_SUBDIR = Path("staging") / "glm-backlog"
 OCR_ENGINE_ENV = "OCR_ENGINE"
 REQUIRED_OCR_SCHEMA_COLUMNS = {
@@ -448,74 +437,6 @@ def get_zero_row_pdfs():
     return get_ocr_work_items()
 
 
-def build_work_manifest(
-    *,
-    db_path: str = DB_PATH,
-    data_dir: str | Path | None = None,
-    year: int | None = None,
-    conn=None,
-) -> dict:
-    """The authoritative unresolved OCR queue as an artifact-bound manifest.
-
-    Exports exactly ``get_ocr_work_items`` — the same selection every drain
-    mode resolves against — binding each entry to the LOCAL artifact's
-    sha256 and its House ingestion generation at export time (both are
-    None when the artifact is missing from disk or not bound to the
-    current generation: the doc is unresolved precisely because that
-    binding is absent or unconfirmed, and the record stays honest instead
-    of guessing). ``glm_stage stage --from-manifest`` consumes the frozen
-    file so cron drains an inspectable queue rather than a directory scan
-    that includes text-born docs and re-admits promoted docs. New ``year``
-    groups use archive years; additive ``archive_year`` keeps artifact identity
-    explicit while old manifests may retain filing-year staging groups.
-    """
-    if conn is None:
-        from analyzer.persistence.ownership import resolve_read_path
-        owned = duckdb.connect(str(resolve_read_path(db_path)), read_only=True)
-        try:
-            return build_work_manifest(db_path=db_path, data_dir=data_dir, year=year, conn=owned)
-        finally:
-            owned.close()
-    base = Path(data_dir) if data_dir is not None else Path(db_path).parent
-    items = []
-    for doc_id, doc_year, pdf_path in get_ocr_work_items(
-        db_path=db_path, data_dir=base, year=year, conn=conn
-    ):
-        entry = {
-            "doc_id": str(doc_id),
-            "year": int(doc_year),
-            "archive_year": int(doc_year),
-            "artifact_sha256": None,
-            "ingestion_generation": None,
-        }
-        local_pdf = Path(pdf_path)
-        if local_pdf.exists():
-            entry["artifact_sha256"] = pdf_sha256(local_pdf)
-        items.append(entry)
-    if items:
-        for entry in items:
-            if entry["artifact_sha256"] is None:
-                continue
-            try:
-                entry["ingestion_generation"] = _resolve_ingestion_generation(
-                    conn, entry["doc_id"], entry["year"], entry["artifact_sha256"]
-                )
-            except RuntimeError:
-                entry["ingestion_generation"] = None
-    return {
-        "schema": WORK_MANIFEST_SCHEMA,
-        "generated_at_utc": (
-            datetime.datetime.now(datetime.timezone.utc)
-            .isoformat(timespec="seconds")
-            .replace("+00:00", "Z")
-        ),
-        "db_path": str(db_path),
-        "year": int(year) if year is not None else None,
-        "item_count": len(items),
-        "items": items,
-    }
-
-
 @dataclass(frozen=True)
 class ApprovedDataRoot:
     """One operation's approved directory identity, not a re-resolvable path."""
@@ -623,21 +544,6 @@ def local_work_artifact(conn, data_dir: str | Path, item: dict) -> tuple[Path, d
         raise RuntimeError("cross-year artifact lacks a current recorded House acquisition")
     identity.update(artifact_sha256=digest, ingestion_generation=generation, pdf_bytes=pdf_bytes)
     return path, identity
-
-
-def export_work_manifest(
-    path: str | Path = WORK_MANIFEST_DEFAULT_PATH, **kwargs
-) -> dict:
-    """Atomically write ``build_work_manifest`` to ``path``; returns it."""
-    envelope = build_work_manifest(**kwargs)
-    manifest_path = Path(path)
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = manifest_path.with_name(manifest_path.name + ".tmp")
-    tmp_path.write_text(
-        json.dumps(envelope, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    os.replace(tmp_path, manifest_path)
-    return envelope
 
 
 def load_progress(path: str | Path = PROGRESS_PATH):
@@ -1461,13 +1367,6 @@ def _archive_glm_staging_attempt_unlocked(
         return target
 
 
-def archive_glm_staging_attempt(
-    data_dir: str | Path, year: int, doc_id: str
-) -> Path | None:
-    with staging_document_lock(data_dir, year, doc_id):
-        return _archive_glm_staging_attempt_unlocked(data_dir, year, doc_id)
-
-
 def _atomic_write_glm_staging_json(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -1482,15 +1381,6 @@ def _atomic_write_glm_staging_json(path: Path, record: dict) -> None:
             os.unlink(temporary_name)
         except FileNotFoundError:
             pass
-
-
-def replace_glm_staging_record(data_dir: str | Path, record: dict) -> Path:
-    """Atomically replace mutable metadata while holding its document lock."""
-    year, doc_id = int(record["year"]), str(record["doc_id"])
-    path = glm_staging_record_path(data_dir, year, doc_id)
-    with staging_document_lock(data_dir, year, doc_id):
-        _atomic_write_glm_staging_json(path, record)
-    return path
 
 
 def publish_glm_staging_record(data_dir: str | Path, record: dict) -> tuple[Path, Path | None]:
@@ -2044,7 +1934,7 @@ def _normalize_ocr_rows(
             row = {column: values.get(column) for column in OCR_INSERT_COLUMNS}
             validate_ticker_provenance(row)
             rows.append(row)
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             errors.append(f"{tx.get('asset', '?')}: {exc}")
     return rows, errors
 
@@ -2077,15 +1967,30 @@ def canonical_ocr_projection(rows):
     return projected
 
 
-def final_ocr_projection(work, normalized_rows):
-    """Pure projection of validated candidate rows to persistence columns."""
-    rows, errors = _normalize_ocr_rows(
-        work.doc_id, work.member, normalized_rows, work.filing_date,
-        artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
-    )
-    if errors:
-        raise ValueError("invalid persistence projection: " + "; ".join(errors))
-    return canonical_ocr_projection(rows)
+def final_ocr_projection(work, normalized_rows) -> tuple[list[dict], list[dict], list[dict]]:
+    """Project validated candidate rows to persistence columns, one row at a time.
+
+    Returns (admitted rows, their projection, findings). A row that cannot be
+    projected is left out and named by ``source_occurrence`` with its reason;
+    it does not affect its siblings.
+    """
+    admitted, projection, findings = [], [], []
+    for tx in normalized_rows:
+        rows, errors = _normalize_ocr_rows(
+            work.doc_id, work.member, [tx], work.filing_date,
+            artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
+        )
+        if not errors:
+            try:
+                projected = canonical_ocr_projection(rows)
+            except ValueError as exc:
+                errors = [str(exc)]
+        if errors:
+            findings.append({"source_occurrence": tx["source_occurrence"], "reason": errors[0]})
+            continue
+        admitted.append(tx)
+        projection.extend(projected)
+    return admitted, projection, findings
 
 
 def _verified_final_admission(conn, doc_id, admission):

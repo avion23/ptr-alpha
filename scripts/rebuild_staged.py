@@ -61,7 +61,7 @@ from analyzer.download import (  # noqa: E402
 )
 from analyzer.models import FilingType, ReportOutcome  # noqa: E402
 from analyzer.parsing import cascade as _parser_cascade  # noqa: E402
-from analyzer.persistence.price_repository import previous_nyse_session  # noqa: E402
+from analyzer.persistence.price_repository import PriceRepository, previous_nyse_session  # noqa: E402
 from analyzer.price_snapshot import create_snapshot, save_snapshot  # noqa: E402
 from analyzer.settings import DataSettings, Settings  # noqa: E402
 from analyzer.persistence.source_report_repository import (  # noqa: E402
@@ -1358,7 +1358,7 @@ def prices(args) -> None:
     """Gap-fill staged tickers via the accepted price acquisition + snapshot.
 
     If a verified sibling refresh was ingested, only staged tickers missing
-    from the prices table are fetched (chunked); otherwise the full staged
+    from the price store are fetched (chunked); otherwise the full staged
     universe is fetched. Always ends with a value-hashed snapshot and an exact
     coverage report. Recorded as the fallback path when no sibling exists.
     """
@@ -1394,12 +1394,7 @@ def prices(args) -> None:
             | {"SPY"}
         )
         ticker_total = len({str(r[0]) for r in rows if str(r[0])})
-        already = {
-            str(row[0])
-            for row in db.conn.execute(
-                "SELECT DISTINCT ticker FROM prices"
-            ).fetchall()
-        }
+        already = set(PriceRepository(db.conn).session_days())
         missing = sorted(set(all_tickers) - already)
         settings = _settings_for(staging)
         price_source = YFinancePriceSource(settings, read_only=False, db=db)
@@ -2093,16 +2088,13 @@ def _verify_price_phase(db: Database, staging: Path, manifest: dict, checks: dic
         )
         actual_rows = actual_tickers = None
         if price_record.get("start_date") and price_record.get("end_date") and tickers:
-            actual_rows, actual_tickers = db.conn.execute(
-                """
-                SELECT COUNT(*), COUNT(DISTINCT ticker)
-                FROM prices
-                WHERE date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
-                  AND ticker IN (SELECT UNNEST(?))
-                  AND close > 0 AND isfinite(close)
-                """,
-                [price_record["start_date"], price_record["end_date"], tickers],
-            ).fetchone()
+            matrix = PriceRepository(db.conn).close_matrix(
+                tickers,
+                date.fromisoformat(price_record["start_date"]),
+                date.fromisoformat(price_record["end_date"]),
+            )
+            actual_rows = int(matrix.notna().sum().sum())
+            actual_tickers = matrix.shape[1]
         db_counts_ok = (
             actual_rows is not None
             and int(actual_rows) == int(snapshot.get("price_rows", -1))
@@ -2935,59 +2927,46 @@ def _ingest_senate(
 
 
 def _ingest_prices(track_dir: Path, track_manifest: dict, db: Database) -> dict:
-    """Upsert a value-verified price refresh into the staged DB."""
-    import pandas as pd  # noqa: PLC0415
+    """Merge a value-verified price refresh's generations into the staged DB.
 
+    The refresh must carry its generation store (``refresh.duckdb``): closes
+    without adjustment factors are not a price history and are not ingested.
+    """
     from analyzer.price_snapshot import hash_price_values  # noqa: PLC0415
+    from analyzer.price_source import merge_price_generations  # noqa: PLC0415
 
-    parquet_file = track_dir / "prices.parquet"
-    duckdb_file = track_dir / "refresh.duckdb"
-    if parquet_file.exists():
-        prices = pd.read_parquet(parquet_file)
-    elif duckdb_file.exists():
-        import duckdb as _duckdb  # noqa: PLC0415
-
-        src_conn = _duckdb.connect(str(resolve_read_path(duckdb_file)), read_only=True)
-        try:
-            tables = [
-                r[0]
-                for r in src_conn.execute(
-                    "SELECT table_name FROM information_schema.tables ORDER BY 1"
-                ).fetchall()
-            ]
-            if "prices" not in tables:
-                raise ValueError(
-                    f"price refresh duckdb has no prices table: {tables}"
-                )
-            prices = src_conn.execute(
-                "SELECT ticker, date, close FROM prices WHERE close > 0 AND isfinite(close)"
-            ).fetchdf()
-        finally:
-            src_conn.close()
-    else:
-        raise FileNotFoundError(f"price refresh artifacts missing: {track_dir}")
-    if prices.empty:
+    refresh = track_dir / "refresh.duckdb"
+    if not refresh.exists():
+        raise FileNotFoundError(f"price refresh generation store missing: {refresh}")
+    window = track_manifest.get("window") or {}
+    start, end = window.get("start"), window.get("end")
+    if not (start and end):
+        raise ValueError("price refresh manifest has no window")
+    src_conn = duckdb.connect(str(resolve_read_path(refresh)), read_only=True)
+    try:
+        repository = PriceRepository(src_conn)
+        tickers = sorted(repository.session_days())
+        matrix = repository.close_matrix(
+            tickers, date.fromisoformat(start), date.fromisoformat(end)
+        )
+    finally:
+        src_conn.close()
+    if matrix.empty:
         raise ValueError("price refresh contains no price rows")
-    for column in ("ticker", "date", "close"):
-        if column not in prices.columns:
-            raise ValueError(f"price refresh missing column {column!r}")
-    pivot = prices.pivot(index="date", columns="ticker", values="close")
-    pivot.index = pd.DatetimeIndex(pd.to_datetime(pivot.index)).normalize()
-    computed_hash = hash_price_values(pivot)
+    computed_hash = hash_price_values(matrix)
     expected_hash = track_manifest.get("value_hash") or track_manifest.get("data_hash")
     if expected_hash and computed_hash != expected_hash:
         raise ValueError(
             f"price refresh value hash mismatch: computed={computed_hash[:16]} "
             f"manifest={expected_hash[:16]}"
         )
-    db.upsert_prices(pivot)
+    stats = merge_price_generations(db, refresh, tickers)
     return {
-        "upserted_rows": len(prices),
-        "tickers": len(prices["ticker"].unique()),
-        "range": f"{prices['date'].min()}..{prices['date'].max()}",
+        "tickers": len(tickers),
+        "range": f"{matrix.index.min().date()}..{matrix.index.max().date()}",
         "value_hash_verified": computed_hash,
         "value_hash_matches_manifest": bool(expected_hash) and computed_hash == expected_hash,
-        "source": "prices.parquet" if parquet_file.exists() else "refresh.duckdb",
+        "merge": stats,
     }
 
 

@@ -18,9 +18,8 @@ import duckdb
 import pandas as pd
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 
-from analyzer.persistence.price_repository import Comparability
+from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
 from analyzer.price_source import (
-    _PRICE_BASIS,
     certify_adjusted_price_generations,
     publish_price_generation_certification,
 )
@@ -34,7 +33,7 @@ def _read_certifications(connection):
     headers = connection.execute(
         "SELECT ticker, generation FROM price_generations WHERE basis=? "
         "ORDER BY ticker,generation",
-        [_PRICE_BASIS],
+        [PRICE_BASIS],
     ).fetchall()
     by_ticker: dict[str, list[str]] = {}
     for ticker, generation in headers:
@@ -68,7 +67,7 @@ def _read_certifications(connection):
             "SELECT ticker,generation,date,close,adjustment_factor "
             "FROM price_generation_values WHERE ticker = ANY(?) AND basis=? "
             "ORDER BY ticker,generation,date",
-            [batch, _PRICE_BASIS],
+            [batch, PRICE_BASIS],
         ).fetchdf()
         batch_groups = {
             key: frame for key, frame in batch_rows.groupby("ticker", sort=False)

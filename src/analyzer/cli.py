@@ -26,7 +26,6 @@ from analyzer.house_refresh import (
     house_refresh_counts,
     parse_house_archives,
 )
-from analyzer.price_snapshot import create_snapshot, save_snapshot
 from analyzer.price_source import YFinancePriceSource
 from analyzer.settings import Settings
 
@@ -515,50 +514,6 @@ def fill_tickers(
         snapshot = db.publish_snapshot()
     print(json.dumps({"rows_considered": len(rows), "outcomes": reasons,
                       "overlay": counts, "manifest": str(manifest), "snapshot": snapshot}))
-
-
-@app.command()
-def snapshot(
-    ctx: typer.Context,
-    data_dir: str = typer.Option("data", help="Data directory"),
-    output: str = typer.Option(
-        "data/price_snapshot.json", help="Output path for snapshot JSON"
-    ),
-):
-    """Create a frozen price snapshot manifest for reproducible backtests."""
-    app_ctx = get_context(ctx, data_dir, read_only=True)
-
-    db = app_ctx.transaction_source.db
-    tickers_result = db.conn.execute("SELECT DISTINCT ticker FROM prices").fetchall()
-    all_tickers = sorted(
-        {row[0] for row in tickers_result if row[0] and isinstance(row[0], str)}
-    )
-
-    if not all_tickers:
-        print("No price data found in database")
-        _cli_exit(1)
-
-    date_range = db.conn.execute("SELECT MIN(date), MAX(date) FROM prices").fetchone()
-    start_date = date_range[0]
-    end_date = date_range[1]
-
-    snap = create_snapshot(db, all_tickers, start_date, end_date)
-    save_snapshot(snap, output)
-
-    print(f"Snapshot created: {snap.snapshot_id}")
-    print(f"  Created at:     {snap.created_at}")
-    print(f"  Git SHA:        {(snap.git_sha or 'unknown')[:12]}")
-    print(f"  yfinance:       {snap.yfinance_version}")
-    print(f"  Python:         {snap.python_version}")
-    print(
-        f"  Tickers:        {snap.resolved_tickers}/{snap.requested_tickers} resolved"
-    )
-    if snap.unresolved_tickers:
-        print(f"  Unresolved:     {', '.join(snap.unresolved_tickers[:10])}")
-    print(f"  Price rows:     {snap.price_rows}")
-    print(f"  Date range:     {snap.first_date} to {snap.last_date}")
-    print(f"  Saved to:       {output}")
-    _cli_exit(0)
 
 
 def _replay_date(ctx: typer.Context, canonical_date: str | None) -> date:

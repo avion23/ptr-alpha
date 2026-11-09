@@ -23,7 +23,11 @@ from datetime import date
 import pandas as pd
 
 from analyzer.models import SourceCoverageState
-from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_session
+from analyzer.persistence.price_repository import (
+    PriceRepository,
+    nyse_sessions,
+    previous_nyse_session,
+)
 
 MAX_PRICE_LAG_SESSIONS = 8
 # House filings land weekly-ish and the all-years refresh runs weekly:
@@ -64,10 +68,10 @@ def price_freshness(
     """Canonical prices must be within ``max_lag`` sessions of the last
     completed NYSE session (weekly refresh cadence tolerates one miss)."""
     expected = previous_nyse_session(today - pd.Timedelta(days=1)).date()
-    max_price = _as_date(conn.execute("SELECT MAX(date) FROM prices").fetchone()[0])
+    max_price = PriceRepository(conn).latest_date()
     if max_price is None:
         return FreshnessCheck(
-            "prices.freshness", "prices table is empty", False
+            "prices.freshness", "no served price generation stored", False
         )
     lag = len(nyse_sessions(max_price + pd.Timedelta(days=1), expected))
     return FreshnessCheck(

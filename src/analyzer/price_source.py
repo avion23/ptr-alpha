@@ -24,7 +24,7 @@ from analyzer.price_index import normalize_price_index
 from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import resolve_read_path
 from analyzer.persistence.price_repository import (
-    PRICE_BASIS as _PRICE_BASIS,
+    PRICE_BASIS,
     Comparability,
     PriceRepository,
     nyse_sessions,
@@ -842,7 +842,7 @@ def merge_generation(
     """
     incoming_entry = (
         ticker, incoming_generation, incoming["close"],
-        incoming["adjustment_factor"], _PRICE_BASIS,
+        incoming["adjustment_factor"], PRICE_BASIS,
     )
     if served is None:
         return GenerationMerge(
@@ -859,7 +859,7 @@ def merge_generation(
         case Comparability.UNKNOWN:
             reason = "price comparability unknown: served generation is not comparable"
         case Comparability.COMPARABLE:
-            if served.basis != _PRICE_BASIS or not _valid_adjusted_frame(served.frame):
+            if served.basis != PRICE_BASIS or not _valid_adjusted_frame(served.frame):
                 reason = (
                     "served generation remains comparable; new fetch stored as "
                     "alternate, not merged: served history lacks verified "
@@ -892,12 +892,12 @@ def merge_generation(
     scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
     merged = pd.concat([served.frame[["close", "adjustment_factor"]], scaled]).sort_index()
     generation = _generation_id(
-        ticker, merged["close"], merged["adjustment_factor"], _PRICE_BASIS
+        ticker, merged["close"], merged["adjustment_factor"], PRICE_BASIS
     )
     return GenerationMerge(
         MergeAction.EXTENDED,
         scaled["close"],
-        ((ticker, generation, merged["close"], merged["adjustment_factor"], _PRICE_BASIS),),
+        ((ticker, generation, merged["close"], merged["adjustment_factor"], PRICE_BASIS),),
         (
             ticker, generation, Comparability.COMPARABLE, None,
             f"verified adjusted return paths; level scale={agreement.scale:.12g}",
@@ -986,7 +986,7 @@ def _merge_fetched_generations(
         merge = merge_generation(
             ticker,
             served.get(ticker),
-            _generation_id(ticker, close, incoming["adjustment_factor"], _PRICE_BASIS),
+            _generation_id(ticker, close, incoming["adjustment_factor"], PRICE_BASIS),
             incoming,
         )
         if merge.reason:
@@ -1004,6 +1004,118 @@ def _merge_fetched_generations(
         store_generations(db, generations)
         set_generation_states(db, states)
     return output.sort_index()
+
+
+def merge_price_generations(
+    canon: Database, temp_db: Path, tickers: list[str], *, dry_run: bool = False
+) -> dict:
+    """Merge a refresh database's served generations and dividends into ``canon``.
+
+    Each ticker's refreshed generation goes through :func:`merge_generation`
+    against the served generation of ``canon``, so the merge adds sessions and
+    never rewrites or demotes served history. Missing dividend keys are
+    inserted. Merging the same database twice changes nothing. The caller owns
+    the database lock and the snapshot publication.
+    """
+    con = canon.conn
+    # duckdb 1.5.x cannot bind ATTACH paths as parameters.
+    attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
+    con.execute(f"ATTACH '{attach_path}' AS merge_src (READ_ONLY)")
+    try:
+        con.execute("BEGIN TRANSACTION")
+        try:
+            if not dry_run:
+                ensure_price_generation_schema(canon)
+            source = served_generations(con, tickers, catalog="merge_src")
+            served = (
+                served_generations(con, sorted(source))
+                if PriceRepository(con).has_generation_store()
+                else {}
+            )
+            generations: list[tuple] = []
+            states: list[tuple] = []
+            conflicts: dict[str, GenerationMerge] = {}
+            unknown: dict[str, str] = {}
+            added_rows = 0
+            for ticker, incoming in source.items():
+                usable = (
+                    incoming.comparability is Comparability.COMPARABLE
+                    and incoming.basis == PRICE_BASIS
+                    and _valid_adjusted_frame(incoming.frame)
+                )
+                if not usable:
+                    unknown[ticker] = (
+                        "price comparability unknown: refreshed generation is "
+                        "not a comparable adjusted history"
+                    )
+                    continue
+                merge = merge_generation(
+                    ticker, served.get(ticker), incoming.generation, incoming.frame
+                )
+                generations.extend(merge.generations)
+                if merge.state is not None:
+                    states.append(merge.state)
+                added_rows += len(merge.added)
+                if merge.reason is None:
+                    continue
+                logger.warning("%s: %s", ticker, merge.reason)
+                if merge.agreement is not None and merge.agreement.overlap_count >= 2:
+                    conflicts[ticker] = merge
+                else:
+                    unknown[ticker] = merge.reason
+            stats = {
+                "price_candidates": added_rows,
+                "price_conflict_tickers": len(conflicts),
+                "price_conflict_rows": sum(
+                    merge.agreement.overlap_count for merge in conflicts.values()
+                ),
+                "price_conflict_reasons": {
+                    ticker: merge.reason for ticker, merge in conflicts.items()
+                },
+                "price_unknown_tickers": len(unknown),
+                "price_unknown_reasons": unknown,
+                "max_relative_divergence": max(
+                    (
+                        float(merge.agreement.max_close_error or 0.0)
+                        for merge in conflicts.values()
+                    ),
+                    default=0.0,
+                ),
+            }
+            if not dry_run:
+                store_generations(canon, generations)
+                set_generation_states(canon, states)
+            stats["dividend_candidates"] = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
+                    "FROM merge_src.dividends) s "
+                    "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                    "SELECT 1 FROM dividends d "
+                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+                    [tickers],
+                ).fetchone()[0]
+            )
+            if not dry_run and stats["dividend_candidates"]:
+                con.execute(
+                    "INSERT INTO dividends (ticker, ex_date, cash_amount) "
+                    "SELECT s.ticker, s.ex_date, s.cash_amount FROM ("
+                    "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
+                    "FROM merge_src.dividends GROUP BY ticker, ex_date) s "
+                    "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                    "SELECT 1 FROM dividends d "
+                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+                    [tickers],
+                )
+            con.execute("ROLLBACK" if dry_run else "COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        stats["prices_added"] = 0 if dry_run else stats["price_candidates"]
+        stats["dividends_added"] = 0 if dry_run else stats["dividend_candidates"]
+        stats["dry_run"] = dry_run
+    finally:
+        con.execute("DETACH merge_src")
+    return stats
 
 
 def merge_price_database(
@@ -1026,104 +1138,7 @@ def merge_price_database(
 
     canon = Database(canonical_db, read_only=dry_run)
     try:
-        con = canon.conn
-        # duckdb 1.5.x cannot bind ATTACH paths as parameters.
-        attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
-        con.execute(f"ATTACH '{attach_path}' AS merge_src (READ_ONLY)")
-        try:
-            con.execute("BEGIN TRANSACTION")
-            try:
-                if not dry_run:
-                    ensure_price_generation_schema(canon)
-                source = served_generations(con, tickers, catalog="merge_src")
-                served = (
-                    served_generations(con, sorted(source))
-                    if PriceRepository(con).has_generation_store()
-                    else {}
-                )
-                generations: list[tuple] = []
-                states: list[tuple] = []
-                conflicts: dict[str, GenerationMerge] = {}
-                unknown: dict[str, str] = {}
-                added_rows = 0
-                for ticker, incoming in source.items():
-                    usable = (
-                        incoming.comparability is Comparability.COMPARABLE
-                        and incoming.basis == _PRICE_BASIS
-                        and _valid_adjusted_frame(incoming.frame)
-                    )
-                    if not usable:
-                        unknown[ticker] = (
-                            "price comparability unknown: refreshed generation is "
-                            "not a comparable adjusted history"
-                        )
-                        continue
-                    merge = merge_generation(
-                        ticker, served.get(ticker), incoming.generation, incoming.frame
-                    )
-                    generations.extend(merge.generations)
-                    if merge.state is not None:
-                        states.append(merge.state)
-                    added_rows += len(merge.added)
-                    if merge.reason is None:
-                        continue
-                    logger.warning("%s: %s", ticker, merge.reason)
-                    if merge.agreement is not None and merge.agreement.overlap_count >= 2:
-                        conflicts[ticker] = merge
-                    else:
-                        unknown[ticker] = merge.reason
-                stats = {
-                    "price_candidates": added_rows,
-                    "price_conflict_tickers": len(conflicts),
-                    "price_conflict_rows": sum(
-                        merge.agreement.overlap_count for merge in conflicts.values()
-                    ),
-                    "price_conflict_reasons": {
-                        ticker: merge.reason for ticker, merge in conflicts.items()
-                    },
-                    "price_unknown_tickers": len(unknown),
-                    "price_unknown_reasons": unknown,
-                    "max_relative_divergence": max(
-                        (
-                            float(merge.agreement.max_close_error or 0.0)
-                            for merge in conflicts.values()
-                        ),
-                        default=0.0,
-                    ),
-                }
-                if not dry_run:
-                    store_generations(canon, generations)
-                    set_generation_states(canon, states)
-                stats["dividend_candidates"] = int(
-                    con.execute(
-                        "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
-                        "FROM merge_src.dividends) s "
-                        "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
-                        "SELECT 1 FROM dividends d "
-                        "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
-                        [tickers],
-                    ).fetchone()[0]
-                )
-                if not dry_run and stats["dividend_candidates"]:
-                    con.execute(
-                        "INSERT INTO dividends (ticker, ex_date, cash_amount) "
-                        "SELECT s.ticker, s.ex_date, s.cash_amount FROM ("
-                        "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
-                        "FROM merge_src.dividends GROUP BY ticker, ex_date) s "
-                        "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
-                        "SELECT 1 FROM dividends d "
-                        "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
-                        [tickers],
-                    )
-                con.execute("ROLLBACK" if dry_run else "COMMIT")
-            except Exception:
-                con.execute("ROLLBACK")
-                raise
-            stats["prices_added"] = 0 if dry_run else stats["price_candidates"]
-            stats["dividends_added"] = 0 if dry_run else stats["dividend_candidates"]
-            stats["dry_run"] = dry_run
-        finally:
-            con.execute("DETACH merge_src")
+        stats = merge_price_generations(canon, temp_db, tickers, dry_run=dry_run)
         if not dry_run:
             canon.publish_snapshot()
         return stats

@@ -14,6 +14,8 @@ import pandas as pd
 
 from analyzer.models import TickerOrigin
 from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
+from analyzer.price_source import set_generation_states, store_generations
 
 
 def make_ocr_output(member="Jane Doe", **overrides):
@@ -118,6 +120,18 @@ def make_raw_trade(ingestion_generation, **overrides):
     }
     trade.update(overrides)
     return trade
+
+
+def put_prices(db, prices: pd.DataFrame, status: Comparability = Comparability.COMPARABLE) -> None:
+    """Serve each column of a date-by-ticker close frame as that ticker's generation."""
+    entries, states = [], []
+    for ticker in prices.columns:
+        close = prices[ticker].dropna().astype(float)
+        generation = f"test:{ticker}"
+        entries.append((ticker, generation, close, pd.Series(1.0, index=close.index), PRICE_BASIS))
+        states.append((ticker, generation, status, None, "test fixture"))
+    store_generations(db, entries)
+    set_generation_states(db, states)
 
 
 class DatabaseTestCase(unittest.TestCase):

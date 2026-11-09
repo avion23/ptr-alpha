@@ -19,4 +19,3 @@ def default_data_dir() -> Path:
 
 
 DATA_DIR = default_data_dir()
-STAGING_ROOT = DATA_DIR / "staging" / "glm-backlog"

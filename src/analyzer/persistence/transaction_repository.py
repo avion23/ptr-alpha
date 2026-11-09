@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -463,7 +463,7 @@ class TransactionRepository:
                 df[column] = None
         df["owner_code"] = df["owner_code"].fillna("").astype(str).replace("None", "")
         df["amount_raw"] = df["amount_raw"].fillna("").astype(str).replace("None", "")
-        df["created_at"] = datetime.now()
+        df["created_at"] = datetime.now(timezone.utc)
         df["source"] = source
         df = normalize_frame(df, deduplicate=True)
         violations = acceptance_datetime_violations(df)
@@ -615,7 +615,7 @@ class TransactionRepository:
         it (previously a 12-month Senate fetch wiped 11 years).
         """
         df = df[SOURCE_TRANSACTION_COLUMNS].copy()
-        df["created_at"] = datetime.now()
+        df["created_at"] = datetime.now(timezone.utc)
         df["source"] = source
         self.conn.execute(
             "CREATE TEMP TABLE staging_source_transactions AS SELECT * FROM df"

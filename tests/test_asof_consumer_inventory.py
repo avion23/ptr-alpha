@@ -96,6 +96,7 @@ EXEMPT = {
     "src/analyzer/senate_efd.py:SenateEFDSource.get_transactions": 1,  # Caller-owned source forwarding.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.count_for_docs": 1,  # Current document audit.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.delete_for_doc": 2,  # Persistence/history maintenance.
+    "src/analyzer/persistence/ticker_overlay_repository.py:TickerOverlayRepository.apply_ticker_fills": 2,  # Caller-owned scope: Database.apply_ticker_fills binds the date.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_date_range": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_year": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_for_doc": 1,  # Current document inspection.

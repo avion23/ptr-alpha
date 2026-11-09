@@ -1934,7 +1934,7 @@ def _normalize_ocr_rows(
             row = {column: values.get(column) for column in OCR_INSERT_COLUMNS}
             validate_ticker_provenance(row)
             rows.append(row)
-        except (KeyError, TypeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- any construction failure drops this row only, by name
             errors.append(f"{tx.get('asset', '?')}: {exc}")
     return rows, errors
 

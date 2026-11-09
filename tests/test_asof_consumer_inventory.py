@@ -107,7 +107,6 @@ EXEMPT = {
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.merge_source_refresh": 3,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.upsert": 4,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:drop_already_stored": 1,  # Ingestion deduplication.
-    "src/analyzer/vision_engines.py:_record_dual_failure": 1,  # Shared source-bound ingestion retirement for disagreed or unresolved dual readings.
 }
 
 

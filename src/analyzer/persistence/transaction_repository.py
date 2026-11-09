@@ -693,10 +693,6 @@ class TransactionRepository:
         ).fetchdf()
         return normalize_frame(result, deduplicate=True)
 
-    def delete_for_doc(self, doc_id: str) -> None:
-        self.conn.execute("INSERT INTO transaction_versions SELECT *, CURRENT_TIMESTAMP FROM transactions WHERE doc_id = ?", [doc_id])
-        self.conn.execute("DELETE FROM transactions WHERE doc_id = ?", [doc_id])
-
     def count_for_docs(self, doc_ids: list[str]) -> dict[str, int]:
         if not doc_ids:
             return {}

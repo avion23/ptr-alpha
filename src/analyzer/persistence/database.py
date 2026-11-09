@@ -21,7 +21,10 @@ from analyzer.persistence.ownership import (
     publication_pointer,
     resolve_read_path,
 )
-from analyzer.persistence.parse_run_repository import ParseRunRepository
+from analyzer.persistence.parse_run_repository import (
+    ParseRunRepository,
+    shadow_unmigrated_parse_runs,
+)
 from analyzer.persistence.price_repository import PriceRepository
 from analyzer.persistence.schema import init_schema
 from analyzer.persistence.source_refresh_validation import validate_source_refresh_transactions
@@ -69,6 +72,7 @@ class Database:
                 self.conn = duckdb.connect(str(self.db_path))
             self._bind_repositories()
             if read_only:
+                shadow_unmigrated_parse_runs(self.conn)
                 create_canonical_view(self.conn, temporary=True)
             else:
                 self._ticker_overlay.init_schema()
@@ -850,9 +854,6 @@ class Database:
             start_date, end_date, source=source, sources=sources
         )
 
-    def delete_transactions_for_doc(self, doc_id: str) -> None:
-        self.transactions.delete_for_doc(doc_id)
-
     def get_transactions_for_doc(self, doc_id: str) -> pd.DataFrame:
         return self.transactions.get_for_doc(doc_id)
 
@@ -912,15 +913,6 @@ class Database:
             artifact_sha256=artifact_sha256,
             ingestion_generation=ingestion_generation,
         )
-
-    def replace_source_reports(
-        self,
-        generation: str,
-        source: str,
-        chamber: str,
-        reports_df: pd.DataFrame,
-    ) -> None:
-        self.source_reports.replace_generation(generation, source, chamber, reports_df)
 
     def persist_source_refresh(
         self,

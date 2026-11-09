@@ -5,6 +5,7 @@ import duckdb
 import pandas as pd
 
 from analyzer.persistence.database import Database
+from analyzer.persistence.source_refresh_validation import validate_ticker_origin_matrix
 from analyzer.download import HouseTransactionSource
 from analyzer.senate_efd import SenateEFDSource
 from analyzer.persistence.transaction_repository import (
@@ -3118,13 +3119,13 @@ class TestSourceReports(DatabaseTestCase):
             ],
             columns=SOURCE_TRANSACTION_COLUMNS,
         )
-        self.db._validate_ticker_origin_matrix(valid_asset_description)
+        validate_ticker_origin_matrix(valid_asset_description)
 
         for overrides in bad_rows:
             row = self.transaction(**overrides)
             frame = pd.DataFrame([row], columns=SOURCE_TRANSACTION_COLUMNS)
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
-                self.db._validate_ticker_origin_matrix(frame)
+                validate_ticker_origin_matrix(frame)
 
     def test_parsed_reports_accept_valid_row_subsets_and_reject_bad_accounting_or_paper(self):
         parsed = self.reports(

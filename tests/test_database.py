@@ -6,8 +6,6 @@ import pandas as pd
 
 from analyzer.persistence.database import Database
 from analyzer.persistence.source_refresh_validation import validate_ticker_origin_matrix
-from analyzer.download import HouseTransactionSource
-from analyzer.senate_efd import SenateEFDSource
 from analyzer.persistence.transaction_repository import (
     SOURCE_TRANSACTION_COLUMNS,
     normalize_frame,
@@ -2775,9 +2773,7 @@ class TestSourceReports(DatabaseTestCase):
             ].tolist(),
             ["11111111-1111-4111-8111-111111111111"],
         )
-        senate_rows = SenateEFDSource(
-            data_dir=self.tmp_dir, db=self.db
-        ).get_transactions(2026)
+        senate_rows = self.db.get_transactions(2026, source="senate_efd")
         self.assertEqual(len(senate_rows), 3)
         self.assertEqual(set(senate_rows["source"]), {"senate_efd"})
 
@@ -3196,29 +3192,6 @@ class TestSourceReports(DatabaseTestCase):
             """
         ).fetchone()[0]
         self.assertEqual(index_count, 0)
-
-    def test_house_adapter_reads_pdf_and_gemini_sources_only(self):
-        self.db.conn.executemany(
-            """
-            INSERT INTO transactions (
-                doc_id, member, ticker, transaction_date, disclosure_date,
-                transaction_type, source
-            ) VALUES (?, 'Member', 'AAPL', '2026-01-01', '2026-01-02',
-                      'Purchase', ?)
-            """,
-            [
-                ("house-pdf", "house_pdf"),
-                ("house-ocr", "gemini_ocr"),
-                ("senate", "senate_efd"),
-            ],
-        )
-        source = object.__new__(HouseTransactionSource)
-        source.db = self.db
-
-        rows = source.get_transactions(2026)
-
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(set(rows["source"]), {"house_pdf", "gemini_ocr"})
 
     def test_source_report_source_column_migrates_and_backfills(self):
         self.db.close()

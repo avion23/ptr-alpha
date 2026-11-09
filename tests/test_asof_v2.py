@@ -141,7 +141,7 @@ def test_freshness_metrics_read_historical_rows_at_cutoff(tmp_path):
     seed(db)
     cutoff = date(2026, 9, 21)
     try:
-        result = freshness.source_freshness_metrics(SimpleNamespace(db=db), cutoff)
+        result = freshness.source_freshness_metrics(SimpleNamespace(db=db), cutoff, 30)
         assert result.recent_disclosures.sum() == 0
         assert result.latest_disclosure_date.isna().all()
         assert len(db.get_transactions(2026)) == 1

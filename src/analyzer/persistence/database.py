@@ -760,18 +760,7 @@ class Database:
                     f"INSERT INTO transaction_versions SELECT *, CURRENT_TIMESTAMP FROM transactions WHERE {predicate}",
                     params,
                 )
-                if source == "house_pdf":
-                    self.conn.execute(
-                        "DELETE FROM transactions "
-                        "WHERE doc_id = ? AND source = ? "
-                        "AND ingestion_generation = ?",
-                        [doc_id, source, ingestion_generation],
-                    )
-                else:
-                    self.conn.execute(
-                        "DELETE FROM transactions WHERE doc_id = ? AND source = ?",
-                        [doc_id, source],
-                    )
+                self.conn.execute(f"DELETE FROM transactions WHERE {predicate}", params)
             if not df.empty:
                 self.transactions.upsert(df, source=source, _in_transaction=True)
 

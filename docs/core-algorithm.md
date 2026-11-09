@@ -99,7 +99,7 @@ Earlier runs (worklog rows `scoring_verdict_powered` and `persistence_v2`, 2026-
 - Hyperparameters at 2026-11-08: mu -0.20pp, tau 1.40pp, sigma 14.5pp per 90 days. The spread between members is about a tenth of the noise in one unit.
 - Member persistence, winsorised form: -0.213pp per score SD, SE 0.177, 95% CI [-0.561, +0.134], 121 months, 12,982 units.
 - Persistence v2 (log excess, no winsorising, past-mean skill): -0.114pp per SD, CI [-0.889, +0.662], 138 months; top minus bottom tercile -0.779pp, CI [-2.111, +0.552].
-- Committee-jurisdiction contrast: +0.82pp per 90 days, CI [-0.43, +2.08].
-- Old tool rule (at least 3 buyers in 28 days ranked by buyers' track record), rebuilt point in time 2019-2026: July version +2.30pp per 90 days (t 2.11), August version +1.27pp (t 0.65).
+- Committee-jurisdiction contrast: +0.82pp per 90 days, CI [-0.43, +2.08]. The interval includes zero; the code was removed on 2026-11-09.
+- Old tool rule (at least 3 buyers in 28 days ranked by buyers' track record), rebuilt point in time 2019-2026: July version +2.30pp per 90 days (t 2.11), August version +1.27pp (t 0.65). The rule was a second member score and stock signal; it was removed on 2026-11-09 and is in git history before `17346105`.
 
 Known defects that can hide a signal: a third of purchase rows have no ticker; many delisted names have no prices. These are measurements; none of them blocks `recommend`.

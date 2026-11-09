@@ -1007,7 +1007,7 @@ class DeterminismCanaryTests(unittest.TestCase):
             all_tx = db.get_transactions_by_date_range(date(2024, 1, 1), date(2024, 1, 31))
             tickers = sorted(set(all_tx["ticker"].dropna().astype(str)) | {"SPY"})
             prices = db.get_prices(tickers, date(2024, 1, 1), date(2024, 1, 31))
-            entry_prices = db.get_entry_prices(tickers, date(2024, 1, 1), date(2024, 1, 31))
+            entry_prices = db.prices.get_entry_prices(tickers, date(2024, 1, 1), date(2024, 1, 31))
             return _value_snapshot_hash(all_tx, prices, entry_prices), (
                 all_tx,
                 prices,

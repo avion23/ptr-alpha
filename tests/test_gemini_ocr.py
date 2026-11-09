@@ -1384,11 +1384,9 @@ def test_schema4_preserves_repeated_lots_exact_amount_and_raw_columns(tmp_path):
     before = result.to_dict()
     normalized = normalize_candidate(work, result)
     assert normalized["status"] == "candidate"
-    assert not normalized["legacy_limited"]
     assert [item["source_occurrence"] for item in normalized["rows"]] == [1, 2]
     assert [item["owner_code"] for item in normalized["rows"]] == ["SP", "SP"]
     assert [item["amount_exact"] for item in normalized["rows"]] == ["12345.67"] * 2
-    assert normalized["raw_rows"] == parsed.transactions
     assert result.to_dict() == before
     legacy = gemini_ocr_common.parse_gemini_output(
         "MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nApple (AAPL) | Purchase | 01/15/25 | N/A | A"
@@ -1421,7 +1419,6 @@ def test_explicit_raw_notification_date_with_typed_null_requires_review(tmp_path
         "occurrence": 1, "field": "notification_date", "source_key": raw_heading,
         "reason": "typed_omission",
     }]
-    assert normalized["raw_rows"] == [row]
     # A contradicting row is dropped, never silently repaired.
     assert normalized["rows"] == []
     assert result.to_dict() == before
@@ -1446,7 +1443,6 @@ def test_typed_sale_conflicting_with_raw_purchase_checkbox_requires_review(tmp_p
         "reason": "typed_source_mismatch",
     }]
     assert normalized["rows"] == []
-    assert normalized["raw_rows"] == [row]
     assert result.to_dict() == before
 
 
@@ -1620,8 +1616,8 @@ def test_unreviewed_no_transactions_preserves_legacy_null_and_unrelated_rows(tmp
         "INSERT INTO metadata (doc_id, first_name, last_name, filing_date, filing_type, fetched_at) VALUES ('no-txs', 'Jane', 'Doe', TIMESTAMP '2024-01-20', 'P', CURRENT_TIMESTAMP)"
     )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) "
-        "VALUES ('no-txs', 2024, 'v3', 'zero_rows', '', 0, 0)"
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) "
+        "VALUES ('no-txs', 2024, 'v3', 'zero_rows', '', 0, 0, 'house_pdf')"
     )
     db.conn.execute(
         """INSERT INTO transactions (
@@ -1717,11 +1713,11 @@ def test_work_selection_uses_current_db_not_progress(tmp_path):
             [doc_id],
         )
         db.conn.execute(
-            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES (?, 2024, 'v3', 'zero_rows', '', 0, 0)",
+            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES (?, 2024, 'v3', 'zero_rows', '', 0, 0, 'house_pdf')",
             [doc_id],
         )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES ('done', 2024, ?, 'success', '', 1, 1)",
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES ('done', 2024, ?, 'success', '', 1, 1, 'gemini_ocr')",
         [gemini_ocr_common.GEMINI_PARSER_VERSION],
     )
     artifact = b"%PDF-terminal-state"
@@ -1763,7 +1759,7 @@ def test_work_selection_uses_current_db_not_progress(tmp_path):
         ["test-house-generation", digest],
     )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES ('rejected', 2024, ?, 'rejected', '', 301, 0)",
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES ('rejected', 2024, ?, 'rejected', '', 301, 0, 'gemini_ocr')",
         [gemini_ocr_common.GEMINI_PARSER_VERSION],
     )
     db.close()

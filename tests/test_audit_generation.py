@@ -362,7 +362,7 @@ def build_staged_db(db_path: Path) -> Database:
             },
         ]
     )
-    db.replace_source_reports("senate-gen-1", "senate_efd", "Senate", reports)
+    db.source_reports.replace_generation("senate-gen-1", "senate_efd", "Senate", reports)
 
     def house_reports(generation, specs):
         return pd.DataFrame(
@@ -388,7 +388,7 @@ def build_staged_db(db_path: Path) -> Database:
             ]
         )
 
-    db.replace_source_reports(
+    db.source_reports.replace_generation(
         "gen-2026-b",
         "house_pdf",
         "house",
@@ -402,7 +402,7 @@ def build_staged_db(db_path: Path) -> Database:
             ],
         ),
     )
-    db.replace_source_reports(
+    db.source_reports.replace_generation(
         "gen-2026-b",
         "gemini_ocr",
         "house",
@@ -411,7 +411,7 @@ def build_staged_db(db_path: Path) -> Database:
             [("10000003", 2026, "Frank Fox", "2026-03-05", 2)],
         ),
     )
-    db.replace_source_reports(
+    db.source_reports.replace_generation(
         "gen-2025-a",
         "house_pdf",
         "house",
@@ -513,7 +513,7 @@ def test_staged_verify_preserves_check_count_and_output(tmp_path, monkeypatch, c
         },
     }
     rebuild_staged._save_manifest(staging, manifest)
-    monkeypatch.setattr(rebuild_staged, "REQUIRED_HOUSE_YEARS", (2025, 2026))
+    monkeypatch.setattr(rebuild_staged, "required_house_years", lambda today: (2025, 2026))
 
     rebuild_staged.verify(SimpleNamespace(staging=str(staging)))
 
@@ -1236,7 +1236,7 @@ def test_audit_uses_latest_semantically_accepted_generation(tmp_path):
             artifact_sha256=artifact_sha,
             ingestion_generation=generation,
         )
-        db.replace_source_reports(
+        db.source_reports.replace_generation(
             generation,
             "house_pdf",
             "house",

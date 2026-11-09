@@ -1,10 +1,79 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from enum import StrEnum
 
 import duckdb
+import pandas as pd
 
-from analyzer.sql_fragments import HOUSE_PARSE_SOURCE as _HOUSE_PARSE_SOURCE
+
+class ParseSource(StrEnum):
+    """The transaction source family a House parse run produces rows for."""
+
+    HOUSE_PDF = "house_pdf"
+    GEMINI_OCR = "gemini_ocr"
+
+
+_VISION_PARSER_MARKERS = ("gemini", "ling", "gpt", "openrouter")
+_VISION_ENGINE_PREFIXES = ("gemini/", "openrouter/", "gpt-", "gemini+", "visionb")
+
+
+def parse_run_source(parser_version: str | None, engines_attempted: str | None) -> ParseSource:
+    """Classify a run as a vision transcription or the deterministic parser.
+
+    Stored in ``pdf_parse_runs.source`` when the run is written; SQL reads the
+    column and never re-derives it.
+    """
+    parser = (parser_version or "").lower()
+    engines = (engines_attempted or "").lower()
+    if any(marker in parser for marker in _VISION_PARSER_MARKERS) or engines.startswith(
+        _VISION_ENGINE_PREFIXES
+    ):
+        return ParseSource.GEMINI_OCR
+    return ParseSource.HOUSE_PDF
+
+
+def backfill_parse_run_sources(conn: duckdb.DuckDBPyConnection, table: str) -> None:
+    """Idempotent migration: classify rows written before ``source`` existed."""
+    pairs = conn.execute(
+        f"SELECT DISTINCT parser_version, engines_attempted FROM {table} WHERE source IS NULL"  # nosec B608
+    ).fetchall()
+    if not pairs:
+        return
+    conn.register("parse_run_source_backfill", pd.DataFrame(
+        [(parser, engines, str(parse_run_source(parser, engines))) for parser, engines in pairs],
+        columns=["parser_version", "engines_attempted", "source"],
+    ).astype({"parser_version": "string", "engines_attempted": "string"}))
+    try:
+        conn.execute(
+            f"""UPDATE {table} AS run SET source = classified.source
+                FROM parse_run_source_backfill classified
+                WHERE run.source IS NULL
+                  AND run.parser_version IS NOT DISTINCT FROM classified.parser_version
+                  AND run.engines_attempted IS NOT DISTINCT FROM classified.engines_attempted"""  # nosec B608
+        )
+    finally:
+        conn.unregister("parse_run_source_backfill")
+
+
+def shadow_unmigrated_parse_runs(conn: duckdb.DuckDBPyConnection) -> None:
+    """Give a read-only snapshot published before ``source`` existed the column.
+
+    A read-only file cannot be migrated, so the classified copy lives in the
+    connection's temp catalog, which name resolution searches before ``main``.
+    """
+    for table, tail in (("pdf_parse_runs", ""), ("parse_run_versions", ", retired_at")):
+        columns = {row[0] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ?", [table]).fetchall()}
+        if not columns or "source" in columns:
+            continue
+        exclude = "EXCLUDE (retired_at)" if tail else ""
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {table} AS "  # nosec B608
+            f"SELECT * {exclude}, CAST(NULL AS VARCHAR) AS source{tail} FROM main.{table}"
+        )
+        backfill_parse_run_sources(conn, table)
 
 
 _TERMINAL_STATUSES = ("success", "no_txs")
@@ -61,15 +130,14 @@ class ParseRunRepository:
         if not _in_transaction:
             self.conn.execute("BEGIN TRANSACTION")
         try:
+            source = parse_run_source(parser_version, engines_attempted)
             # Bind the run to the source family's actual rowset, independently
             # of whether parsed_at came from a transaction-start clock.
-            # A one-row relation keeps source classification centralized.
             rowset_created_at = self.conn.execute(
-                f"""SELECT MAX(t.created_at) FROM transactions t,
-                    (SELECT ? AS parser_version, ? AS engines_attempted) parse_run
-                    WHERE t.doc_id = ? AND t.ingestion_generation = ?
-                      AND t.artifact_sha256 = ? AND t.source = {_HOUSE_PARSE_SOURCE}""",
-                [parser_version, engines_attempted, doc_id, ingestion_generation, artifact_sha256],
+                """SELECT MAX(created_at) FROM transactions
+                    WHERE doc_id = ? AND ingestion_generation = ?
+                      AND artifact_sha256 = ? AND source = ?""",
+                [doc_id, ingestion_generation, artifact_sha256, source],
             ).fetchone()[0]
             # A failed reparse must not erase the last terminal provenance for
             # the same immutable artifact and generation.  The transaction
@@ -140,8 +208,9 @@ class ParseRunRepository:
                 INSERT INTO pdf_parse_runs (
                     doc_id, year, parser_version, status, engines_attempted,
                     raw_row_count, transaction_count, error_message,
-                    artifact_sha256, ingestion_generation, parsed_at, rowset_created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    artifact_sha256, ingestion_generation, parsed_at, rowset_created_at,
+                    source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 [
                     doc_id,
@@ -154,8 +223,9 @@ class ParseRunRepository:
                     error_message,
                     artifact_sha256,
                     ingestion_generation,
-                    datetime.now(),
+                    datetime.now(timezone.utc),
                     rowset_created_at,
+                    source,
                 ],
             )
             if not _in_transaction:

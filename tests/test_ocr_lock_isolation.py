@@ -201,10 +201,11 @@ def test_local_watchdog_publishes_db_free_uncertainty_and_escalates(scope, monke
         worker_patch.setattr(workers.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="", stderr="", returncode=0))
         bundle_path = workers.extract_document(claimed, str(root / "pipeline"))
     result = workers.load_result(bundle_path)
-    assert result.outcome == ExtractionOutcome.BLOCKED
+    # A parser failure is not permanent: needs_review escalates to the API lanes.
+    assert result.outcome == ExtractionOutcome.NEEDS_REVIEW
+    assert result.evidence["failure_kind"] == "parse_error"
     assert result.rows == []
     assert result.evidence["artifact_verified"] is True
-    assert result.evidence["failure"]["type"] == "ParserCascadeError"
     assert "parse budget 0.02s exceeded" in result.evidence["failure"]["message"]
     assert signal.getsignal(signal.SIGALRM) == prior_handler
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
@@ -313,7 +314,7 @@ def test_invalid_working_scope_cannot_replace_valid_zero_scope_publication(tmp_p
 
 
 def test_cron_module_entrypoint_runs_actual_spawn_worker_without_api(tmp_path):
-    from tests.test_glm_stage import make_pdf
+    from tests.test_glm import make_pdf
 
     root = Path(__file__).resolve().parents[1]
     data = tmp_path / "data"
@@ -338,7 +339,7 @@ def test_cron_module_entrypoint_runs_actual_spawn_worker_without_api(tmp_path):
     assert summary["work"]["by_state"] == {"needs_review": 1}
     bundle = workers.load_result(next((data / "pipeline" / "results").glob("*.json")))
     assert bundle.work.lane == ExtractionLane.LOCAL
-    assert bundle.evidence["failure"]["type"] == "ParserCascadeError"
+    assert bundle.evidence["failure_kind"] == "parse_error"
     assert "skipped via PTR_SKIP_DOCS" in bundle.evidence["failure"]["message"]
 
 

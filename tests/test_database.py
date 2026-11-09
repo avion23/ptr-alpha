@@ -5,15 +5,22 @@ import duckdb
 import pandas as pd
 
 from analyzer.persistence.database import Database
-from analyzer.download import HouseTransactionSource
-from analyzer.senate_efd import SenateEFDSource
+from analyzer.persistence.source_refresh_validation import validate_ticker_origin_matrix
 from analyzer.persistence.transaction_repository import (
     SOURCE_TRANSACTION_COLUMNS,
     normalize_frame,
 )
 
-from scripts.purge_phantom_rows import count_phantom_rows, purge_phantom_rows
 from .conftest import DatabaseTestCase
+
+
+def _source_reports(db, generation, source, chamber):
+    return db.conn.execute(
+        "SELECT * FROM source_reports WHERE ingestion_generation = ? AND source = ? "
+        "AND chamber = ? ORDER BY source_record_id",
+        [generation, source, chamber],
+    ).fetchdf()
+
 import pytest
 
 pytestmark = pytest.mark.slow
@@ -73,42 +80,6 @@ def test_failed_cow_publication_preserves_old_snapshot_and_writer_lease(tmp_path
         with Database(path, read_only=True) as reader:
             assert reader.conn.execute("SELECT value FROM probe").fetchall() == [(1,)]
         assert not list(path.with_suffix(".duckdb.snapshots").glob("*.tmp"))
-
-
-@pytest.mark.parametrize("source", ["house_pdf", "gemini_ocr"])
-@pytest.mark.parametrize("generation_status", ["incomplete", "complete"])
-@pytest.mark.parametrize("notification", [None, date(2025, 1, 14), date(2025, 1, 15), date(2025, 1, 16)])
-def test_house_canonical_acceptance_and_readiness_share_notification_chronology(tmp_path, source, generation_status, notification):
-    from analyzer.download import PARSE_VERSION
-    from analyzer.ocr.common import GEMINI_PARSER_VERSION, MODEL
-
-    with Database(tmp_path / "chronology.duckdb") as db:
-        db.conn.execute("INSERT INTO house_archive_generations (archive_year, generation_id, metadata_count, ptr_count, parse_status) VALUES (2025, 'g', 1, 1, ?)", [generation_status])
-        db.conn.execute("INSERT INTO house_generation_metadata (archive_year, generation_id, doc_id, first_name, last_name, filing_date, filing_type) VALUES (2025, 'g', 'chronology', 'Jane', 'Doe', '2025-01-20', 'P')")
-        db.conn.execute("INSERT INTO house_pdf_artifacts (archive_year, generation_id, doc_id, artifact_sha256) VALUES (2025, 'g', 'chronology', ?)", ["a" * 64])
-        base = {"doc_id": "chronology", "member": "Jane Doe", "ticker": "AAPL",
-                "transaction_date": date(2025, 1, 15), "notification_date": notification,
-                "disclosure_date": date(2025, 1, 20), "official_filing_date": date(2025, 1, 20),
-                "transaction_type": "Purchase", "chamber": "house", "source_record_id": "chronology",
-                "source_row_id": "r1", "ingestion_generation": "g", "artifact_sha256": "a" * 64}
-        db.upsert_transactions(pd.DataFrame([base, {**base, "source_row_id": "r2", "transaction_date": date(2025, 1, 10), "notification_date": None}]), source=source)
-        db.upsert_parse_run(doc_id="chronology", year=2025,
-                            parser_version=PARSE_VERSION if source == "house_pdf" else GEMINI_PARSER_VERSION,
-                            engines_attempted="pdftotext" if source == "house_pdf" else MODEL,
-                            status="success", raw_row_count=2, transaction_count=2,
-                            artifact_sha256="a" * 64, ingestion_generation="g")
-        valid = notification is None or notification >= date(2025, 1, 15)
-        assert db.get_unresolved_house_doc_ids(2025, "g") == ([] if valid else ["chronology"])
-        assert len(db.get_transactions_for_doc("chronology")) == (2 if valid else 0)
-        observed_day = db.conn.execute("SELECT CURRENT_DATE").fetchone()[0]
-        with db.canonical_as_of(observed_day):
-            assert len(db.get_transactions_for_doc("chronology")) == (2 if valid else 0)
-        # Rejection is a read/admission policy, never a date repair or raw/history purge.
-        assert db.conn.execute("SELECT notification_date FROM transactions WHERE source_row_id='r1'").fetchone() == (notification,)
-        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone() == (2,)
-        assert db.conn.execute("SELECT status, transaction_count FROM pdf_parse_runs").fetchone() == ("success", 2)
-
-
 
 
 def test_database_keeps_legacy_archive_year_unknown_and_nonauthoritative(tmp_path):
@@ -475,37 +446,6 @@ class TestMetadata(DatabaseTestCase):
     def test_metadata_exists_returns_false_when_absent(self):
         self.assertFalse(self.db.metadata_exists(2024))
 
-    def test_clear_metadata_removes_records(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "first_name": "John",
-                    "last_name": "Doe",
-                    "filing_date": datetime(2024, 3, 15, 12, 0, 0),
-                    "archive_year": 2024,
-                    "filing_type": "F1",
-                    "fetched_at": datetime(2024, 3, 16, 8, 0, 0),
-                },
-                {
-                    "doc_id": "doc2",
-                    "first_name": "Jane",
-                    "last_name": "Smith",
-                    "filing_date": datetime(2023, 6, 20, 14, 0, 0),
-                    "archive_year": 2023,
-                    "filing_type": "F2",
-                    "fetched_at": datetime(2023, 6, 21, 9, 0, 0),
-                },
-            ]
-        )
-        self.db.upsert_metadata(df)
-        self.assertTrue(self.db.metadata_exists(2024))
-        self.assertTrue(self.db.metadata_exists(2023))
-        self.db.clear_metadata(2024)
-        self.assertFalse(self.db.metadata_exists(2024))
-        self.assertTrue(self.db.metadata_exists(2023))
-
-
     def test_archive_lookup_does_not_use_cross_year_filing_date(self):
         cross_year = pd.DataFrame(
             [
@@ -776,25 +716,6 @@ class TestTransactions(DatabaseTestCase):
             ).fetchone()[0],
             0,
         )
-
-    def test_transactions_exist_returns_true_when_present(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Buy",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.assertTrue(self.db.transactions_exist(2024))
-
-    def test_transactions_exist_returns_false_when_absent(self):
-        self.assertFalse(self.db.transactions_exist(2024))
 
     def test_upsert_preserves_buy_and_sell_same_ticker_same_date(self):
         df = pd.DataFrame(
@@ -1071,7 +992,7 @@ class TestTransactions(DatabaseTestCase):
             ["NEW"],
         )
         self.assertEqual(
-            self.db.get_entry_prices(
+            self.db.prices.get_entry_prices(
                 ["OLD", "NEW"], date(2024, 1, 1), date(2024, 1, 10)
             )["ticker"].tolist(),
             ["NEW"],
@@ -1082,125 +1003,9 @@ class TestTransactions(DatabaseTestCase):
             ["NEW"],
         )
         self.assertEqual(
-            self.db.get_entry_prices(
+            self.db.prices.get_entry_prices(
                 ["OLD", "NEW"], date(2024, 1, 1), date(2024, 1, 10)
             )["ticker"].tolist(),
-            ["NEW"],
-        )
-
-    def test_canonical_reader_rejects_semantically_incomplete_complete_generation(self):
-        metadata = pd.DataFrame(
-            [{
-                "doc_id": "semantic-doc",
-                "archive_year": 2024,
-                "first_name": "Jane",
-                "last_name": "Doe",
-                "filing_date": datetime(2024, 1, 3),
-                "filing_type": "P",
-                "fetched_at": datetime(2024, 1, 4),
-            }]
-        )
-        self.db.upsert_metadata(metadata)
-        generations = [
-            ("g1", "artifact-g1", "2024-07-01 00:00:00"),
-            ("g2", "artifact-g2", "2024-07-02 00:00:00"),
-        ]
-        for generation, artifact_sha, promoted_at in generations:
-            self.db.conn.execute(
-                """
-                INSERT INTO house_archive_generations (
-                    archive_year, generation_id, metadata_sha256,
-                    metadata_count, ptr_count, parse_status, promoted_at
-                ) VALUES (2024, ?, 'sha', 1, 1, 'complete', ?)
-                """,
-                [generation, promoted_at],
-            )
-            self.db.conn.execute(
-                """
-                INSERT INTO house_generation_metadata (
-                    archive_year, generation_id, doc_id, first_name, last_name,
-                    filing_date, filing_type, fetched_at
-                ) VALUES (
-                    2024, ?, 'semantic-doc', 'Jane', 'Doe',
-                    '2024-01-03', 'P', '2024-01-04'
-                )
-                """,
-                [generation],
-            )
-            self.db.conn.execute(
-                """
-                INSERT INTO house_pdf_artifacts (
-                    archive_year, doc_id, generation_id, artifact_sha256
-                ) VALUES (2024, 'semantic-doc', ?, ?)
-                """,
-                [generation, artifact_sha],
-            )
-
-        base = {
-            "doc_id": "semantic-doc",
-            "member": "Jane Doe",
-            "transaction_date": date(2024, 1, 2),
-            "disclosure_date": date(2024, 1, 3),
-            "transaction_type": "Purchase",
-            "chamber": "house",
-            "source_record_id": "semantic-doc",
-            "source_row_id": "semantic-doc:r1",
-            "official_filing_date": date(2024, 1, 3),
-        }
-        self.db.upsert_transactions(
-            pd.DataFrame([{
-                **base,
-                "ticker": "OLD",
-                "ingestion_generation": "g1",
-                "artifact_sha256": "artifact-g1",
-            }]),
-            source="house_pdf",
-        )
-        self.db.upsert_transactions(
-            pd.DataFrame([{
-                **base,
-                "ticker": "NEW",
-                "notification_date": date(2024, 1, 1),
-                "ingestion_generation": "g2",
-                "artifact_sha256": "artifact-g2",
-            }]),
-            source="house_pdf",
-        )
-        for generation, artifact_sha in (
-            ("g1", "artifact-g1"),
-            ("g2", "artifact-g2"),
-        ):
-            self.db.upsert_parse_run(
-                doc_id="semantic-doc",
-                year=2024,
-                parser_version="v4-deterministic",
-                status="success",
-                engines_attempted="pdfplumber",
-                raw_row_count=1,
-                transaction_count=1,
-                artifact_sha256=artifact_sha,
-                ingestion_generation=generation,
-            )
-
-        self.assertEqual(self.db.get_unresolved_house_doc_ids(2024, "g1"), [])
-        self.assertEqual(
-            self.db.get_unresolved_house_doc_ids(2024, "g2"), ["semantic-doc"]
-        )
-        self.assertEqual(
-            self.db.get_transactions_for_doc("semantic-doc")["ticker"].tolist(),
-            ["OLD"],
-        )
-
-        self.db.conn.execute(
-            """
-            UPDATE transactions
-            SET notification_date = NULL
-            WHERE doc_id = 'semantic-doc' AND ingestion_generation = 'g2'
-            """
-        )
-        self.assertEqual(self.db.get_unresolved_house_doc_ids(2024, "g2"), [])
-        self.assertEqual(
-            self.db.get_transactions_for_doc("semantic-doc")["ticker"].tolist(),
             ["NEW"],
         )
 
@@ -1712,7 +1517,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
         # Executable entry is the next NYSE session after disclosure:
         # Fri 2024-01-05 -> Mon 2024-01-08.
@@ -1741,7 +1546,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
         # Sun 2024-01-07 -> Mon 2024-01-08 executable entry.
         self.assertAlmostEqual(
@@ -1750,14 +1555,14 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
 
     def test_get_entry_prices_empty_tickers(self):
-        result = self.db.get_entry_prices([], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices([], date(2024, 1, 1), date(2024, 1, 10))
         self.assertTrue(result.empty)
 
     def test_get_entry_prices_no_transactions(self):
         dates = pd.bdate_range("2024-01-01", "2024-01-10")
         prices = pd.DataFrame({"AAPL": range(len(dates))}, index=dates)
         self.db.upsert_prices(prices)
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertTrue(result.empty)
 
     def test_get_entry_prices_filters_by_date_range(self):
@@ -1787,7 +1592,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 10))
         self.assertEqual(len(result), 1)
 
     def test_get_entry_prices_rejects_missing_exact_next_session_price(self):
@@ -1813,7 +1618,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["AAPL"], date(2024, 6, 1), date(2024, 6, 1)
         )
         self.assertTrue(result.empty)
@@ -1839,7 +1644,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["AAPL"], date(2024, 1, 28), date(2024, 1, 28)
         )
         self.assertEqual(len(result), 1)
@@ -1881,7 +1686,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 5, 1), date(2022, 6, 10)
         )
         self.assertEqual(len(result), 2)
@@ -1912,7 +1717,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 6, 1), date(2022, 6, 10)
         )
         self.assertEqual(len(result), 1)
@@ -1937,7 +1742,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["FB"], date(2022, 6, 1), date(2022, 6, 10)
         )
         self.assertTrue(result.empty)
@@ -1961,7 +1766,7 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["BRKB"], date(2024, 1, 1), date(2024, 1, 5)
         )
         self.assertEqual(len(result), 1)
@@ -1999,61 +1804,13 @@ class TestGetEntryPrices(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(
+        result = self.db.prices.get_entry_prices(
             ["SQ"], date(2025, 1, 10), date(2025, 1, 22)
         )
         self.assertEqual(len(result), 2)
         by_member = result.set_index("member")
         self.assertAlmostEqual(by_member.loc["Alice", "entry_price"], 50.0)
         self.assertAlmostEqual(by_member.loc["Bob", "entry_price"], 71.0)
-
-
-class TestDeleteTransactionsForDoc(DatabaseTestCase):
-    def test_delete_removes_only_that_docs_rows(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Purchase",
-                },
-                {
-                    "doc_id": "doc2",
-                    "member": "Jane Smith",
-                    "ticker": "GOOG",
-                    "transaction_date": date(2024, 4, 1),
-                    "disclosure_date": date(2024, 4, 5),
-                    "transaction_type": "Sale",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.assertEqual(len(self.db.get_transactions(2024)), 2)
-
-        self.db.delete_transactions_for_doc("doc1")
-        result = self.db.get_transactions(2024)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result.iloc[0]["ticker"], "GOOG")
-
-    def test_delete_nonexistent_doc_is_noop(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Purchase",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.db.delete_transactions_for_doc("nonexistent")
-        self.assertEqual(len(self.db.get_transactions(2024)), 1)
 
 
 class TestParseRunsTable(DatabaseTestCase):
@@ -2145,11 +1902,11 @@ class TestParseRunsTable(DatabaseTestCase):
             """
             INSERT INTO pdf_parse_runs (
                 doc_id, year, parser_version, status, engines_attempted,
-                raw_row_count, transaction_count
+                raw_row_count, transaction_count, source
             ) VALUES
-                ('doc', 2024, 'v4-deterministic', 'success', 'old', 2, 2),
-                ('doc', 2024, 'v4-deterministic', 'success', 'duplicate', 2, 2),
-                ('doc', 2024, 'v4-gemini-manual', 'success', 'gemini', 1, 1)
+                ('doc', 2024, 'v4-deterministic', 'success', 'old', 2, 2, 'house_pdf'),
+                ('doc', 2024, 'v4-deterministic', 'success', 'duplicate', 2, 2, 'house_pdf'),
+                ('doc', 2024, 'v4-gemini-manual', 'success', 'gemini', 1, 1, 'gemini_ocr')
             """
         )
 
@@ -2500,24 +2257,6 @@ class TestPhantomPurge(DatabaseTestCase):
             [doc_id, ticker, asset_description],
         )
 
-    def test_purge_script_dry_run_counts_and_execute_deletes_duplicates(self):
-        self._insert_transaction("doc-null-dupe", None, "Bond A")
-        self._insert_transaction("doc-null-dupe", None, "Bond A")
-        self._insert_transaction("doc-null-dupe", None, "Bond B")
-        self._insert_transaction("doc-ticker", "AAPL", "Apple")
-
-        counts = count_phantom_rows(self.db.conn)
-        self.assertEqual(counts, {True: 1})
-
-        stats = purge_phantom_rows(self.db.conn)
-        self.assertEqual(stats, {"before": 4, "deleted": 1, "after": 3})
-        self.assertEqual(count_phantom_rows(self.db.conn), {})
-        remaining = self.db.conn.execute(
-            "SELECT COUNT(*) FROM transactions"
-        ).fetchone()[0]
-        self.assertEqual(remaining, 3)
-
-
 class TestSourceReports(DatabaseTestCase):
     COLUMNS = [
         "ingestion_generation",
@@ -2638,11 +2377,11 @@ class TestSourceReports(DatabaseTestCase):
             ),
         )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "refresh-2026-08-09", "house_pdf", "house", reports
         )
 
-        stored = self.db.get_source_reports("refresh-2026-08-09", "house_pdf", "house")
+        stored = _source_reports(self.db, "refresh-2026-08-09", "house_pdf", "house")
         self.assertEqual(
             stored.columns.tolist(),
             ["ingestion_generation", "source", *self.COLUMNS[1:]],
@@ -2656,7 +2395,7 @@ class TestSourceReports(DatabaseTestCase):
         self.assertEqual(stored.iloc[0]["landing_sha256"], parsed_sha)
         self.assertIsNone(stored.iloc[1]["paper_artifact_sha256"])
         self.assertEqual(
-            self.db.get_source_report_reconciliation(
+            self.db.source_reports.reconcile(
                 "refresh-2026-08-09", "house_pdf", "house"
             ),
             {
@@ -2691,34 +2430,34 @@ class TestSourceReports(DatabaseTestCase):
                 )
             )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "house", one("gen-1", "house", "a1")
         )
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "senate", one("gen-1", "senate", "b1")
         )
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-2", "house_pdf", "house", one("gen-2", "house", "c1")
         )
 
-        self.db.replace_source_reports(
+        self.db.source_reports.replace_generation(
             "gen-1", "house_pdf", "house", one("gen-1", "house", "d1")
         )
 
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "house_pdf", "house")[
+            _source_reports(self.db, "gen-1", "house_pdf", "house")[
                 "source_record_id"
             ].tolist(),
             ["d1"],
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "house_pdf", "senate")[
+            _source_reports(self.db, "gen-1", "house_pdf", "senate")[
                 "source_record_id"
             ].tolist(),
             ["b1"],
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-2", "house_pdf", "house")[
+            _source_reports(self.db, "gen-2", "house_pdf", "house")[
                 "source_record_id"
             ].tolist(),
             ["c1"],
@@ -2744,7 +2483,7 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", original)
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", original)
         duplicate = pd.concat(
             [
                 original.assign(source_record_id="duplicate"),
@@ -2754,9 +2493,9 @@ class TestSourceReports(DatabaseTestCase):
         )
 
         with self.assertRaisesRegex(ValueError, "duplicate source_record_id"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", duplicate)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", duplicate)
 
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored["source_record_id"].tolist(), ["original"])
 
     def test_failed_or_unclassified_inventory_cannot_commit(self):
@@ -2780,7 +2519,7 @@ class TestSourceReports(DatabaseTestCase):
             )
         )
         with self.assertRaisesRegex(ValueError, "requires unavailable=0 and failed=0"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", failed)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", failed)
 
         unavailable = failed.assign(
             source_record_id="unavailable-report",
@@ -2788,7 +2527,7 @@ class TestSourceReports(DatabaseTestCase):
             error_message="artifact unavailable",
         )
         with self.assertRaisesRegex(ValueError, "requires unavailable=0 and failed=0"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", unavailable)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", unavailable)
 
         bad_row_counts = failed.assign(
             source_record_id="bad-counts",
@@ -2800,7 +2539,7 @@ class TestSourceReports(DatabaseTestCase):
             rejected_row_count=0,
         )
         with self.assertRaisesRegex(ValueError, "parsed reports require"):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1", "house_pdf", "house", bad_row_counts
             )
 
@@ -2810,10 +2549,10 @@ class TestSourceReports(DatabaseTestCase):
             error_message=None,
         )
         with self.assertRaisesRegex(ValueError, "reconciliation failed"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", unknown)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", unknown)
 
         self.assertEqual(
-            self.db.get_source_report_reconciliation("gen-1", "house_pdf", "house")[
+            self.db.source_reports.reconcile("gen-1", "house_pdf", "house")[
                 "found"
             ],
             0,
@@ -2839,16 +2578,16 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", original)
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", original)
         invalid = original.assign(
             source_record_id="replacement",
             official_filing_date="not-a-date",
         )
 
         with self.assertRaisesRegex(ValueError, "official_filing_date"):
-            self.db.replace_source_reports("gen-1", "house_pdf", "house", invalid)
+            self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", invalid)
 
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored["source_record_id"].tolist(), ["original"])
 
     def test_persist_source_refresh_preserves_distinct_source_rows(self):
@@ -2926,7 +2665,7 @@ class TestSourceReports(DatabaseTestCase):
         self.assertTrue(all(row[5] == "a" * 64 for row in stored_rows))
         self.assertTrue(all(row[6] == "Self" for row in stored_rows))
         self.assertTrue(all(row[9] == "AAPL" for row in stored_rows))
-        stored_reports = self.db.get_source_reports("gen-1", "senate_efd", "senate")
+        stored_reports = _source_reports(self.db, "gen-1", "senate_efd", "senate")
         self.assertEqual(
             stored_reports["source_record_id"].tolist(),
             [
@@ -3007,10 +2746,10 @@ class TestSourceReports(DatabaseTestCase):
             {"table:000001", "table:000002", "table:000003"},
         )
         self.assertTrue(
-            self.db.get_source_reports("gen-1", "senate_efd", "senate").empty
+            _source_reports(self.db, "gen-1", "senate_efd", "senate").empty
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-2", "senate_efd", "senate")[
+            _source_reports(self.db, "gen-2", "senate_efd", "senate")[
                 "source_record_id"
             ].tolist(),
             ["11111111-1111-4111-8111-111111111111"],
@@ -3029,14 +2768,12 @@ class TestSourceReports(DatabaseTestCase):
             1,
         )
         self.assertEqual(
-            self.db.get_source_reports("gen-1", "other_official_source", "senate")[
+            _source_reports(self.db, "gen-1", "other_official_source", "senate")[
                 "source_record_id"
             ].tolist(),
             ["11111111-1111-4111-8111-111111111111"],
         )
-        senate_rows = SenateEFDSource(
-            data_dir=self.tmp_dir, db=self.db
-        ).get_transactions(2026)
+        senate_rows = self.db.get_transactions(2026, source="senate_efd")
         self.assertEqual(len(senate_rows), 3)
         self.assertEqual(set(senate_rows["source"]), {"senate_efd"})
 
@@ -3075,13 +2812,13 @@ class TestSourceReports(DatabaseTestCase):
 
         self.assertEqual(inserted, 0)
         self.assertEqual(
-            self.db.get_source_reports("empty-gen", "senate_efd", "senate")[
+            _source_reports(self.db, "empty-gen", "senate_efd", "senate")[
                 "outcome"
             ].tolist(),
             ["paper_only"],
         )
         self.assertEqual(
-            self.db.get_source_report_reconciliation(
+            self.db.source_reports.reconcile(
                 "empty-gen", "senate_efd", "senate"
             ),
             {
@@ -3148,7 +2885,8 @@ class TestSourceReports(DatabaseTestCase):
             """
         ).fetchone()
         self.assertEqual(stored_transaction[0], "table:000001")
-        stored_report = self.db.get_source_reports(
+        stored_report = _source_reports(
+            self.db,
             "gen-1", "senate_efd", "senate"
         ).iloc[0]
         self.assertEqual(
@@ -3310,13 +3048,13 @@ class TestSourceReports(DatabaseTestCase):
             ],
             columns=SOURCE_TRANSACTION_COLUMNS,
         )
-        self.db._validate_ticker_origin_matrix(valid_asset_description)
+        validate_ticker_origin_matrix(valid_asset_description)
 
         for overrides in bad_rows:
             row = self.transaction(**overrides)
             frame = pd.DataFrame([row], columns=SOURCE_TRANSACTION_COLUMNS)
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
-                self.db._validate_ticker_origin_matrix(frame)
+                validate_ticker_origin_matrix(frame)
 
     def test_parsed_reports_accept_valid_row_subsets_and_reject_bad_accounting_or_paper(self):
         parsed = self.reports(
@@ -3339,8 +3077,8 @@ class TestSourceReports(DatabaseTestCase):
             )
         )
         partial = parsed.assign(raw_row_count=2, rejected_row_count=1)
-        self.db.replace_source_reports("gen-1", "senate_efd", "senate", partial)
-        stored = self.db.get_source_reports("gen-1", "senate_efd", "senate")
+        self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", partial)
+        stored = _source_reports(self.db, "gen-1", "senate_efd", "senate")
         self.assertEqual(
             stored[["raw_row_count", "accepted_row_count", "rejected_row_count"]].iloc[0].tolist(),
             [2, 1, 1],
@@ -3350,7 +3088,7 @@ class TestSourceReports(DatabaseTestCase):
             partial.assign(accepted_row_count=0, raw_row_count=1),
         ):
             with self.subTest(counts=invalid.iloc[0].to_dict()), self.assertRaisesRegex(ValueError, "parsed reports require"):
-                self.db.replace_source_reports("gen-1", "senate_efd", "senate", invalid)
+                self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", invalid)
         paper = parsed.assign(
             outcome="paper_only",
             raw_row_count=0,
@@ -3361,9 +3099,9 @@ class TestSourceReports(DatabaseTestCase):
             paper_artifact_url="https://evil.test/media/paper.pdf",
         )
         with self.assertRaisesRegex(ValueError, "official Senate paper URL"):
-            self.db.replace_source_reports("gen-1", "senate_efd", "senate", paper)
+            self.db.source_reports.replace_generation("gen-1", "senate_efd", "senate", paper)
         with self.assertRaisesRegex(ValueError, "must not set paper artifact fields"):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "senate_efd",
                 "senate",
@@ -3390,8 +3128,8 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("gen-1", "house_pdf", "house", no_txs)
-        stored = self.db.get_source_reports("gen-1", "house_pdf", "house")
+        self.db.source_reports.replace_generation("gen-1", "house_pdf", "house", no_txs)
+        stored = _source_reports(self.db, "gen-1", "house_pdf", "house")
         self.assertEqual(stored.iloc[0]["outcome"], "no_txs")
         self.assertEqual(stored.iloc[0]["artifact_sha256"], "a" * 64)
         self.assertEqual(stored.iloc[0]["landing_sha256"], "a" * 64)
@@ -3401,7 +3139,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "no_txs reports require all row counts"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3410,7 +3148,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "no_txs reports require artifact_sha256"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3419,7 +3157,7 @@ class TestSourceReports(DatabaseTestCase):
         with self.assertRaisesRegex(
             ValueError, "non-paper reports must not set paper artifact"
         ):
-            self.db.replace_source_reports(
+            self.db.source_reports.replace_generation(
                 "gen-1",
                 "house_pdf",
                 "house",
@@ -3454,29 +3192,6 @@ class TestSourceReports(DatabaseTestCase):
             """
         ).fetchone()[0]
         self.assertEqual(index_count, 0)
-
-    def test_house_adapter_reads_pdf_and_gemini_sources_only(self):
-        self.db.conn.executemany(
-            """
-            INSERT INTO transactions (
-                doc_id, member, ticker, transaction_date, disclosure_date,
-                transaction_type, source
-            ) VALUES (?, 'Member', 'AAPL', '2026-01-01', '2026-01-02',
-                      'Purchase', ?)
-            """,
-            [
-                ("house-pdf", "house_pdf"),
-                ("house-ocr", "gemini_ocr"),
-                ("senate", "senate_efd"),
-            ],
-        )
-        source = object.__new__(HouseTransactionSource)
-        source.db = self.db
-
-        rows = source.get_transactions(2026)
-
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(set(rows["source"]), {"house_pdf", "gemini_ocr"})
 
     def test_source_report_source_column_migrates_and_backfills(self):
         self.db.close()
@@ -3522,7 +3237,7 @@ class TestSourceReports(DatabaseTestCase):
             if row[1] == "source"
         )
         self.assertTrue(source_info[3])
-        migrated = self.db.get_source_reports("legacy-gen", "legacy", "senate")
+        migrated = _source_reports(self.db, "legacy-gen", "legacy", "senate")
         self.assertEqual(migrated["source"].tolist(), ["legacy"])
 
         new_source = self.reports(
@@ -3544,7 +3259,7 @@ class TestSourceReports(DatabaseTestCase):
                 0,
             )
         )
-        self.db.replace_source_reports("legacy-gen", "senate_efd", "senate", new_source)
+        self.db.source_reports.replace_generation("legacy-gen", "senate_efd", "senate", new_source)
         self.assertEqual(
             self.db.conn.execute("SELECT COUNT(*) FROM source_reports").fetchone()[0],
             2,

@@ -5,7 +5,6 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,9 +34,13 @@ _HEALTH_WINDOW_DAYS = 90
 
 app = typer.Typer(help="Congressional PTR disclosure analyzer", no_args_is_help=True)
 logger = logging.getLogger(__name__)
-_CURRENT_YEAR = date.today().year
 _HOUSE_PTR_FIRST_ARCHIVE_YEAR = 2015
 _HOUSE_LEGACY_FIRST_ARCHIVE_YEAR = 2008
+
+
+def _today(ctx: typer.Context) -> date:
+    """The day this invocation started; sampled once by the main callback."""
+    return ctx.meta["today"]
 
 
 def _cli_exit(exit_code=0, message=None):
@@ -104,7 +107,6 @@ def get_context(ctx, data_dir=None, read_only=False):
     return ctx.obj
 
 
-
 @app.callback()
 def main_callback(
     ctx: typer.Context,
@@ -118,95 +120,7 @@ def main_callback(
         os.environ["PTR_SKIP_DOCLING"] = "1"
         ctx.call_on_close(lambda: os.environ.pop("PTR_SKIP_DOCLING", None))
     setup_logging(verbose)
-
-
-
-def end_to_end_freshness(app_ctx: AppContext, data_dir: str) -> list[FreshnessCheck]:
-    """End-product freshness for the operator's monitoring command.
-
-    Never raises: on an unusable context it returns one FAILED row so a
-    broken monitor surfaces as data instead of a traceback. Module-level so
-    tests can patch it independently of get_context.
-    """
-    try:
-        conn = app_ctx.transaction_source.db.conn
-    except Exception as exc:
-        return [
-            FreshnessCheck.unknown(
-                "end_to_end", f"unavailable: {type(exc).__name__}: {exc}"
-            )
-        ]
-    return monitoring_checks(conn)
-
-
-def _print_end_to_end_freshness(freshness: list[FreshnessCheck]) -> None:
-    print("end-to-end freshness (canonical end products; strict via --strict-freshness):")
-    for check in freshness:
-        print(f"  [{check.mark}] {check.name}: {check.detail}")
-
-
-@app.command()
-def health(
-    ctx: typer.Context,
-    as_of: str | None = typer.Option(
-        None, help="Coverage cutoff date (YYYY-MM-DD; defaults to today)"
-    ),
-    window_days: int = typer.Option(
-        _HEALTH_WINDOW_DAYS,
-        "--window-days",
-        help="Candidate-window length used by the coverage metric",
-    ),
-    strict_freshness: bool = typer.Option(
-        False,
-        "--strict-freshness",
-        help="Fail (exit 1) when canonical end products (prices/dividends/"
-        "house-ingestion) are stale or unknown, not just "
-        "when a chamber is out of window",
-    ),
-    data_dir: str = typer.Option("data", help="Data directory"),
-):
-    """Report House/Senate candidate-window coverage for monitoring.
-
-    This command does not change or authorize BUY signals. A nonzero exit means
-    at least one chamber is missing or has no disclosure inside the requested
-    window, which should trigger a refresh/investigation in operations.
-    End-product freshness is always printed; pass --strict-freshness to make
-    its failures part of the exit code (the daily doctor cron is strict by
-    default).
-    """
-    if window_days < 1:
-        _cli_exit(1, "Error: --window-days must be greater than zero")
-    cutoff = _parse_cli_date(
-        as_of or None, "Error: --as-of must use YYYY-MM-DD", date.today()
-    )
-
-    app_ctx = get_context(ctx, data_dir, read_only=True)
-    try:
-        metrics = source_freshness_metrics(
-            app_ctx.transaction_source,
-            pd.Timestamp(cutoff),
-            window_days,
-        )
-    except Exception as exc:
-        _cli_exit(
-            1,
-            f"Error: source freshness metric failed: {type(exc).__name__}: {exc}",
-        )
-
-    print(metrics.to_string(index=False))
-    freshness = end_to_end_freshness(app_ctx, data_dir)
-    _print_end_to_end_freshness(freshness)
-    freshness_failed = any(not check.ok for check in freshness)
-    if freshness_failed:
-        print(
-            "WARNING: canonical end-product freshness is stale or unknown; "
-            "run scripts/doctor.py for the full audit.",
-            file=sys.stderr,
-        )
-    coverage_healthy = bool((metrics["coverage_state"] == "in_window").all())
-    healthy = coverage_healthy and not (strict_freshness and freshness_failed)
-    _cli_exit(0 if healthy else 1)
-
+    ctx.meta["today"] = date.today()
 
 
 def _print_house_fetch_summary(summary) -> None:
@@ -224,7 +138,7 @@ def _print_house_fetch_summary(summary) -> None:
 @app.command()
 def fetch(
     ctx: typer.Context,
-    year: int = typer.Option(_CURRENT_YEAR, help="House archive year to process"),
+    year: int | None = typer.Option(None, help="House archive year to process (default: this year)"),
     data_dir: str = typer.Option("data", help="Data directory"),
     refresh_metadata: bool = typer.Option(
         False, "--refresh-metadata", help="Force refresh of metadata from House Clerk"
@@ -232,10 +146,12 @@ def fetch(
 ):
     """Download and reconcile House PDFs for one official archive."""
     app_ctx = get_context(ctx, data_dir, read_only=False)
+    current_year = _today(ctx).year
+    year = year or current_year
     try:
         summary = app_ctx.transaction_source.fetch_and_cache_pdfs(
             year,
-            refresh_metadata=refresh_metadata or year == date.today().year,
+            refresh_metadata=refresh_metadata or year == current_year,
         )
     except Exception as exc:
         logger.error("House archive %d fetch failed: %s", year, exc)
@@ -244,216 +160,11 @@ def fetch(
     _cli_exit(0)
 
 
-def _activate_house_generation(transaction_source, year: int) -> None:
-    """Verify all artifacts parsed and activate the latest generation.
-
-    Raises DataSourceError when no generation exists or artifacts remain
-    unresolved, leaving the generation incomplete and new rows hidden
-    from canonical reads.
-    """
-    generation_id = transaction_source.db.get_latest_house_generation(year)
-    if generation_id is None:
-        raise DataSourceError(
-            f"No acquired House generation exists for archive {year}"
-        )
-    unresolved = transaction_source.db.get_unresolved_house_doc_ids(
-        year, generation_id
-    )
-    if unresolved:
-        raise DataSourceError(
-            f"House archive {year} generation {generation_id} has "
-            f"{len(unresolved)} unresolved artifacts"
-        )
-    transaction_source.db.mark_house_generation_parse_complete(year, generation_id)
-
-
-@app.command()
-def parse(
-    ctx: typer.Context,
-    year: int = typer.Option(_CURRENT_YEAR, help="House archive year to process"),
-    data_dir: str = typer.Option("data", help="Data directory"),
-    use_gemini_ocr: bool = typer.Option(
-        False,
-        "--gemini-ocr",
-        help="Use Gemini LLM OCR for zero-row PDFs (slower, costs API quota)",
-    ),
-    force_full_reparse: bool = typer.Option(
-        False,
-        "--force-full-reparse",
-        help="Ignore deterministic parse fingerprints and reparse every cached PDF",
-    ),
-):
-    """Parse official acquired scope; API extraction requires --gemini-ocr."""
-    from analyzer.ocr.coordinator import run_pipeline
-
-    app_ctx = get_context(ctx, data_dir, read_only=False)
-    result = run_pipeline(app_ctx.settings.data.data_dir, [year],
-                          database=app_ctx.transaction_source.db,
-                          local_workers=app_ctx.transaction_source.parallel_workers,
-                          gemini_workers=int(use_gemini_ocr),
-                          refresh_recipe=force_full_reparse)
-    import json
-    print(json.dumps(result, default=str))
-    _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))
-
-
-@app.command()
-def pipeline(
-    data_dir: str = typer.Option("data", help="Data directory"),
-    year: list[int] | None = typer.Option(None, "--year", help="Official archive year; repeatable"),
-    doc_id: list[str] | None = typer.Option(None, "--doc-id", help="Official PTR document ID; repeatable"),
-    extract_doc_id: list[str] | None = typer.Option(  # noqa: B008
-        None, "--extract-doc-id", help="Restrict extraction and paid work; repeatable"
-    ),
-    status: bool = typer.Option(False, "--status", help="Read published work/status without starting workers"),
-    local_workers: int = typer.Option(3, min=0),
-    gemini_workers: int = typer.Option(0, min=0, help="Explicit billable Gemini slots; zero disables Gemini"),
-    glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
-    refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
-    replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored API/manual results of documents without canonical rows; no workers, no dispatch, one snapshot"),
-):
-    """Run the durable document coordinator, or inspect its published status."""
-    import json
-    from analyzer.ocr.coordinator import pipeline_status, run_pipeline
-
-    routed_scope = {"doc_ids": doc_id} if doc_id is not None else {}
-    if status:
-        if extract_doc_id is not None:
-            _cli_exit(1, "--extract-doc-id applies only when running the pipeline")
-        result = pipeline_status(data_dir, years=year, **routed_scope)
-    elif replay_stored:
-        if extract_doc_id is not None or gemini_workers or glm_workers or refresh_recipe:
-            _cli_exit(1, "--replay-stored takes no extraction options")
-        result = run_pipeline(data_dir, year, replay_only=True, **routed_scope)
-        print(json.dumps(result, default=str))
-        return
-    else:
-        if extract_doc_id is not None:
-            routed_scope["extract_doc_ids"] = extract_doc_id
-        result = run_pipeline(data_dir, year, local_workers=local_workers,
-                              gemini_workers=gemini_workers, glm_workers=glm_workers,
-                              refresh_recipe=refresh_recipe, **routed_scope)
-    print(json.dumps(result, default=str))
-    if not status:
-        _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))
-
-
-@app.command("fill-tickers")
-def fill_tickers(
-    manifest: Path = typer.Option(..., help="Write a new source-bound JSON fill manifest; never overwrite"),
-    sec_file: Path | None = typer.Option(None, help="Current SEC company_tickers.json (default: <data-dir>/ticker_cache/company_tickers.json)"),
-    data_dir: str = typer.Option("data", help="Database directory to fill and publish once"),
-    dry_run: bool = typer.Option(False, help="Write the manifest and report counts; apply and publish nothing"),
-):
-    """Fill missing canonical tickers by name against the current snapshot and SEC file."""
-    import json
-    from collections import Counter
-
-    from analyzer.persistence.ownership import resolve_read_path
-    from analyzer.ticker_fill_model import load_filler
-
-    if manifest.exists():
-        _cli_exit(1, f"Error: manifest already exists: {manifest}")
-    filler, provenance = load_filler(resolve_read_path(Path(data_dir) / "congress.duckdb"),
-                                sec_file or Path(data_dir) / "ticker_cache" / "company_tickers.json")
-    with _open_database(data_dir, False) as db:
-        with db.canonical_as_of(date.today()):
-            cursor = db.conn.execute("""
-                SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
-                       ingestion_generation, artifact_sha256, transaction_date,
-                       asset_description, raw_asset_description,
-                       instrument_type, ticker_candidate
-                FROM canonical_transactions
-                WHERE ticker IS NULL AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
-                ORDER BY id
-            """)
-            columns = [column[0] for column in cursor.description]
-            rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
-        fills = []
-        reasons = Counter()
-        for row in rows:
-            candidate = row.pop("ticker_candidate")
-            fill, reason = filler.fill(row["asset_description"] or "", row["transaction_date"],
-                                       row["instrument_type"] or "", candidate)
-            reasons[fill.method if fill else reason] += 1
-            if fill is None:
-                continue
-            fills.append({
-                **row,
-                "transaction_date": row["transaction_date"].isoformat() if row["transaction_date"] else None,
-                "ticker": fill.ticker,
-                "resolution_reason": fill.method,
-                "resolution_support": fill.support,
-            })
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        with manifest.open("x", encoding="utf-8") as output:
-            json.dump({"resolver": provenance, "fills": fills}, output, indent=2)
-            output.write("\n")
-        if dry_run:
-            print(json.dumps({"rows_considered": len(rows), "outcomes": reasons, "fills": len(fills),
-                              "manifest": str(manifest)}))
-            return
-        counts = db.apply_ticker_fills(manifest)
-        if counts["stale"] or counts["conflict"]:
-            print(json.dumps({"overlay": counts, "manifest": str(manifest)}))
-            _cli_exit(1, "Error: ticker fill batch rejected; source identity or existing fill differs")
-        snapshot = db.publish_snapshot()
-    print(json.dumps({"rows_considered": len(rows), "outcomes": reasons,
-                      "overlay": counts, "manifest": str(manifest), "snapshot": snapshot}))
-
-
-@app.command()
-def snapshot(
-    ctx: typer.Context,
-    data_dir: str = typer.Option("data", help="Data directory"),
-    output: str = typer.Option(
-        "data/price_snapshot.json", help="Output path for snapshot JSON"
-    ),
-):
-    """Create a frozen price snapshot manifest for reproducible backtests."""
-    app_ctx = get_context(ctx, data_dir, read_only=True)
-
-    db = app_ctx.transaction_source.db
-    tickers_result = db.conn.execute("SELECT DISTINCT ticker FROM prices").fetchall()
-    all_tickers = sorted(
-        {row[0] for row in tickers_result if row[0] and isinstance(row[0], str)}
-    )
-
-    if not all_tickers:
-        print("No price data found in database")
-        _cli_exit(1)
-
-    date_range = db.conn.execute("SELECT MIN(date), MAX(date) FROM prices").fetchone()
-    start_date = date_range[0]
-    end_date = date_range[1]
-
-    snap = create_snapshot(db, all_tickers, start_date, end_date)
-    save_snapshot(snap, output)
-
-    print(f"Snapshot created: {snap.snapshot_id}")
-    print(f"  Created at:     {snap.created_at}")
-    print(f"  Git SHA:        {(snap.git_sha or 'unknown')[:12]}")
-    print(f"  yfinance:       {snap.yfinance_version}")
-    print(f"  Python:         {snap.python_version}")
-    print(
-        f"  Tickers:        {snap.resolved_tickers}/{snap.requested_tickers} resolved"
-    )
-    if snap.unresolved_tickers:
-        print(f"  Unresolved:     {', '.join(snap.unresolved_tickers[:10])}")
-    print(f"  Price rows:     {snap.price_rows}")
-    print(f"  Date range:     {snap.first_date} to {snap.last_date}")
-    print(f"  Saved to:       {output}")
-    _cli_exit(0)
-
-
 @app.command()
 def refresh(
     ctx: typer.Context,
-    year: int = typer.Option(_CURRENT_YEAR, help="House archive year to refresh"),
+    year: int | None = typer.Option(None, help="House archive year to refresh (default: this year)"),
     data_dir: str = typer.Option("data", help="Data directory"),
-    use_gemini_ocr: bool = typer.Option(
-        False, "--gemini-ocr", help="Use Gemini LLM OCR for zero-row PDFs"
-    ),
     refresh_metadata: bool = typer.Option(
         False, "--refresh-metadata", help="Force refresh House Clerk metadata"
     ),
@@ -472,13 +183,14 @@ def refresh(
         help="Reparse every cached PDF after all requested archives reconcile",
     ),
 ):
-    """Official House refresh: fetch PDFs, parse, and optionally run Gemini OCR."""
+    """Official House refresh: fetch PDFs and parse electronic filings; no transcription (see `pipeline`)."""
 
     app_ctx = get_context(ctx, data_dir, read_only=False)
+    current_year = _today(ctx).year
     archive_years = (
-        list(range(_HOUSE_PTR_FIRST_ARCHIVE_YEAR, date.today().year + 1))
+        list(range(_HOUSE_PTR_FIRST_ARCHIVE_YEAR, current_year + 1))
         if all_years
-        else [year]
+        else [year or current_year]
     )
 
     if all_years:
@@ -509,6 +221,7 @@ def refresh(
         archive_years,
         all_years=all_years,
         refresh_metadata=refresh_metadata,
+        current_year=current_year,
     )
     if acquisition.data is None:
         exc = acquisition.error or DataSourceError("House acquisition failed")
@@ -548,11 +261,10 @@ def refresh(
             archive_years,
             app_ctx.settings.data.data_dir,
             force=force_full_reparse,
-            gemini_workers=int(use_gemini_ocr),
         )
     )
 
-    print("[3/3] Local/API work completed by the shared coordinator; publishing final status")
+    print("[3/3] Activating resolved generations; publishing final status")
 
     generation_outcomes, metrics = complete_house_refresh(
         app_ctx.transaction_source,
@@ -610,7 +322,6 @@ def refresh(
     _cli_exit(0)
 
 
-
 @app.command()
 def fetch_senate_efd(
     ctx: typer.Context,
@@ -637,7 +348,7 @@ def fetch_senate_efd(
     from analyzer.senate_efd import SenateEFDSource
 
     date_error = "Error: dates must be YYYY-MM-DD and lookback > 0"
-    end_date = _parse_cli_date(end or None, date_error, date.today())
+    end_date = _parse_cli_date(end or None, date_error, _today(ctx))
     if lookback is not None:
         if lookback <= 0:
             _cli_exit(1, date_error)
@@ -670,17 +381,196 @@ def fetch_senate_efd(
     _cli_exit(0)
 
 
-def _replay_date(canonical_date: str | None) -> date:
-    if canonical_date:
-        return _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD")
-    return date.today()
+@app.command()
+def parse(
+    ctx: typer.Context,
+    year: int | None = typer.Option(None, help="House archive year to process (default: this year)"),
+    data_dir: str = typer.Option("data", help="Data directory"),
+    use_gemini_ocr: bool = typer.Option(
+        False,
+        "--gemini-ocr",
+        help="Use Gemini LLM OCR for zero-row PDFs (slower, costs API quota)",
+    ),
+    force_full_reparse: bool = typer.Option(
+        False,
+        "--force-full-reparse",
+        help="Ignore deterministic parse fingerprints and reparse every cached PDF",
+    ),
+):
+    """Parse official acquired scope; API extraction requires --gemini-ocr."""
+    from analyzer.ocr.coordinator import run_pipeline
+
+    app_ctx = get_context(ctx, data_dir, read_only=False)
+    result = run_pipeline(app_ctx.settings.data.data_dir, [year or _today(ctx).year],
+                          database=app_ctx.transaction_source.db,
+                          local_workers=app_ctx.transaction_source.parallel_workers,
+                          gemini_workers=int(use_gemini_ocr),
+                          refresh_recipe=force_full_reparse)
+    import json
+    print(json.dumps(result, default=str))
+    _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))
 
 
-def _load_member_score_inputs(data_dir: str, roster: str | None, canonical_date: str | None):
+@app.command()
+def pipeline(
+    data_dir: str = typer.Option("data", help="Data directory"),
+    year: list[int] | None = typer.Option(None, "--year", help="Official archive year; repeatable"),
+    doc_id: list[str] | None = typer.Option(None, "--doc-id", help="Official PTR document ID; repeatable"),
+    extract_doc_id: list[str] | None = typer.Option(  # noqa: B008
+        None, "--extract-doc-id", help="Restrict extraction and paid work; repeatable"
+    ),
+    status: bool = typer.Option(False, "--status", help="Read published work/status without starting workers"),
+    local_workers: int = typer.Option(3, min=0),
+    gemini_workers: int = typer.Option(0, min=0, help="Explicit billable Gemini slots; zero disables Gemini"),
+    glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
+    refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
+    replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored API/manual results of documents without canonical rows; no workers, no dispatch, one snapshot"),
+):
+    """Run the durable document coordinator, or inspect its published status."""
+    import json
+    from analyzer.ocr.coordinator import pipeline_status, run_pipeline
+
+    routed_scope = {"doc_ids": doc_id} if doc_id is not None else {}
+    if status:
+        if extract_doc_id is not None:
+            _cli_exit(1, "--extract-doc-id applies only when running the pipeline")
+        result = pipeline_status(data_dir, years=year, **routed_scope)
+    elif replay_stored:
+        if extract_doc_id is not None or gemini_workers or glm_workers or refresh_recipe:
+            _cli_exit(1, "--replay-stored takes no extraction options")
+        result = run_pipeline(data_dir, year, replay_only=True, **routed_scope)
+        print(json.dumps(result, default=str))
+        return
+    else:
+        if extract_doc_id is not None:
+            routed_scope["extract_doc_ids"] = extract_doc_id
+        result = run_pipeline(data_dir, year, local_workers=local_workers,
+                              gemini_workers=gemini_workers, glm_workers=glm_workers,
+                              refresh_recipe=refresh_recipe, **routed_scope)
+    print(json.dumps(result, default=str))
+    if not status:
+        _cli_exit(int(result["unresolved"] > 0 or bool(result["missing_years"])))
+
+
+@app.command("fill-tickers")
+def fill_tickers(
+    ctx: typer.Context,
+    manifest: Path = typer.Option(..., help="Write a new source-bound JSON fill manifest; never overwrite"),
+    sec_file: Path | None = typer.Option(None, help="Current SEC company_tickers.json (default: <data-dir>/ticker_cache/company_tickers.json)"),
+    data_dir: str = typer.Option("data", help="Database directory to fill and publish once"),
+    dry_run: bool = typer.Option(False, help="Write the manifest and report counts; apply and publish nothing"),
+):
+    """Fill missing canonical tickers by name against the current snapshot and SEC file."""
+    import json
+    from collections import Counter
+
+    from analyzer.persistence.ownership import resolve_read_path
+    from analyzer.ticker_fill_model import load_filler
+
+    if manifest.exists():
+        _cli_exit(1, f"Error: manifest already exists: {manifest}")
+    filler, provenance = load_filler(resolve_read_path(Path(data_dir) / "congress.duckdb"),
+                                sec_file or Path(data_dir) / "ticker_cache" / "company_tickers.json")
+    with _open_database(data_dir, False) as db:
+        with db.canonical_as_of(_today(ctx)):
+            cursor = db.conn.execute("""
+                SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
+                       ingestion_generation, artifact_sha256, transaction_date,
+                       asset_description, raw_asset_description,
+                       instrument_type, ticker_candidate
+                FROM canonical_transactions
+                WHERE ticker IS NULL AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
+                ORDER BY id
+            """)
+            columns = [column[0] for column in cursor.description]
+            rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
+        fills = []
+        reasons = Counter()
+        for row in rows:
+            candidate = row.pop("ticker_candidate")
+            fill, reason = filler.fill(row["asset_description"] or "", row["transaction_date"],
+                                       row["instrument_type"] or "", candidate)
+            reasons[fill.method if fill else reason] += 1
+            if fill is None:
+                continue
+            fills.append({
+                **row,
+                "transaction_date": row["transaction_date"].isoformat() if row["transaction_date"] else None,
+                "ticker": fill.ticker,
+                "resolution_reason": fill.method,
+                "resolution_support": fill.support,
+            })
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        with manifest.open("x", encoding="utf-8") as output:
+            json.dump({"resolver": provenance, "fills": fills}, output, indent=2)
+            output.write("\n")
+        if dry_run:
+            print(json.dumps({"rows_considered": len(rows), "outcomes": reasons, "fills": len(fills),
+                              "manifest": str(manifest)}))
+            return
+        counts = db.apply_ticker_fills(manifest, as_of=_today(ctx))
+        if counts["stale"] or counts["conflict"]:
+            print(json.dumps({"overlay": counts, "manifest": str(manifest)}))
+            _cli_exit(1, "Error: ticker fill batch rejected; source identity or existing fill differs")
+        snapshot = db.publish_snapshot()
+    print(json.dumps({"rows_considered": len(rows), "outcomes": reasons,
+                      "overlay": counts, "manifest": str(manifest), "snapshot": snapshot}))
+
+
+@app.command()
+def snapshot(
+    ctx: typer.Context,
+    data_dir: str = typer.Option("data", help="Data directory"),
+    output: str = typer.Option(
+        "data/price_snapshot.json", help="Output path for snapshot JSON"
+    ),
+):
+    """Create a frozen price snapshot manifest for reproducible backtests."""
+    app_ctx = get_context(ctx, data_dir, read_only=True)
+
+    db = app_ctx.transaction_source.db
+    tickers_result = db.conn.execute("SELECT DISTINCT ticker FROM prices").fetchall()
+    all_tickers = sorted(
+        {row[0] for row in tickers_result if row[0] and isinstance(row[0], str)}
+    )
+
+    if not all_tickers:
+        print("No price data found in database")
+        _cli_exit(1)
+
+    date_range = db.conn.execute("SELECT MIN(date), MAX(date) FROM prices").fetchone()
+    start_date = date_range[0]
+    end_date = date_range[1]
+
+    snap = create_snapshot(db, all_tickers, start_date, end_date)
+    save_snapshot(snap, output)
+
+    print(f"Snapshot created: {snap.snapshot_id}")
+    print(f"  Created at:     {snap.created_at}")
+    print(f"  Git SHA:        {(snap.git_sha or 'unknown')[:12]}")
+    print(f"  yfinance:       {snap.yfinance_version}")
+    print(f"  Python:         {snap.python_version}")
+    print(
+        f"  Tickers:        {snap.resolved_tickers}/{snap.requested_tickers} resolved"
+    )
+    if snap.unresolved_tickers:
+        print(f"  Unresolved:     {', '.join(snap.unresolved_tickers[:10])}")
+    print(f"  Price rows:     {snap.price_rows}")
+    print(f"  Date range:     {snap.first_date} to {snap.last_date}")
+    print(f"  Saved to:       {output}")
+    _cli_exit(0)
+
+
+def _replay_date(ctx: typer.Context, canonical_date: str | None) -> date:
+    return _parse_cli_date(
+        canonical_date, "Error: --canonical-date must be YYYY-MM-DD", _today(ctx)
+    )
+
+
+def _load_member_score_inputs(data_dir: str, roster: str | None, replay_date: date):
     from analyzer.member_score_data import load_priced_episodes, load_roster
 
     people, roster_label = load_roster(Path(roster) if roster else None)
-    replay_date = _replay_date(canonical_date)
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
         episodes, names, funnel = load_priced_episodes(db, people, replay_date)
@@ -712,6 +602,7 @@ def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
 
 @app.command("member-score")
 def member_score(
+    ctx: typer.Context,
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
@@ -726,7 +617,7 @@ def member_score(
 
     decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, canonical_date
+        data_dir, roster, _replay_date(ctx, canonical_date)
     )
     db.close()
     try:
@@ -758,114 +649,30 @@ def member_score(
     print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
 
 
-class RecommendationRule(str, Enum):
-    SUMMED_EDGE = "summed-edge"
-    OLDTOOL_JULY = "oldtool-july"
-    OLDTOOL_AUGUST = "oldtool-august"
-
-
-def _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date):
-    import json
-
-    from analyzer.committee_jurisdiction import load_jurisdiction
-    from analyzer.member_score_data import load_roster
-    from analyzer.oldtool_data import load_oldtool_inputs
-    from analyzer.oldtool_ranking import (
-        LegacyVariant,
-        ReturnBasis,
-        ScoreFilter,
-        rank_oldtool_tickers,
-    )
-
-    variant = LegacyVariant.JULY_12657CA7 if rule is RecommendationRule.OLDTOOL_JULY else LegacyVariant.AUGUST_ACCB30F9
-    people, roster_label = load_roster(Path(roster) if roster else None)
-    classifier, jurisdiction_provenance = load_jurisdiction()
-    frame_date = _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD", date.today())
-    with Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True) as db:
-        purchases, track, metadata = load_oldtool_inputs(
-            db, people, frame_date, decision,
-            "july" if variant is LegacyVariant.JULY_12657CA7 else "august",
-        )
-        # No minimum-buyer gate suppresses output: rank every buyer count, then label.
-        ranked_all = rank_oldtool_tickers(
-            purchases, track, as_of=decision, variant=variant,
-            return_basis=ReturnBasis.LEGACY_DISCLOSURE_ON_OR_AFTER, return_horizon_days=90,
-            score_origin="ticker_history", score_filter=ScoreFilter.POSITIVE_ONLY,
-            top_n=10**9, min_buyers=1,
-        )
-        window = ranked_all.attrs
-        multi = ranked_all.loc[ranked_all["num_buyers"] >= 2]
-        single_only = multi.empty
-        ranked = (ranked_all if single_only else multi).head(min(top, 20)).reset_index(drop=True)
-        if not ranked.empty:
-            start = ranked["candidate_window_start"].iloc[0]
-            recent = purchases.loc[
-                pd.to_datetime(purchases["disclosure_date"]).between(
-                    start, decision,
-                    inclusive="right" if variant is LegacyVariant.JULY_12657CA7 else "both",
-                )
-                & purchases["ticker"].isin(ranked["ticker"])
-            ]
-            ranked = ranked.join(classifier.summarize_purchases(recent), on="ticker")
-        snapshot_path = str(db.db_path)
-    print(f"snapshot: {snapshot_path}")
-    print(roster_label)
-    print(f"jurisdiction: {jurisdiction_provenance['sic_basis']}; transaction-quarter assignments; unknown is not outside")
-    print(f"as of: {decision.date()}; rule: {variant.value}; positive raw scores only; legacy top-20 cap; tickers with >=2 distinct buyers")
-    print("Training return: first close on or after disclosure, not Q1 or strictly-after-disclosure Q2.")
-    print("Port adaptations: Bioguide identity and current purchase eligibility; July original had no positive filter.")
-    print(json.dumps(metadata, default=str))
-    latest = window["window_latest_disclosure"]
-    print(f"window: {window['window_purchases']} purchases, {window['window_tickers']} tickers, "
-          f"latest disclosure {latest.date() if pd.notna(latest) else 'none'}; "
-          f"positive-only filter removed {window['removed_by_positive_filter']} tickers")
-    if ranked.empty:
-        print("No ticker with a positive score and a qualifying buyer in the window.")
-        return
-    if single_only:
-        print("No ticker has >=2 distinct buyers; showing top single-buyer tickers by score (num_buyers=1).")
-    names = {person["id"]: person["name"].get("official_full") or person["name"]["last"] for person in people}
-    ranked["buyers"] = ranked["buyers"].map(lambda buyers: "; ".join(names.get(person, person) for person in buyers))
-    print(ranked[["ticker", "signal_score", "signal_score_raw", "num_buyers", "scored_buyers",
-                  "score_origin", "partial_windows_used", "jurisdiction",
-                  "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers"]].to_string(
-        index=False, float_format=lambda value: f"{value:.3f}",
-    ))
-    print("Scores are legacy buyer-history averages in percentage points, not summed posterior edges or profit forecasts.")
-
-
 @app.command("recommend")
 def recommend(
+    ctx: typer.Context,
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
-    top: int = typer.Option(25, "--top", help="Number of stocks to print; legacy rules cap at 20"),
+    top: int = typer.Option(25, "--top", help="Number of stocks to print"),
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
-    rule: RecommendationRule = typer.Option(  # noqa: B008
-        RecommendationRule.SUMMED_EDGE, "--rule", help="Summed member edge or either positive-only legacy port"
-    ),
 ):
-    """Rank stocks by summed member edge or either positive-only legacy rule (read-only).
+    """Rank stocks by summed member edge (read-only).
 
-    Summed-edge purchases and sales are active from disclosure through disclosure
+    Purchases and sales are active from disclosure through disclosure
     date + 90 days; a sale counts against the stock. Call-option purchases count as
     purchases of the underlying, shown as (call). Puts are excluded.
-    Legacy rules rank tickers with two or more distinct buyers in a 90-day disclosure window
-    (num_buyers shown; falls back to single-buyer tickers, labelled, when none).
     entry_ref is the buyers' mean Q1 entry close (first close on or after the
     transaction date); below_entry is current <= entry_ref. Ranking is by edge.
     """
     from analyzer.member_score import active_purchases, score_as_of, stock_signal
     from analyzer.member_score_data import latest_closes, load_roster, load_sale_episodes
-    from analyzer.committee_jurisdiction import load_jurisdiction
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
-    if rule is not RecommendationRule.SUMMED_EDGE:
-        _recommend_oldtool(rule, decision, top, roster, data_dir, canonical_date)
-        return
-    classifier, jurisdiction_provenance = load_jurisdiction()
+    replay_date = _replay_date(ctx, canonical_date)
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, canonical_date
+        data_dir, roster, replay_date
     )
     try:
         try:
@@ -873,7 +680,7 @@ def recommend(
         except ValueError as error:
             _cli_exit(1, f"Error: cannot score as of {as_of}: {error}")
         people, _ = load_roster(Path(roster) if roster else None)
-        sale_episodes, sale_funnel = load_sale_episodes(db, people, _replay_date(canonical_date))
+        sale_episodes, sale_funnel = load_sale_episodes(db, people, replay_date)
         active = active_purchases(episodes, decision)
         active_sales = active_purchases(sale_episodes, decision)
         signal = stock_signal(active, table, hyper, active_sales)
@@ -881,7 +688,6 @@ def recommend(
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
-    print(f"jurisdiction: {jurisdiction_provenance['sic_basis']}; transaction-quarter assignments; unknown is not outside")
     print(f"as of: {as_of}; filings not yet in the canonical data are invisible")
     print(
         f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  sigma {hyper['sigma2'] ** 0.5:.3f} pp"
@@ -920,7 +726,6 @@ def recommend(
     )
     signal = signal.loc[bought]
     signal = signal.assign(current=latest.reindex(signal.index))
-    signal = signal.join(classifier.summarize_purchases(active))
     signal["ratio"] = signal["current"] / signal["entry_ref"]
     signal["below_entry"] = [
         "no_current" if pd.isna(current) else "no_entry" if pd.isna(entry) else bool(current <= entry)
@@ -939,8 +744,8 @@ def recommend(
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
         shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
-               "entry_ref", "current", "ratio", "below_entry", "jurisdiction",
-               "jurisdiction_within_buyers", "jurisdiction_unknown_buyers", "buyers", "sellers"]].to_string(
+               "entry_ref", "current", "ratio", "below_entry",
+               "buyers", "sellers"]].to_string(
             index=False, float_format=lambda x: f"{x:.3f}"
         )
     )
@@ -953,6 +758,7 @@ def recommend(
 
 @app.command("member-score-eval")
 def member_score_eval(
+    ctx: typer.Context,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
@@ -961,7 +767,7 @@ def member_score_eval(
     from analyzer.member_score_eval import fama_macbeth, persistence_units, split_half, stock_months
 
     episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, canonical_date
+        data_dir, roster, _replay_date(ctx, canonical_date)
     )
     db.close()
     _print_header(snapshot_path, roster_label, funnel)
@@ -1002,40 +808,91 @@ def member_score_eval(
     )
 
 
-@app.command("jurisdiction-eval")
-def jurisdiction_eval(
-    output: Path = typer.Option(..., help="New JSON result path; existing results are never overwritten"),  # noqa: B008
-    roster: str | None = _ROSTER_OPTION,
-    data_dir: str = _DATA_DIR_OPTION,
-    canonical_date: str | None = _CANONICAL_DATE_OPTION,
+def end_to_end_freshness(app_ctx: AppContext, today: date) -> list[FreshnessCheck]:
+    """End-product freshness for the operator's monitoring command.
+
+    Never raises: on an unusable context it returns one FAILED row so a
+    broken monitor surfaces as data instead of a traceback. Module-level so
+    tests can patch it independently of get_context.
+    """
+    try:
+        conn = app_ctx.transaction_source.db.conn
+    except Exception as exc:
+        return [
+            FreshnessCheck.unknown(
+                "end_to_end", f"unavailable: {type(exc).__name__}: {exc}"
+            )
+        ]
+    return monitoring_checks(conn, today)
+
+
+def _print_end_to_end_freshness(freshness: list[FreshnessCheck]) -> None:
+    print("end-to-end freshness (canonical end products; strict via --strict-freshness):")
+    for check in freshness:
+        print(f"  [{check.mark}] {check.name}: {check.detail}")
+
+
+@app.command()
+def health(
+    ctx: typer.Context,
+    as_of: str | None = typer.Option(
+        None, help="Coverage cutoff date (YYYY-MM-DD; defaults to today)"
+    ),
+    window_days: int = typer.Option(
+        _HEALTH_WINDOW_DAYS,
+        "--window-days",
+        help="Candidate-window length used by the coverage metric",
+    ),
+    strict_freshness: bool = typer.Option(
+        False,
+        "--strict-freshness",
+        help="Fail (exit 1) when canonical end products (prices/dividends/"
+        "house-ingestion) are stale or unknown, not just "
+        "when a chamber is out of window",
+    ),
+    data_dir: str = typer.Option("data", help="Data directory"),
 ):
-    """Run the single preregistered signed purchase/sale contrast (read-only database)."""
-    import json
+    """Report House/Senate candidate-window coverage for monitoring.
 
-    from analyzer.committee_jurisdiction import load_jurisdiction
-    from analyzer.jurisdiction_data import load_read_only_jurisdiction_episodes
-    from analyzer.jurisdiction_eval import evaluate_jurisdiction
-    from analyzer.member_score_data import load_roster
+    This command does not change or authorize BUY signals. A nonzero exit means
+    at least one chamber is missing or has no disclosure inside the requested
+    window, which should trigger a refresh/investigation in operations.
+    End-product freshness is always printed; pass --strict-freshness to make
+    its failures part of the exit code (the daily doctor cron is strict by
+    default).
+    """
+    if window_days < 1:
+        _cli_exit(1, "Error: --window-days must be greater than zero")
+    cutoff = _parse_cli_date(
+        as_of or None, "Error: --as-of must use YYYY-MM-DD", _today(ctx)
+    )
 
-    if output.exists():
-        _cli_exit(1, f"Error: result already exists: {output}")
-    frame_date = _parse_cli_date(canonical_date, "Error: --canonical-date must be YYYY-MM-DD", date.today())
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x", encoding="utf-8") as result_file:
-        classifier, provenance = load_jurisdiction()
-        people, roster_label = load_roster(Path(roster) if roster else None)
-        with Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True) as db:
-            snapshot_path = str(db.db_path)
-            episodes, funnel = load_read_only_jurisdiction_episodes(db, people, frame_date, classifier)
-        summary = evaluate_jurisdiction(episodes)
-        result = {"specification": "docs/jurisdiction-test.md", "specifications_run": 1,
-                  "snapshot": snapshot_path, "canonical_date": frame_date.isoformat(),
-                  "roster": roster_label, "classification_provenance": provenance,
-                  "funnel": funnel, "contrast": summary}
-        json.dump(result, result_file, indent=2, allow_nan=False)
-        result_file.write("\n")
-    print(json.dumps({"output": str(output), "snapshot": snapshot_path,
-                      "specifications_run": 1, "contrast": summary}, allow_nan=False))
+    app_ctx = get_context(ctx, data_dir, read_only=True)
+    try:
+        metrics = source_freshness_metrics(
+            app_ctx.transaction_source,
+            pd.Timestamp(cutoff),
+            window_days,
+        )
+    except Exception as exc:
+        _cli_exit(
+            1,
+            f"Error: source freshness metric failed: {type(exc).__name__}: {exc}",
+        )
+
+    print(metrics.to_string(index=False))
+    freshness = end_to_end_freshness(app_ctx, _today(ctx))
+    _print_end_to_end_freshness(freshness)
+    freshness_failed = any(not check.ok for check in freshness)
+    if freshness_failed:
+        print(
+            "WARNING: canonical end-product freshness is stale or unknown; "
+            "run scripts/doctor.py for the full audit.",
+            file=sys.stderr,
+        )
+    coverage_healthy = bool((metrics["coverage_state"] == "in_window").all())
+    healthy = coverage_healthy and not (strict_freshness and freshness_failed)
+    _cli_exit(0 if healthy else 1)
 
 
 def main():

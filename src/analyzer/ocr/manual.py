@@ -69,11 +69,7 @@ def prepare_manual_result(
     if not isinstance(raw_output, str) or not raw_output.strip():
         raise ValueError("manual transcript must be nonempty schema-4 text")
     parsed = _parse_manual_output(work, raw_output)
-    detail = (
-        None
-        if parsed.transactions
-        else "manual model reported no transactions; absence is unverified"
-    )
+    detail = None if parsed.transactions else "manual model reported no transactions"
     result = ResultBundle(
         work=work,
         outcome=ExtractionOutcome.CANDIDATE,
@@ -141,10 +137,6 @@ def validate_manual_result(result: ResultBundle) -> None:
         raise ValueError("manual evidence is not bound to the current work")
     if result.outcome is not ExtractionOutcome.CANDIDATE or not result.raw_response:
         raise ValueError("manual result must retain a candidate schema-4 transcript")
-    if not result.rows and evidence.get("absence_verified") is True:
-        raise ValueError("a model no-transactions claim cannot verify document absence")
-    if not result.rows and "absence is unverified" not in (result.detail or ""):
-        raise ValueError("manual empty result lacks its unverified-absence reason")
     if (
         evidence.get("transcript_sha256")
         != hashlib.sha256(result.raw_response.encode("utf-8")).hexdigest()

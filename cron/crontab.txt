@@ -14,6 +14,5 @@ CRON_TZ=UTC
 # END insider-trading
 
 # DISABLED 2026-10-18: staging Gemini cron wrote year DBs nothing ever merged
-# into canonical (the temp->canonical merge gap). Canonical-side OCR lives in
-# `refresh --gemini-ocr`.
+# into canonical. No scheduled transcription exists; vision reads are explicit runs.
 ## 0 4 * * * @REPO@/data/logs/gemini-cron/daily.sh

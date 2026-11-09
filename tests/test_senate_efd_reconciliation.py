@@ -1163,35 +1163,6 @@ def test_save_rejects_noncanonical_transaction_column_order():
         source.save_to_db(reordered)
 
 
-def test_get_transactions_filters_cache_to_senate_source():
-    calls = []
-
-    class Database:
-        @staticmethod
-        def get_transactions(year, *, source=None):
-            calls.append((year, source))
-            return pd.DataFrame({"source": [source]})
-
-    source = _source()
-    source.db = Database()
-
-    result = source.get_transactions(2026)
-
-    assert calls == [(2026, "senate_efd")]
-    assert result.iloc[0]["source"] == "senate_efd"
-
-
-def test_get_transactions_returns_empty_for_senate_cache_miss():
-    from analyzer.persistence.database import Database
-
-    with Database(":memory:") as db:
-        source = _source()
-        source.db = db
-        result = source.get_transactions(2026)
-    assert result.empty
-    assert "ticker" in result.columns
-
-
 def test_katie_and_rick_real_artifact_hashed_canaries():
     """Pin the live eFD landing artifacts for Katie Britt and Rick Scott.
 

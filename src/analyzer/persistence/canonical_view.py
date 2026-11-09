@@ -8,8 +8,6 @@ from datetime import date
 import duckdb
 import pandas as pd
 
-from analyzer.sql_fragments import HOUSE_PARSE_SOURCE as _HOUSE_PARSE_SOURCE
-
 
 def terminal_run_exists(artifact: str, acceptance_filter: str = "") -> str:
     """SQL predicate: the artifact has a terminal parse run that matches its rows.
@@ -33,7 +31,7 @@ def terminal_run_exists(artifact: str, acceptance_filter: str = "") -> str:
                       SELECT COUNT(*)
                       FROM transactions tx_count
                       WHERE {rowset("tx_count")}
-                        AND tx_count.source = {_HOUSE_PARSE_SOURCE}
+                        AND tx_count.source = parse_run.source
                   )
                   AND (
                       (parse_run.status = 'no_txs'
@@ -85,21 +83,21 @@ def create_canonical_view(
                 WHERE legacy.doc_id = parse_run.doc_id
                   AND legacy.ingestion_generation = parse_run.ingestion_generation
                   AND legacy.artifact_sha256 = parse_run.artifact_sha256
-                  AND legacy.source = {_HOUSE_PARSE_SOURCE}
+                  AND legacy.source = parse_run.source
                   AND legacy.parsed_at = parse_run.parsed_at))"""
             legacy_only = "AND parse_run.rowset_created_at IS NULL" if "rowset_created_at" in run_columns else ""
             # Compute once per run, not once per output row / predicate.
             legacy_rowsets = f"""legacy_repairs AS (
                 SELECT parse_run.doc_id, parse_run.ingestion_generation,
                        parse_run.artifact_sha256, parse_run.parsed_at,
-                       {_HOUSE_PARSE_SOURCE} AS source,
+                       parse_run.source AS source,
                        MIN(history.retired_at) AS repaired_at
                 FROM asof_parse_runs parse_run
                 JOIN transaction_versions history
                   ON history.doc_id = parse_run.doc_id
                  AND history.ingestion_generation = parse_run.ingestion_generation
                  AND history.artifact_sha256 = parse_run.artifact_sha256
-                 AND history.source = {_HOUSE_PARSE_SOURCE}
+                 AND history.source = parse_run.source
                  AND history.retired_at > parse_run.parsed_at
                 WHERE parse_run.parsed_at < {boundary} {legacy_only}
                 GROUP BY ALL),
@@ -153,7 +151,7 @@ def create_canonical_view(
             WHERE version.doc_id = artifact.doc_id
               AND version.ingestion_generation = artifact.generation_id
               AND version.artifact_sha256 = artifact.artifact_sha256
-              AND version.source = {_HOUSE_PARSE_SOURCE}
+              AND version.source = parse_run.source
               AND (version.created_at IS NULL OR version.created_at > {watermark})
         )"""
     sql = f"""
@@ -231,7 +229,7 @@ def create_canonical_view(
                           AND parse_run.artifact_sha256
                               IS NOT DISTINCT FROM t.artifact_sha256
                           AND parse_run.status = 'success'
-                          AND t.source = {_HOUSE_PARSE_SOURCE}
+                          AND t.source = parse_run.source
                           AND COALESCE(parse_run.transaction_count, 0) = (
                                 SELECT COUNT(*)
                                 FROM transactions tx_count
@@ -306,7 +304,7 @@ def create_canonical_view(
                             AND parse_run.ingestion_generation = t.ingestion_generation
                             AND parse_run.artifact_sha256 = t.artifact_sha256
                             AND parse_run.status = 'success'
-                            AND t.source = {_HOUSE_PARSE_SOURCE}
+                            AND t.source = parse_run.source
                             AND parse_run.transaction_count = (
                                 SELECT COUNT(*) FROM asof_transactions tx_count
                                 WHERE tx_count.doc_id = t.doc_id

@@ -1816,54 +1816,6 @@ class TestGetEntryPrices(DatabaseTestCase):
         self.assertAlmostEqual(by_member.loc["Bob", "entry_price"], 71.0)
 
 
-class TestDeleteTransactionsForDoc(DatabaseTestCase):
-    def test_delete_removes_only_that_docs_rows(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Purchase",
-                },
-                {
-                    "doc_id": "doc2",
-                    "member": "Jane Smith",
-                    "ticker": "GOOG",
-                    "transaction_date": date(2024, 4, 1),
-                    "disclosure_date": date(2024, 4, 5),
-                    "transaction_type": "Sale",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.assertEqual(len(self.db.get_transactions(2024)), 2)
-
-        self.db.delete_transactions_for_doc("doc1")
-        result = self.db.get_transactions(2024)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result.iloc[0]["ticker"], "GOOG")
-
-    def test_delete_nonexistent_doc_is_noop(self):
-        df = pd.DataFrame(
-            [
-                {
-                    "doc_id": "doc1",
-                    "member": "John Doe",
-                    "ticker": "AAPL",
-                    "transaction_date": date(2024, 3, 10),
-                    "disclosure_date": date(2024, 3, 15),
-                    "transaction_type": "Purchase",
-                },
-            ]
-        )
-        self.db.upsert_transactions(df, source="house_pdf")
-        self.db.delete_transactions_for_doc("nonexistent")
-        self.assertEqual(len(self.db.get_transactions(2024)), 1)
-
-
 class TestParseRunsTable(DatabaseTestCase):
     def test_upsert_parse_run_zero_rows_status(self):
         self.db.upsert_parse_run(

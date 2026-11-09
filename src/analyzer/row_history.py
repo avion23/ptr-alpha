@@ -2,8 +2,6 @@
 
 from contextlib import contextmanager
 
-from analyzer.sql_fragments import HOUSE_PARSE_SOURCE as _HOUSE_PARSE_SOURCE
-
 
 @contextmanager
 def preserve_repair_history(conn):
@@ -53,20 +51,19 @@ def accept_corrections(conn):
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
     if "pdf_parse_runs" not in tables:
         return
-    predicate = f"""status = 'success' AND EXISTS (
+    predicate = """status = 'success' AND EXISTS (
         SELECT 1 FROM transaction_versions t WHERE t.doc_id = pdf_parse_runs.doc_id
           AND t.ingestion_generation = pdf_parse_runs.ingestion_generation
           AND t.artifact_sha256 = pdf_parse_runs.artifact_sha256
           AND COALESCE(t.source, (SELECT source FROM transactions current_row WHERE current_row.id = t.id))
-              = {_HOUSE_PARSE_SOURCE.replace('parse_run.', 'pdf_parse_runs.')}
+              = pdf_parse_runs.source
           AND t.retired_at = CURRENT_TIMESTAMP)"""
     archive_rows(conn, "pdf_parse_runs", predicate)
     columns = {r[1] for r in conn.execute("PRAGMA table_info('pdf_parse_runs')").fetchall()}
     watermark = ", rowset_created_at = CURRENT_TIMESTAMP" if "rowset_created_at" in columns else ""
-    source = _HOUSE_PARSE_SOURCE.replace('parse_run.', 'pdf_parse_runs.')
     conn.execute(f"""UPDATE pdf_parse_runs SET parsed_at = CURRENT_TIMESTAMP{watermark},
         transaction_count = (SELECT COUNT(*) FROM transactions t
           WHERE t.doc_id = pdf_parse_runs.doc_id
             AND t.ingestion_generation = pdf_parse_runs.ingestion_generation
-            AND t.artifact_sha256 = pdf_parse_runs.artifact_sha256 AND t.source = {source})
+            AND t.artifact_sha256 = pdf_parse_runs.artifact_sha256 AND t.source = pdf_parse_runs.source)
         WHERE {predicate}""")

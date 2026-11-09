@@ -56,6 +56,26 @@ def backfill_parse_run_sources(conn: duckdb.DuckDBPyConnection, table: str) -> N
         conn.unregister("parse_run_source_backfill")
 
 
+def shadow_unmigrated_parse_runs(conn: duckdb.DuckDBPyConnection) -> None:
+    """Give a read-only snapshot published before ``source`` existed the column.
+
+    A read-only file cannot be migrated, so the classified copy lives in the
+    connection's temp catalog, which name resolution searches before ``main``.
+    """
+    for table, tail in (("pdf_parse_runs", ""), ("parse_run_versions", ", retired_at")):
+        columns = {row[0] for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ?", [table]).fetchall()}
+        if not columns or "source" in columns:
+            continue
+        exclude = "EXCLUDE (retired_at)" if tail else ""
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {table} AS "  # nosec B608
+            f"SELECT * {exclude}, CAST(NULL AS VARCHAR) AS source{tail} FROM main.{table}"
+        )
+        backfill_parse_run_sources(conn, table)
+
+
 _TERMINAL_STATUSES = ("success", "no_txs")
 # A deterministic ``zero_rows`` result is ambiguous: it must neither resolve
 # a generation nor authorize a verified ``no_txs`` outcome.  Re-running the

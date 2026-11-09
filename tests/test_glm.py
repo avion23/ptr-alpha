@@ -100,7 +100,7 @@ def test_request_sends_pages_in_order_prompt_last_with_low_effort_budget(post):
     request, = calls
     assert request["url"] == "http://visionb.invalid/v1/chat/completions"
     assert request["headers"]["Authorization"] == "Bearer k"
-    assert request["timeout"] == 120 + 60 * 3
+    assert request["timeout"] == (10.0, 120 + 60 * 3)
     payload = request["payload"]
     assert (payload["model"], payload["temperature"], payload["reasoning_effort"]) == ("glm-5.3-flash", 0, "low")
     assert payload["max_tokens"] == 131072
@@ -116,9 +116,10 @@ def test_other_models_get_the_shared_prompt_and_a_page_sized_budget(post):
     payload = calls[0]["payload"]
     assert "reasoning_effort" not in payload
     assert payload["messages"][0]["content"][-1]["text"] == common.PROMPT
-    assert payload["max_tokens"] == 4096 + 1500 * 20 and calls[0]["timeout"] == 0.5
+    assert payload["max_tokens"] == 4096 + 1500 * 20 and calls[0]["timeout"] == (10.0, 0.5)
     assert glm.request_max_tokens(1, "stub") == 16384
     assert glm.request_max_tokens(10_000, "stub") == 131072
+    assert glm.request_timeout(40, None) == 600  # one hung connection holds a worker ten minutes at most
 
 
 @pytest.mark.parametrize(("env", "message"), [

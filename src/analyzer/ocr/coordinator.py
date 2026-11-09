@@ -286,9 +286,29 @@ def _engine_model_for(result) -> str:
     return MODEL
 
 
+MAX_RETRY_ATTEMPTS_PER_RUN = 3  # per document; also consecutive failures that stop a lane for the run
+
+
+def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
+    """Largest row count any stored read of this filing reported (any lane, any generation)."""
+    from analyzer.ocr.workers import load_result
+
+    paths = db.conn.execute("""SELECT DISTINCT r.path FROM extraction_results r
+        JOIN extraction_attempts a ON a.attempt_id = r.attempt_id
+        WHERE json_extract_string(a.envelope, '$.doc_id') = ?
+          AND CAST(json_extract_string(a.envelope, '$.archive_year') AS INTEGER) = ?""",
+        [work.doc_id, work.archive_year]).fetchall()
+    return max((len(load_result(path).rows) for (path,) in paths), default=0)
+
+
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
-                       data_dir: Path, source, canonical_docs: set[str] | None = None) -> str:
-    """Ingest the registered delivery: validated rows are admitted, without document review."""
+                       data_dir: Path, source, canonical_docs: set[str] | None = None,
+                       retry_exhausted: bool = False) -> str:
+    """Ingest the registered delivery: validated rows are admitted, without document review.
+
+    ``retry_exhausted`` ends a retry_wait result as requeueable needs_review:
+    the document used its retry attempts of this run.
+    """
     from analyzer.ocr.ingestion import (
         final_ocr_projection, glm_staging_record_path, insert_transactions_outcome,
         publish_glm_staging_record,
@@ -317,6 +337,10 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             db.work.finish(receipt, "blocked", "source generation/artifact is no longer current")
         return "needs_review" if finished else "blocked"
     if result.outcome == ExtractionOutcome.RETRY_WAIT:
+        if retry_exhausted:
+            reason = f"{result.detail}; {MAX_RETRY_ATTEMPTS_PER_RUN} attempts this run"
+            db.work.finish(receipt, "needs_review", reason)
+            return "needs_review"
         delay = result.retry_after if result.retry_after is not None else 60
         db.work.finish(receipt, "retry_wait", result.detail,
                        retry_at=datetime.now() + timedelta(seconds=delay))
@@ -375,6 +399,12 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
         if blocked:
             return refuse("needs_review", blocked)
+    if status == "verified_empty":
+        # An empty read must not hide trades another read saw; no extra read is spent.
+        reported = _stored_row_reads(db, work)
+        if reported:
+            return refuse("needs_review",
+                          f"empty read conflicts with a stored read reporting {reported} rows")
     if local_candidate:
         source._save_parse_results(
             work.archive_year,
@@ -522,7 +552,7 @@ def run_pipeline(
                                    lane=lane, extraction_recipe=recipe)
                     db.work.register(work, priority=priority)
 
-            def receive(path):
+            def receive(path, retry_exhausted=False):
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
@@ -533,7 +563,8 @@ def run_pipeline(
                     return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
                 prior = predecessor["state"] if predecessor is not None else "extracted"
-                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source, canonical_docs)
+                state = _ingest_registered(db, result, raw_receipt, predecessor, base, source,
+                                           canonical_docs, retry_exhausted)
                 if state == "accepted":
                     canonical_docs.add(key[2])
                 generation = (result.work.archive_year, result.work.generation_id)
@@ -765,6 +796,12 @@ def run_pipeline(
             glm_rate_retries = set()
             # Exhaustion stops this run, not a later explicit run after renewal.
             quota_exhausted = set()
+            # A document is attempted at most MAX_RETRY_ATTEMPTS_PER_RUN times per run,
+            # and a lane that fails that often in a row is not dispatched again this
+            # run: with the provider down the run ends instead of cycling retry_wait.
+            retry_attempts: dict[tuple, int] = {}
+            lane_failures = dict.fromkeys(lanes, 0)
+            unavailable = set()
             for envelope, delay, result_path in db.conn.execute("""SELECT w.envelope,
                     epoch(w.retry_at - CURRENT_TIMESTAMP), r.path FROM extraction_work w
                     LEFT JOIN extraction_results r ON r.result_id = w.result_id
@@ -784,7 +821,8 @@ def run_pipeline(
             def rate_retry_wakeup():
                 # Only this run's current eligible rate-limited bindings can
                 # keep a bulk GLM drain alive. claim() still owns retry_at.
-                if ExtractionLane.GLM in quota_exhausted or not glm_rate_retries:
+                if (ExtractionLane.GLM in quota_exhausted or ExtractionLane.GLM in unavailable
+                        or not glm_rate_retries):
                     return None
                 delays = []
                 for envelope, delay in db.conn.execute("""SELECT envelope,
@@ -811,7 +849,7 @@ def run_pipeline(
                         seed(item)
                 wakeups = []
                 for lane in lanes:
-                    if lane in quota_exhausted:
+                    if lane in quota_exhausted or lane in unavailable:
                         continue
                     limit = glm_limit if lane == ExtractionLane.GLM else capacities[lane]
                     free = limit - sum(w.lane == lane for w in running.values())
@@ -836,7 +874,7 @@ def run_pipeline(
                             wakeups.append(retry_wakeup)
                 if not running:
                     if not seeds_done:
-                        if (lanes[0] in quota_exhausted
+                        if (lanes[0] in quota_exhausted or lanes[0] in unavailable
                                 or time.monotonic() < lane_backoff[lanes[0]]):
                             break
                         continue
@@ -859,8 +897,19 @@ def run_pipeline(
                     result = load_result(path)
                     if result.work != work:
                         raise ValueError("worker returned a different work identity")
-                    receive(path)
                     code = provider_code(result) if work.lane == ExtractionLane.GLM else None
+                    retrying = result.outcome == ExtractionOutcome.RETRY_WAIT
+                    if retrying:
+                        retry_attempts[binding(work)] = retry_attempts.get(binding(work), 0) + 1
+                        # Z.AI 1302 is a request-rate limit: the lane halves its
+                        # concurrency below instead of stopping.
+                        if code != "1302":
+                            lane_failures[work.lane] += 1
+                            if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
+                                unavailable.add(work.lane)
+                    else:
+                        lane_failures[work.lane] = 0
+                    receive(path, retrying and retry_attempts[binding(work)] >= MAX_RETRY_ATTEMPTS_PER_RUN)
                     if work.lane == ExtractionLane.GLM and code == "1308":
                         quota_exhausted.add(work.lane)
                     elif result.outcome == ExtractionOutcome.RETRY_WAIT and code == "1302":
@@ -890,4 +939,6 @@ def run_pipeline(
                     "snapshot": publication,
                     **({"APIquota_exhausted": True,
                         "exhausted_lanes": sorted(lane.value for lane in quota_exhausted)}
-                       if quota_exhausted else {})}
+                       if quota_exhausted else {}),
+                    **({"unavailable_lanes": sorted(lane.value for lane in unavailable)}
+                       if unavailable else {})}

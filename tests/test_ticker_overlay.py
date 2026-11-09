@@ -4,6 +4,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
+from analyzer.persistence.canonical_view import create_canonical_view
 from analyzer.persistence.database import Database
 
 
@@ -232,9 +233,8 @@ def test_snapshot_without_overlay_table_builds_canonical_view():
         db.conn.execute("DROP VIEW canonical_transactions")
         db.conn.execute("DROP TABLE ticker_overlay")
         db.conn.execute("DROP SEQUENCE ticker_overlay_id_seq")
-        db._read_only = True
 
-        db._init_canonical_transactions_view()
+        create_canonical_view(db.conn, temporary=True)
 
         assert db.conn.execute(
             "SELECT ticker FROM canonical_transactions WHERE id = ?", [row["id"]]

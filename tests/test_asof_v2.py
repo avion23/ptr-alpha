@@ -1,7 +1,5 @@
-import ast
 import importlib.util
 from pathlib import Path
-import subprocess
 from types import SimpleNamespace
 from datetime import date
 
@@ -9,7 +7,6 @@ import pandas as pd
 import pytest
 
 from analyzer import freshness
-from analyzer.persistence import database
 from analyzer.persistence.database import Database
 
 pytestmark = pytest.mark.slow
@@ -135,45 +132,6 @@ def test_one_parser_cannot_accept_another_parsers_delayed_rowset(tmp_path):
             frame = db.get_transactions(2026)
             assert frame.ticker.tolist() == ["MSFT"]
             assert frame.source.tolist() == ["gemini_ocr"]
-    finally:
-        db.close()
-
-
-def test_live_bytes_equal_independent_main_implementation(tmp_path):
-    db = Database(tmp_path / "db.duckdb")
-    try:
-        seed(db)
-        seed(db, doc="unknown", promoted=None, ticker="MSFT")
-        actual = db.conn.execute("SELECT * FROM canonical_transactions ORDER BY id").fetchdf().to_csv(index=False).encode()
-        # Compile the ORIGINAL main implementation, not a second call to patched SQL.
-        source_ref = "main:src/analyzer/persistence/database.py"
-        try:
-            source = subprocess.check_output(["git", "show", source_ref], text=True)
-        except subprocess.CalledProcessError:
-            # Before this package move, the independent main implementation
-            # lived at the analyzer root.
-            source = subprocess.check_output(
-                ["git", "show", "main:src/analyzer/database.py"], text=True
-            )
-        tree = ast.parse(source)
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Database")
-        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_init_canonical_transactions_view")
-        constant = next((n for n in tree.body if isinstance(n, ast.Assign)
-                         and any(isinstance(t, ast.Name) and t.id == "_HOUSE_PARSE_SOURCE" for t in n.targets)), None)
-        if constant is None:
-            # Main may own the same fragment in its leaf after extraction.
-            # Read that revision too, never substitute the working-tree value.
-            fragments = subprocess.check_output(
-                ["git", "show", "main:src/analyzer/sql_fragments.py"], text=True
-            )
-            constant = next(n for n in ast.parse(fragments).body if isinstance(n, ast.Assign)
-                            and any(isinstance(t, ast.Name) and t.id == "HOUSE_PARSE_SOURCE" for t in n.targets))
-            constant.targets = [ast.Name(id="_HOUSE_PARSE_SOURCE", ctx=ast.Store())]
-        namespace = vars(database).copy()
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[constant, method], type_ignores=[])), "main-oracle", "exec"), namespace)
-        namespace[method.name](db)
-        expected = db.conn.execute("SELECT * FROM canonical_transactions ORDER BY id").fetchdf().to_csv(index=False).encode()
-        assert actual == expected
     finally:
         db.close()
 

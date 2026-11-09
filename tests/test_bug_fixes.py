@@ -117,7 +117,7 @@ class TestEntryPriceRawTickerFallback(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["BRK.B"], date(2024, 1, 1), date(2024, 1, 5))
+        result = self.db.prices.get_entry_prices(["BRK.B"], date(2024, 1, 1), date(2024, 1, 5))
         self.assertFalse(
             result.empty, "Entry price must be found via raw ticker fallback"
         )
@@ -146,7 +146,7 @@ class TestEntryPriceRawTickerFallback(DatabaseTestCase):
         )
         self.db.upsert_transactions(tx, source="house_pdf")
 
-        result = self.db.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 5))
+        result = self.db.prices.get_entry_prices(["AAPL"], date(2024, 1, 1), date(2024, 1, 5))
         self.assertFalse(result.empty)
         # Executable entry is next NYSE session: Jan2->Jan3 = 182.0.
         self.assertAlmostEqual(result.iloc[0]["entry_price"], 182.0)
@@ -497,7 +497,7 @@ class TestPriceAcquisitionCorrectness(DatabaseTestCase):
         self.db.conn.execute(
             "INSERT INTO prices VALUES ('BAD', DATE '2025-01-02', -10.0)"
         )
-        entries = self.db.get_entry_prices(
+        entries = self.db.prices.get_entry_prices(
             ["BAD"], date(2025, 1, 2), date(2025, 1, 2)
         )
         self.assertTrue(entries.empty)

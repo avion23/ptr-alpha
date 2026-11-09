@@ -252,15 +252,15 @@ def test_unconfigured_endpoint_and_broken_binding(tmp_path, monkeypatch, post):
 
 
 def test_parse_run_identity_of_the_lane_is_pinned(tmp_path, monkeypatch):
-    """sql_fragments.HOUSE_PARSE_SOURCE classifies these runs as gemini_ocr from
-    ``engines_attempted LIKE 'visionb%'``; a changed string silently drops canonical rows."""
+    """A run of this lane is classified gemini_ocr from the ``visionb`` engine prefix,
+    and that is the source stored with the run; a changed string drops canonical rows."""
     import re
 
-    import duckdb
-
+    from analyzer.ocr import ingestion
     from analyzer.ocr.contracts import ResultBundle
     from analyzer.ocr.coordinator import _engine_model_for
-    from analyzer.sql_fragments import HOUSE_PARSE_SOURCE
+    from analyzer.persistence.database import Database
+    from analyzer.persistence.parse_run_repository import ParseSource, parse_run_source
 
     work = bound_work(tmp_path, monkeypatch)
     parser_version = workers.row_validated_version(work.extraction_recipe)
@@ -271,10 +271,13 @@ def test_parse_run_identity_of_the_lane_is_pinned(tmp_path, monkeypatch):
     engines_attempted = _engine_model_for(result)
     assert engines_attempted == "visionb/glm-5.3-flash"
     assert glm.GLM_PARSER_VERSION == "v1-glm53-vision"
-    source, = duckdb.connect().execute(
-        f"SELECT {HOUSE_PARSE_SOURCE} FROM (SELECT ? AS parser_version, ? AS engines_attempted) parse_run",
-        [parser_version, engines_attempted]).fetchone()
-    assert source == "gemini_ocr"
+    assert parse_run_source(parser_version, engines_attempted) is ParseSource.GEMINI_OCR
+    with Database(tmp_path / "source.duckdb") as db:
+        ingestion.record_parse_run(db.conn, "pinned", 2024, "no_txs", 0, 0,
+                                   parser_version=parser_version,
+                                   engines_attempted=engines_attempted)
+        assert db.conn.execute(
+            "SELECT source FROM pdf_parse_runs WHERE doc_id = 'pinned'").fetchone() == ("gemini_ocr",)
 
 
 def test_staging_record_hash_ignores_review_stamps_of_older_records():

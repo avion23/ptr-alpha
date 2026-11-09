@@ -47,7 +47,7 @@ class MetadataRepository:
         Upserts the incoming rows, then deletes only docs actually removed
         from the archive, rather than a bulk DELETE + re-INSERT. This runs
         against a metadata table with no archive_year index (see
-        database._init_metadata_table): DuckDB 1.5.5's ART index corrupts
+        schema._init_metadata_table): DuckDB 1.5.5's ART index corrupts
         under repeated delete/upsert cycles on this table, leaving the index
         unable to match rows the table still holds.
         """
@@ -98,10 +98,3 @@ class MetadataRepository:
             [archive_year],
         ).fetchone()[0]
         return count > 0
-
-    def clear(self, archive_year: int) -> None:
-        self.conn.execute(
-            "DELETE FROM metadata WHERE archive_year = ?",
-            [archive_year],
-        )
-        logger.info("Cleared metadata for archive %s", archive_year)

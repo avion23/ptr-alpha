@@ -62,17 +62,16 @@ EXEMPT = {
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
-    "src/analyzer/persistence/database.py:Database._init_canonical_transactions_view": 4,  # Scope implementation itself.
-    "src/analyzer/persistence/database.py:Database._init_transactions_table": 1,  # Schema/history initialization.
-    "src/analyzer/persistence/database.py:Database.get_entry_prices": 1,  # Caller-owned repository forwarding.
-    "src/analyzer/persistence/database.py:Database.get_house_transactions": 1,  # Caller-owned repository forwarding.
+    "src/analyzer/persistence/canonical_view.py:create_canonical_view": 4,  # Scope implementation itself.
+    "src/analyzer/persistence/schema.py:_init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_by_date_range": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_for_doc": 1,  # Current document inspection.
-    "src/analyzer/persistence/database.py:Database.get_unresolved_house_doc_ids": 1,  # Current ingestion work queue.
+    "src/analyzer/persistence/canonical_view.py:terminal_run_exists": 1,  # Shared acceptance predicate of the view and the readiness check.
+    "src/analyzer/persistence/ticker_overlay_repository.py:TickerOverlayRepository.apply_ticker_fills": 2,  # Caller-owned scope: Database.apply_ticker_fills binds the date.
     "src/analyzer/persistence/database.py:Database.mark_house_generation_parse_complete": 2,  # Ingestion reconciliation.
     "src/analyzer/persistence/database.py:Database.promote_house_archive": 3,  # Current generation promotion.
-    "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 7,  # Persistence/history maintenance.
+    "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 6,  # Persistence/history maintenance.
     "src/analyzer/download.py:preserve_existing_fields": 1,  # Reparse repair preserves existing fields.
     "src/analyzer/freshness.py:house_ingestion_freshness": 1,  # Monitoring aggregate: newest House disclosure date, not decision selection.
     "src/analyzer/house_refresh.py:complete_house_refresh": 1,  # Refresh reporting and generation finalization, not decision selection.
@@ -81,14 +80,10 @@ EXEMPT = {
     "src/analyzer/persistence/price_repository.py:PriceRepository.get_entry_prices": 2,  # Caller-owned repository loader.
     "src/analyzer/row_history.py:accept_corrections": 2,  # Acceptance-history maintenance itself.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.count_for_docs": 1,  # Current document audit.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.delete_for_doc": 2,  # Persistence/history maintenance.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.exists": 1,  # Current ingestion cache check.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_date_range": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_by_year": 1,  # Caller-owned repository loader.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_for_doc": 1,  # Current document inspection.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_house_by_year": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.get_skill_history": 1,  # Caller-owned skill loader.
-    "src/analyzer/persistence/transaction_repository.py:TransactionRepository.house_exists": 1,  # Current ingestion cache check.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.merge_source_refresh": 3,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:TransactionRepository.upsert": 4,  # Persistence/deduplication.
     "src/analyzer/persistence/transaction_repository.py:drop_already_stored": 1,  # Ingestion deduplication.

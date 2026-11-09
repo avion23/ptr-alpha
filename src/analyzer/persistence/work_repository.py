@@ -235,12 +235,12 @@ class WorkRepository:
                                   path: str, state: str, detail: dict,
                                   in_transaction=False) -> dict:
         """Append an immutable decision and advance only the still-current attempt."""
-        if state not in {"accepted", "verified_empty", "needs_review", "blocked"}:
+        expected_outcome = {"accepted": "candidate", "verified_empty": "verified_empty",
+                            "needs_review": "needs_review", "blocked": "blocked"}.get(state)
+        if expected_outcome is None:
             raise ValueError("Unsupported admission decision state")
         if not isinstance(detail, dict):
             raise TypeError("Admission decision detail must be a dictionary")
-        expected_outcome = {"accepted": "candidate", "verified_empty": "verified_empty",
-                            "needs_review": "needs_review", "blocked": "blocked"}[state]
         if decision.outcome.value != expected_outcome:
             raise ValueError("Decision outcome does not match disposition")
         from analyzer.ocr.workers import load_result

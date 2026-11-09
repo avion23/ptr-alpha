@@ -68,7 +68,7 @@ DEFAULT_MAX_STALENESS_DAYS = 30
 
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}([.-][A-Z]{1,2})?$")
 # Non-equity identifiers rejected by the canonical transaction validation
-# matrix (database._validate_ticker_origin_matrix) must not request prices.
+# matrix (source_refresh_validation.validate_ticker_origin_matrix) must not request prices.
 RESERVED_NON_EQUITY_TOKENS = frozenset(
     {"COUPON", "BOND", "BONDS", "NOTE", "NOTES", "STOCK", "TICKER"}
 )

@@ -27,9 +27,10 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
 | `src/analyzer/persistence/` | DuckDB database facade and repositories for canonical views, generations, provenance, prices, and parse reports |
 | `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
-| `src/analyzer/member_ranking/buyer_scoring.py` | Public-equity filtering and purchase preparation |
+| `src/analyzer/trade_eligibility.py` | Which rows are usable equity purchases or sales, with the exclusion reason |
+| `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), row validation and admission |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
-| `scripts/` | Audits, reparsing, OCR, staging, reconciliation, refresh, and operational tools |
+| `scripts/` | Price refresh and certification, doctor, rebuild and audit tools |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |
 
@@ -58,25 +59,13 @@ Official House and Senate sources remain authoritative and are stored together i
 
 The model partially pools each member's matured Q1 observations under a normal-normal prior. A unit is a 90-day block: for one member and ticker, a block starts at the first purchase and absorbs later purchases less than 90 days after it, so units never share Q1 days. Its episodes must have been disclosed and their Q1 outcome windows must have closed before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the amount of history. This is a statistical estimate, not a causal finding that the member trades on inside information.
 
-For `recommend --as-of t --rule summed-edge`, a purchase (or sale) is active when it was disclosed by `t` and `t` is no later than 90 days after its **disclosure** date. This is the default rule. The stock edge is
+For `recommend --as-of t`, a purchase (or sale) is active when it was disclosed by `t` and `t` is no later than 90 days after its **disclosure** date. The stock edge is
 
 ```text
 edge = A_buy (m - mu) - A_sell max(m - mu, 0)
 ```
 
-where `A_buy` and `A_sell` mark active member-stock purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). The summed-edge rule ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 (members cannot be told apart) `recommend` prints a warning and ranks by the buyers' unit-weighted raw mean excess over `mu`. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
-
-`recommend` also accepts `--rule oldtool-july` and `--rule oldtool-august`. Each reconstructs its corresponding historical member-track-record ranking over a 90-day public-disclosure window. It ranks every ticker with at least two distinct buyers and a positive score, shows `num_buyers` so three-or-more-buyer names are visible, and prints the window size (purchases, tickers, latest disclosure) and how many tickers the positive-only filter removed. If no ticker has two buyers it prints the top single-buyer tickers, labelled as such. Top-20 cap. The two variants retain their different training windows. The port uses Bioguide identity and current purchase eligibility; its output prints those adaptations and the legacy label convention. The July port applies a positive-only filter even though that filter was absent from its original version.
-
-Legacy ranking labels start at the first close **on or after disclosure**. That is neither Q1 (the member's own purchase, starting on or after transaction date) nor Q2 (a hypothetical follower, starting strictly after disclosure). The legacy buyer-history average is not a summed posterior edge or a profit forecast.
-
-All three recommendation rules display committee jurisdiction for their already-selected buyers. `within` means at least one buyer has a supported match; `outside` requires every buyer to be known outside the frozen crosswalk; otherwise the flag is `unknown`. Repeated purchases do not multiply buyer counts. The flag does not change rankings. Classification uses exact SIC-4 study ranges and transaction-quarter committee assignments; SIC is current, not point-in-time, and missing or ambiguous inputs remain unknown.
-
-### Old-list reconstruction
-
-The July and August old-list rules are selectable through `recommend --rule`; their historical variants remain distinct.
-
-The 2026-11-06 reconstruction reported positive 90-day SPY-relative point estimates for both old-list variants: **August +1.27 percentage points** and **July +2.30 percentage points**. These historical point estimates do not establish a repeatable edge or verified follower profitability; the reconstruction used a later data vintage, had missing prices, and evaluated multiple specifications. This is not a verdict on the member-informedness hypothesis.
+where `A_buy` and `A_sell` mark active member-stock purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). `recommend` ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 (members cannot be told apart) `recommend` prints a warning and ranks by the buyers' unit-weighted raw mean excess over `mu`. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
 
 ## Return math and first-principles boundary
 
@@ -109,7 +98,7 @@ Q1 is used to estimate and test member informedness. Q2 is a separate measure of
 ### What remains heuristic research
 
 - the normal-normal member hierarchy, winsorisation, and stock-signal assumptions;
-- validation sensitivity results and the legacy July/August rule variants, which use different training windows and legacy disclosure-start labels.
+- validation sensitivity results and legacy disclosure-start labels.
 
 These are modeling assumptions and research choices, not laws of the data-generating process.
 
@@ -150,24 +139,21 @@ Common commands:
 | `ptr-alpha fetch --year 2026` | Acquire/reconcile official House archive PDFs |
 | `ptr-alpha parse --year 2026` | Parse cached House PDFs into a generation |
 | `ptr-alpha parse --year 2026 --gemini-ocr` | Add optional Gemini recovery for unresolved PDFs |
-| `ptr-alpha refresh --year 2026` | Official House fetch + parse refresh |
+| `ptr-alpha refresh --year 2026` | Official House fetch + deterministic parse; never calls a vision model |
 | `ptr-alpha fill-tickers --model-dir MODEL --reference-snapshot SNAPSHOT --manifest NEW.json --data-dir data` | Apply missing ticker fills from the accepted frozen v2 resolver and publish one snapshot; writes a new source-bound manifest |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
-| `ptr-alpha recommend --as-of 2026-11-01 --rule summed-edge --top 25` | Default: rank active stocks by summed member posterior edge |
-| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-july` | Positive-only reconstruction of the July old-tool rule (>=2 buyers); legacy top 20 cap |
-| `ptr-alpha recommend --as-of 2026-11-01 --rule oldtool-august` | Positive-only reconstruction of the August old-tool rule (>=2 buyers); legacy top 20 cap |
+| `ptr-alpha recommend --as-of 2026-11-01 --top 25` | Rank active stocks by summed member posterior edge |
 | `ptr-alpha member-score-eval` | Measure member persistence, calibration, and stock adding-up; reports measurements, not a verdict |
-| `ptr-alpha jurisdiction-eval --data-dir SNAPSHOT_DATA --output NEW.json` | Signed purchase/sale committee-jurisdiction contrast; writes a result file |
 | `ptr-alpha pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |
 | `ptr-alpha health` | Candidate-window coverage and end-product freshness |
 | `ptr-alpha snapshot` | Explicitly write a reproducible price snapshot |
 
-`member-score`, `recommend`, `member-score-eval`, `jurisdiction-eval`, `health`, and `snapshot` read a pinned published
+`member-score`, `recommend`, `member-score-eval`, `health`, and `snapshot` read a pinned published
 database version when publication is configured, not the writer's working file.
 An active owner without a published snapshot is an error, not permission to
 read the working database. Unowned standalone databases without publication
-remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot. `jurisdiction-eval` writes its explicitly requested result file, not the database.
+remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot.
 
 The database is single-owner, not a collection of independent writer services.
 Writable `Database` instances acquire ownership before connecting. Raw repair

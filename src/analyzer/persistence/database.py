@@ -82,6 +82,7 @@ class Database:
         self._read_only = read_only
         self._owner = None
         self._closed = False
+        self._canonical_as_of: date | None = None
         try:
             if read_only:
                 read_path = resolve_read_path(db_path)
@@ -213,17 +214,22 @@ class Database:
     def source_reports(self) -> SourceReportRepository:
         return self._source_reports
 
-    def apply_ticker_fills(self, manifest: str | Path) -> dict[str, int]:
+    def apply_ticker_fills(
+        self, manifest: str | Path, as_of: date | None = None
+    ) -> dict[str, int]:
         """Apply a source-identity-bound ticker manifest under writer ownership.
 
-        Overlay knowledge begins at batch application time. Historical
-        ``canonical_as_of`` views never backdate a later resolution.
+        Manifest rows are matched against the canonical rows of ``as_of``;
+        ``None`` means today's UTC date, sampled here. Overlay knowledge begins
+        at batch application time. Historical ``canonical_as_of`` views never
+        backdate a later resolution.
         """
         if self._read_only or self._closed:
             raise DatabaseError("Ticker fills require an open writer database")
-        return self._ticker_overlay.apply_ticker_fills(
-            manifest, canonical_as_of=self.canonical_as_of
-        )
+        if as_of is None:
+            as_of = datetime.now(timezone.utc).date()
+        with self.canonical_as_of(as_of):
+            return self._ticker_overlay.apply_ticker_fills(manifest)
 
     # -- schema init (stays here) ---------------------------------------------
 
@@ -417,7 +423,9 @@ class Database:
         use the current row-selection policy; after a policy change, their
         recomputation is counterfactual, not a rewritten historical receipt.
         """
-        previous = getattr(self, "_canonical_as_of", None)
+        if as_of is None:
+            raise TypeError("canonical_as_of requires a date; the unscoped view is the default")
+        previous = self._canonical_as_of
         cutoff = pd.Timestamp(as_of).date()
         self._init_canonical_transactions_view(cutoff, temporary=True)
         self._canonical_as_of = cutoff
@@ -1230,7 +1238,7 @@ class Database:
                     completed_at = COALESCE(completed_at, ?)
                 WHERE archive_year = ? AND generation_id = ?
                 """,
-                [datetime.now(), archive_year, generation_id],
+                [datetime.now(timezone.utc), archive_year, generation_id],
             )
             self.conn.execute(
                 """

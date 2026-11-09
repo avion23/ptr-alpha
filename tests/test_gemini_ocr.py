@@ -1616,8 +1616,8 @@ def test_unreviewed_no_transactions_preserves_legacy_null_and_unrelated_rows(tmp
         "INSERT INTO metadata (doc_id, first_name, last_name, filing_date, filing_type, fetched_at) VALUES ('no-txs', 'Jane', 'Doe', TIMESTAMP '2024-01-20', 'P', CURRENT_TIMESTAMP)"
     )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) "
-        "VALUES ('no-txs', 2024, 'v3', 'zero_rows', '', 0, 0)"
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) "
+        "VALUES ('no-txs', 2024, 'v3', 'zero_rows', '', 0, 0, 'house_pdf')"
     )
     db.conn.execute(
         """INSERT INTO transactions (
@@ -1713,11 +1713,11 @@ def test_work_selection_uses_current_db_not_progress(tmp_path):
             [doc_id],
         )
         db.conn.execute(
-            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES (?, 2024, 'v3', 'zero_rows', '', 0, 0)",
+            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES (?, 2024, 'v3', 'zero_rows', '', 0, 0, 'house_pdf')",
             [doc_id],
         )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES ('done', 2024, ?, 'success', '', 1, 1)",
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES ('done', 2024, ?, 'success', '', 1, 1, 'gemini_ocr')",
         [gemini_ocr_common.GEMINI_PARSER_VERSION],
     )
     artifact = b"%PDF-terminal-state"
@@ -1759,7 +1759,7 @@ def test_work_selection_uses_current_db_not_progress(tmp_path):
         ["test-house-generation", digest],
     )
     db.conn.execute(
-        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count) VALUES ('rejected', 2024, ?, 'rejected', '', 301, 0)",
+        "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, engines_attempted, raw_row_count, transaction_count, source) VALUES ('rejected', 2024, ?, 'rejected', '', 301, 0, 'gemini_ocr')",
         [gemini_ocr_common.GEMINI_PARSER_VERSION],
     )
     db.close()

@@ -24,6 +24,7 @@ import duckdb
 from pathlib import Path
 
 from analyzer.persistence.database import Database
+from analyzer.persistence.parse_run_repository import parse_run_source
 from analyzer.ocr.common import (
     GEMINI_PARSER_VERSION,
     MODEL,
@@ -1405,6 +1406,7 @@ def record_parse_run(
     ingestion_generation: str | None = None,
     engines_attempted: str = MODEL,
 ):
+    source = parse_run_source(parser_version, engines_attempted)
     identity = [
         str(doc_id),
         parser_version,
@@ -1431,8 +1433,8 @@ def record_parse_run(
         INSERT INTO pdf_parse_runs (
             doc_id, year, parser_version, status, engines_attempted,
             raw_row_count, transaction_count, error_message,
-            artifact_sha256, ingestion_generation, parsed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            artifact_sha256, ingestion_generation, parsed_at, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             str(doc_id),
@@ -1445,7 +1447,8 @@ def record_parse_run(
             error_message[:1000],
             artifact_sha256,
             ingestion_generation,
-            datetime.datetime.now(),
+            datetime.datetime.now(datetime.timezone.utc),
+            source,
         ],
     )
     # New schemas bind acceptance to the exact persisted source rowset rather
@@ -1456,11 +1459,11 @@ def record_parse_run(
             """UPDATE pdf_parse_runs SET rowset_created_at = (
                 SELECT MAX(created_at) FROM transactions WHERE doc_id = ?
                   AND artifact_sha256 IS NOT DISTINCT FROM ?
-                  AND ingestion_generation IS NOT DISTINCT FROM ? AND source = 'gemini_ocr')
+                  AND ingestion_generation IS NOT DISTINCT FROM ? AND source = ?)
                 WHERE doc_id = ? AND parser_version = ?
                   AND artifact_sha256 IS NOT DISTINCT FROM ?
                   AND ingestion_generation IS NOT DISTINCT FROM ?""",
-            [str(doc_id), artifact_sha256, ingestion_generation, *identity],
+            [str(doc_id), artifact_sha256, ingestion_generation, source, *identity],
         )
 
 

@@ -36,9 +36,9 @@ def test_canonical_asof_preserves_live_and_restores_historical_generations(tmp_p
         }]), source='house_pdf')
         db.conn.execute("UPDATE transactions SET created_at = ? WHERE ingestion_generation = ?", [promoted, generation])
         db.conn.execute(
-            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, status, transaction_count, "
+            "INSERT INTO pdf_parse_runs (doc_id, year, parser_version, source, status, transaction_count, "
             "artifact_sha256, ingestion_generation, parsed_at) VALUES "
-            "('20034202', 2026, 'pdftotext', 'success', 1, 'same-pdf', ?, ?)",
+            "('20034202', 2026, 'pdftotext', 'house_pdf', 'success', 1, 'same-pdf', ?, ?)",
             [generation, promoted],
         )
     db.close()

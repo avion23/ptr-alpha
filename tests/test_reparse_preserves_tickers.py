@@ -43,7 +43,7 @@ def _merge_path(db: Database, df: pd.DataFrame) -> pd.DataFrame:
     """Apply the protected re-parse path: preserve, delete, reinsert."""
     df = preserve_existing_fields(df, db)
     for doc_id in df["doc_id"].unique():
-        db.delete_transactions_for_doc(doc_id)
+        db.conn.execute("DELETE FROM transactions WHERE doc_id = ?", [doc_id])
     db.upsert_transactions(df, source="house_pdf")
     return df
 

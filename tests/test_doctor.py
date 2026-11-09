@@ -15,6 +15,8 @@ from unittest import TestCase
 
 import duckdb
 
+from .conftest import seed_price
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -33,11 +35,10 @@ def _install_crontab_fixture(root: Path, env: dict[str, str]) -> None:
 
 def _build_canonical(path: Path, *, fresh_dividends: bool) -> None:
     con = duckdb.connect(str(path))
-    con.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
     from analyzer.persistence.price_repository import previous_nyse_session
 
     fresh = previous_nyse_session(date.today() - timedelta(days=1)).date()
-    con.execute("INSERT INTO prices VALUES ('AAPL', ?, 1.0)", [fresh])
+    seed_price(con, "AAPL", fresh)
     con.execute(
         "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
     )
@@ -48,8 +49,6 @@ def _build_canonical(path: Path, *, fresh_dividends: bool) -> None:
     con.execute(
         "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
     )
-    con.execute("CREATE TABLE price_generation_state (comparability VARCHAR)")
-    con.execute("INSERT INTO price_generation_state VALUES ('comparable')")
     if fresh_dividends:
         con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
     con.close()

@@ -3,6 +3,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,6 +133,15 @@ def put_prices(db, prices: pd.DataFrame, status: Comparability = Comparability.C
         states.append((ticker, generation, status, None, "test fixture"))
     store_generations(db, entries)
     set_generation_states(db, states)
+
+
+def seed_price(con, ticker: str, day, status: Comparability = Comparability.COMPARABLE) -> None:
+    """One served close of ``ticker`` on ``day`` in a raw connection."""
+    put_prices(
+        SimpleNamespace(conn=con),
+        pd.DataFrame({ticker: [1.0]}, index=pd.DatetimeIndex([day])),
+        status,
+    )
 
 
 class DatabaseTestCase(unittest.TestCase):

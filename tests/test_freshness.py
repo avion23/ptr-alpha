@@ -15,6 +15,8 @@ from analyzer.freshness import (
 )
 from analyzer.persistence.price_repository import previous_nyse_session
 
+from .conftest import seed_price
+
 
 def _fresh_session() -> date:
     return previous_nyse_session(date.today() - timedelta(days=1)).date()
@@ -22,11 +24,8 @@ def _fresh_session() -> date:
 
 def _conn_with_prices(max_date) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
-    con.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
     if max_date is not None:
-        con.execute(
-            "INSERT INTO prices VALUES ('AAPL', ?, 1.0)", [max_date]
-        )
+        seed_price(con, "AAPL", max_date)
     return con
 
 
@@ -119,8 +118,7 @@ class EndToEndChecksTest(TestCase):
 
     def test_fed_pipeline_passes_every_check(self):
         con = duckdb.connect(":memory:")
-        con.execute("CREATE TABLE prices (ticker VARCHAR, date DATE, close DOUBLE)")
-        con.execute("INSERT INTO prices VALUES ('AAPL', ?, 1.0)", [_fresh_session()])
+        seed_price(con, "AAPL", _fresh_session())
         con.execute(
             "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
         )

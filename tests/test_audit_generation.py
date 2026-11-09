@@ -19,6 +19,8 @@ import pytest
 
 from analyzer.persistence.database import Database
 
+from .conftest import put_prices
+
 from scripts.audit_generation import (
     PINNED_CANARY_COUNTS,
     audit_database,
@@ -465,7 +467,7 @@ def test_staged_verify_preserves_check_count_and_output(tmp_path, monkeypatch, c
     )
     db.conn.execute("UPDATE transactions SET chamber = 'senate' WHERE source = 'senate_efd'")
     db.conn.execute("UPDATE source_reports SET chamber = 'senate' WHERE source = 'senate_efd'")
-    db.conn.execute("INSERT INTO prices VALUES ('SPY', '2026-07-01', 100.0)")
+    put_prices(db, pd.DataFrame({"SPY": [100.0]}, index=pd.to_datetime(["2026-07-01"])))
     db.close()
 
     price_fields = {

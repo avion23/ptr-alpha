@@ -148,14 +148,15 @@ def test_bulk_repair_does_not_make_repaired_doc_valid_in_the_past(tmp_path):
     db.conn.execute("UPDATE transactions SET created_at='2026-08-02'")
     db.conn.execute("UPDATE pdf_parse_runs SET transaction_count=2")
     with db.canonical_as_of(date(2026, 9, 21)):
-        assert db.get_transactions(2026).empty
+        # Per-row admission: the impossible sibling is hidden, the valid row is not.
+        assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
     db.close()
     (tmp_path / "manifest.json").write_text(json.dumps({"house": {}}))
     load_script("rebuild_staged").repair_audit_gaps(SimpleNamespace(staging=str(tmp_path)))
     db = Database(path)
     try:
         with db.canonical_as_of(date(2026, 9, 21)):
-            assert db.get_transactions(2026).empty
+            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
         with db.canonical_as_of(date.today()):
             assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
         assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone()[0] == 1

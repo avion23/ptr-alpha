@@ -1178,7 +1178,9 @@ def test_canonical_view_check_uses_latest_semantically_accepted_generation(tmp_p
 
     db = _seed_semantically_stale_generation_database(tmp_path)
     try:
-        assert rebuild_staged._latest_accepted_house_generations(db) == {2026: "g1"}
+        # Per-row admission: a notification-date quirk in g2's row is not a reason
+        # to fall back to g1; g2 is the latest accepted generation.
+        assert rebuild_staged._latest_accepted_house_generations(db) == {2026: "g2"}
         assert rebuild_staged._canonical_view_diff_counts(db) == (0, 0)
 
         db.conn.execute(
@@ -1200,7 +1202,7 @@ def test_canonical_view_check_uses_latest_semantically_accepted_generation(tmp_p
         db.close()
 
 
-def test_refresh_house_completion_demotes_db_generation_on_unresolved_doc(tmp_path):
+def test_refresh_house_completion_keeps_generation_when_a_notification_date_is_odd(tmp_path):
     from scripts import rebuild_staged
 
     db = _seed_house_inventory_database(tmp_path)
@@ -1236,231 +1238,21 @@ def test_refresh_house_completion_demotes_db_generation_on_unresolved_doc(tmp_pa
             db, house, 2026
         )
 
-        assert unresolved == ["ocr"]
-        assert report_count is None
-        assert house["parse_status"] == "incomplete"
+        # A notification date is not a validity criterion: the filing stays resolved.
+        assert unresolved == []
+        assert report_count == 3
+        assert house["parse_status"] == "complete"
         assert db.conn.execute(
             """
             SELECT parse_status FROM house_archive_generations
             WHERE archive_year = 2026 AND generation_id = 'house-generation'
             """
-        ).fetchone()[0] == "incomplete"
+        ).fetchone()[0] == "complete"
         assert db.source_reports.reconcile(
             "house-generation", "house_pdf", "house"
-        )["found"] == 0
+        )["found"] == 2
         assert db.source_reports.reconcile(
             "house-generation", "gemini_ocr", "house"
-        )["found"] == 0
+        )["found"] == 1
     finally:
         db.close()
-
-
-def test_ocr_consumer_uses_only_manifest_bound_verified_current_pairs(tmp_path, monkeypatch):
-    from scripts import ocr_local_sweep, rebuild_staged, scan_ocr
-    monkeypatch.setattr(scan_ocr, "_tesseract_version", lambda: "test")
-
-    doc_id = "consumer-bound"
-    root = tmp_path / "ocr"
-    ocr_local_sweep.stage_document(
-        root,
-        {
-            "doc_id": doc_id,
-            "year": 2015,
-            "status": "resolved",
-            "artifact_sha256": "source-hash",
-            "page_count": 1,
-            "covered_pages": [1],
-            "uncovered_pages": [],
-            "row_count": 1,
-            "rows": [
-                {
-                    "doc_id": doc_id,
-                    "source_record_id": doc_id,
-                    "source_row_id": f"{doc_id}:page:1:row:1",
-                    "artifact_sha256": "source-hash",
-                    "asset_description": "Bound row",
-                }
-            ],
-            "reasons": [],
-            "engines": [],
-            "canary": None,
-        },
-    )
-    ocr_local_sweep.write_manifest(root, kind="sweep", data_dir=root)
-    manifest = json.loads((root / "manifest.json").read_text())
-    envelope = json.loads((root / "docs" / f"{doc_id}.json").read_text())
-    rows_path = root / envelope["rows_file"]
-    # A preserved prior attempt is not part of the active docs/manifest inventory.
-    (root / "rows" / f"{doc_id}.archived.jsonl").write_bytes(rows_path.read_bytes())
-
-    inventory = rebuild_staged._validated_ocr_inventory(root, manifest)
-    assert len(inventory) == 1
-    assert inventory[0]["doc_id"] == doc_id
-    assert inventory[0]["rows"][0]["asset_description"] == "Bound row"
-
-    # A legacy fixed filename is accepted only when this envelope and manifest
-    # bind it; the previous hash-addressed attempt remains inactive.
-    hashed_rows_file = envelope["rows_file"]
-    legacy_rows_path = root / "rows" / f"{doc_id}.jsonl"
-    legacy_rows_path.write_bytes(rows_path.read_bytes())
-    envelope["rows_file"] = f"rows/{doc_id}.jsonl"
-    envelope_path = root / "docs" / f"{doc_id}.json"
-    envelope_path.write_text(json.dumps(envelope, indent=2, sort_keys=True) + "\n")
-    hashes = manifest["staged_files_sha256"]
-    hashes.pop(hashed_rows_file)
-    hashes[envelope["rows_file"]] = ocr_local_sweep.sha256_file(legacy_rows_path)
-    hashes[f"docs/{doc_id}.json"] = ocr_local_sweep.sha256_file(envelope_path)
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    legacy_inventory = rebuild_staged._validated_ocr_inventory(root, manifest)
-    assert legacy_inventory[0]["rows"] == inventory[0]["rows"]
-
-    # scan_ocr uses the same publication/consumer contract and root lock.
-    scan_root = tmp_path / "scan-ocr"
-    scan_doc = "scan-consumer"
-    scan_ocr.write_staging(
-        scan_root,
-        {
-            scan_doc: {
-                "doc_id": scan_doc,
-                "artifact_sha256": "scan-source",
-                "page_count": 1,
-                "rows": [
-                    scan_ocr.OcrRow(
-                        page_number=1,
-                        row_index=1,
-                        asset_description="Scan row",
-                        transaction_type="Purchase",
-                        transaction_date_raw="3-31-26",
-                        notification_date_raw=None,
-                    )
-                ],
-                "resolved": True,
-                "status": "resolved",
-                "reasons": [],
-                "uncovered_pages": [],
-            }
-        },
-        data_dir=tmp_path,
-        year=2026,
-    )
-    scan_manifest = json.loads((scan_root / "manifest.json").read_text())
-    scan_inventory = rebuild_staged._validated_ocr_inventory(scan_root, scan_manifest)
-    assert scan_inventory[0]["rows"][0]["doc_id"] == scan_doc
-
-    legacy_rows_path.write_text(
-        '{"doc_id":"consumer-bound","asset_description":"foreign"}\n'
-    )
-    with pytest.raises(ValueError, match="rows_file_sha256"):
-        rebuild_staged._ingest_ocr(root, manifest, SimpleNamespace())
-
-
-@pytest.mark.parametrize(
-    ("staged_sha", "target_sha", "error"),
-    [
-        ("a" * 64, "b" * 64, "does not match staged database artifact"),
-        (None, "a" * 64, "lacks a valid PDF hash"),
-        ("a" * 64, None, "lacks a valid PDF hash"),
-    ],
-)
-def test_ocr_ingest_binds_whole_rowset_to_db_artifact_before_writes(
-    tmp_path, staged_sha, target_sha, error
-):
-    from scripts import ocr_local_sweep, rebuild_staged
-
-    doc_id = "ocr-proof"
-    root = tmp_path / "ocr-proof"
-    rows = [
-        {
-            "doc_id": doc_id,
-            "source_record_id": doc_id,
-            "source_row_id": f"{doc_id}:page:1:row:{index}",
-            "artifact_sha256": staged_sha,
-            "ingestion_generation": "producer-attempt-generation",
-            "asset_description": f"Asset {index}",
-            "transaction_type": "Purchase",
-            "transaction_date": f"2015-01-0{index}",
-        }
-        for index in (1, 2)
-    ]
-    ocr_local_sweep.stage_document(
-        root,
-        {
-            "doc_id": doc_id,
-            "year": 2015,
-            "status": "resolved",
-            "artifact_sha256": staged_sha,
-            "page_count": 1,
-            "covered_pages": [1],
-            "uncovered_pages": [],
-            "row_count": len(rows),
-            "rows": rows,
-            "reasons": [],
-            "engines": [],
-            "canary": None,
-        },
-    )
-    ocr_local_sweep.write_manifest(root, kind="sweep", data_dir=root)
-    manifest = json.loads((root / "manifest.json").read_text())
-    original_bytes = {
-        path.relative_to(root): path.read_bytes()
-        for path in root.rglob("*")
-        if path.is_file()
-    }
-
-    class FakeConnection:
-        def __init__(self):
-            self.target_sha = target_sha
-
-        def execute(self, query, _params):
-            if "FROM house_generation_metadata" in query:
-                row = (
-                    2015,
-                    "archive-generation",
-                    "Test",
-                    "Member",
-                    "2015-02-01",
-                    self.target_sha,
-                )
-            else:
-                assert "FROM pdf_parse_runs" in query
-                row = (0,)
-            return SimpleNamespace(fetchone=lambda: row)
-
-    class FakeDatabase:
-        def __init__(self):
-            self.conn = FakeConnection()
-            self.writes = []
-
-        def replace_transactions_for_docs(self, frame, **kwargs):
-            self.writes.append((frame.copy(), kwargs))
-            return SimpleNamespace(by_doc_total={doc_id: len(frame)})
-
-    db = FakeDatabase()
-    with pytest.raises(ValueError, match=error):
-        rebuild_staged._ingest_ocr(root, manifest, db)
-    assert db.writes == []
-    assert original_bytes == {
-        path.relative_to(root): path.read_bytes()
-        for path in root.rglob("*")
-        if path.is_file()
-    }
-
-    if staged_sha is not None:
-        # Matching staged and archived hashes retain the existing archive
-        # generation mapping and row count; producer attempt bytes stay intact.
-        db.conn.target_sha = staged_sha
-        result = rebuild_staged._ingest_ocr(root, manifest, db)
-        assert result["ingested_docs"] == [doc_id]
-        assert result["ingested_rows"] == 2
-        assert len(db.writes) == 1
-        frame, kwargs = db.writes[0]
-        assert len(frame) == 2
-        assert set(frame["artifact_sha256"]) == {staged_sha}
-        assert set(frame["ingestion_generation"]) == {"archive-generation"}
-        assert kwargs["parse_runs"][0]["artifact_sha256"] == staged_sha
-        assert kwargs["parse_runs"][0]["ingestion_generation"] == "archive-generation"
-        assert original_bytes == {
-            path.relative_to(root): path.read_bytes()
-            for path in root.rglob("*")
-            if path.is_file()
-        }

@@ -77,7 +77,8 @@ def test_repeated_lots_remain_distinct_and_replay_is_idempotent(candidate):
 
 @pytest.mark.parametrize("trade,notification,expected_sources,local_status,state", [
     ("2025-01-21", "2025-01-21", ["gemini_ocr"], "invalidated", "accepted"),
-    ("2025-01-15", "2025-01-14", ["gemini_ocr"], "invalidated", "accepted"),
+    ("2025-01-15", "2025-01-14", ["house_pdf"], "success", "needs_review"),
+    ("2025-01-15", None, ["house_pdf"], "success", "needs_review"),
     ("2025-01-15", "2025-01-15", ["house_pdf"], "success", "needs_review"),
 ])
 def test_only_invalid_local_rows_can_be_replaced(candidate, trade, notification, expected_sources, local_status, state):

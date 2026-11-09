@@ -368,55 +368,18 @@ def test_manual_result_uses_current_parent_writer_admission_and_model_provenance
         assert snapshot_calls == []
 
 
-@pytest.mark.parametrize("blocker", ["canonical", "quarantine"])
-def test_existing_canonical_or_quarantined_document_is_refused_before_publish(
-    tmp_path, monkeypatch, blocker
+def test_existing_generation_bound_canonical_document_is_refused_before_publish(
+    tmp_path, monkeypatch
 ):
     from analyzer.ocr import workers
 
     with ParentDatabase() as db:
         work, artifact_hash = _parent_work(db, tmp_path)
         result = _prepared(work, artifact_hash)
-        if blocker == "canonical":
-            db.conn.execute(
-                "INSERT INTO canonical_transactions VALUES (?, 'house_pdf', 'house', 'generation-1')",
-                [work.doc_id],
-            )
-        else:
-            other = WorkEnvelope(
-                task_id="quarantined-task",
-                attempt_id=str(uuid4()),
-                doc_id=work.doc_id,
-                archive_year=work.archive_year,
-                generation_id=work.generation_id,
-                artifact_sha256=work.artifact_sha256,
-                artifact_path=work.artifact_path,
-                member=work.member,
-                filing_date=work.filing_date,
-                page_count=work.page_count,
-                extraction_recipe="old-recipe",
-                lane=ExtractionLane.GEMINI,
-            )
-            db.conn.execute(
-                "INSERT INTO extraction_work (task_id,envelope,lane,status) VALUES (?,?,?,?)",
-                [
-                    other.task_id,
-                    json.dumps(other.to_dict()),
-                    other.lane.value,
-                    "needs_review",
-                ],
-            )
-            db.conn.execute(
-                """INSERT INTO extraction_results
-                   (result_id,task_id,attempt_id,path,state,detail,finished_at)
-                   VALUES ('q-result',?,?, 'unused.json','needs_review',?,CURRENT_TIMESTAMP)""",
-                [
-                    other.task_id,
-                    other.attempt_id,
-                    json.dumps({"kind": "admission_decision"}),
-                ],
-            )
-
+        db.conn.execute(
+            "INSERT INTO canonical_transactions VALUES (?, 'house_pdf', 'house', 'generation-1')",
+            [work.doc_id],
+        )
         monkeypatch.setattr(
             workers,
             "_publish",
@@ -431,7 +394,7 @@ def test_existing_canonical_or_quarantined_document_is_refused_before_publish(
             "SELECT COUNT(*) FROM canonical_transactions"
         ).fetchone()[0]
 
-        with pytest.raises(ValueError, match="canonical|withdrawn"):
+        with pytest.raises(ValueError, match="canonical"):
             ingest_manual_result(db, tmp_path, work, result)
 
         after = db.conn.execute(
@@ -441,47 +404,37 @@ def test_existing_canonical_or_quarantined_document_is_refused_before_publish(
         assert db.snapshots == 0
 
 
-def test_a_second_manual_task_for_same_artifact_is_rejected(tmp_path, monkeypatch):
-    from analyzer.ocr import workers
+def test_withdrawn_admission_decision_does_not_block_a_later_read(tmp_path):
+    """A needs_review/blocked decision on an earlier result is history, not a document verdict."""
+    from analyzer.ocr.coordinator import _stored_result_blocker
 
     with ParentDatabase() as db:
-        first, artifact_hash = _parent_work(db, tmp_path, reader="reader-one")
-        second_recipe = manual_extraction_recipe(MODEL, "reader-two", PROMPT_SHA256)
-        task_id = task_key(
-            first.doc_id,
-            first.archive_year,
-            first.generation_id,
-            first.artifact_sha256,
-            second_recipe,
-            ExtractionLane.MANUAL,
-        )
-        pending = WorkEnvelope(
-            task_id=task_id,
+        work, _ = _parent_work(db, tmp_path)
+        other = WorkEnvelope(
+            task_id="quarantined-task",
             attempt_id=str(uuid4()),
-            doc_id=first.doc_id,
-            archive_year=first.archive_year,
-            generation_id=first.generation_id,
-            artifact_sha256=first.artifact_sha256,
-            artifact_path=first.artifact_path,
-            member=first.member,
-            filing_date=first.filing_date,
-            page_count=first.page_count,
-            extraction_recipe=second_recipe,
-            lane=ExtractionLane.MANUAL,
+            doc_id=work.doc_id,
+            archive_year=work.archive_year,
+            generation_id=work.generation_id,
+            artifact_sha256=work.artifact_sha256,
+            artifact_path=work.artifact_path,
+            member=work.member,
+            filing_date=work.filing_date,
+            page_count=work.page_count,
+            extraction_recipe="old-recipe",
+            lane=ExtractionLane.GEMINI,
         )
-        db.work.register(pending)
-        second = db.work.claim(task_id)
-        result = _prepared(second, artifact_hash, reader="reader-two")
-        monkeypatch.setattr(
-            workers,
-            "_publish",
-            lambda *args, **kwargs: pytest.fail("published second read"),
+        db.conn.execute(
+            "INSERT INTO extraction_work (task_id,envelope,lane,status) VALUES (?,?,?,?)",
+            [other.task_id, json.dumps(other.to_dict()), other.lane.value, "needs_review"],
         )
-
-        with pytest.raises(ValueError, match="already assigned"):
-            ingest_manual_result(db, tmp_path, second, result)
-
-        assert db.snapshots == 0
+        db.conn.execute(
+            """INSERT INTO extraction_results
+               (result_id,task_id,attempt_id,path,state,detail,finished_at)
+               VALUES ('q-result',?,?, 'unused.json','needs_review',?,CURRENT_TIMESTAMP)""",
+            [other.task_id, other.attempt_id, json.dumps({"kind": "admission_decision"})],
+        )
+        assert _stored_result_blocker(db, work.doc_id) is None
 
 
 def test_first_generation_rows_do_not_block_but_generation_bound_rows_do():

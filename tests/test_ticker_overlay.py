@@ -86,7 +86,7 @@ def test_fill_is_overlay_only_idempotent_and_keeps_resolver_provenance(tmp_path)
         row = _seed_row(db)
         _write_manifest(manifest, row)
 
-        assert db.apply_ticker_fills(manifest) == {
+        assert db.apply_ticker_fills(manifest, date.today()) == {
             "manifest_rows": 1,
             "applied": 1,
             "already_applied": 0,
@@ -94,7 +94,7 @@ def test_fill_is_overlay_only_idempotent_and_keeps_resolver_provenance(tmp_path)
             "stale": 0,
             "conflict": 0,
         }
-        assert db.apply_ticker_fills(manifest)["already_applied"] == 1
+        assert db.apply_ticker_fills(manifest, date.today())["already_applied"] == 1
         assert db.conn.execute(
             "SELECT ticker, ticker_origin FROM canonical_transactions WHERE id = ?",
             [row["id"]],
@@ -118,7 +118,7 @@ def test_existing_canonical_ticker_is_never_replaced(tmp_path):
         row = _seed_row(db, ticker="ORIG")
         _write_manifest(manifest, row, ticker="OTHER")
 
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, date.today())
 
         assert counts["existing_ticker"] == 1
         assert counts["applied"] == 0
@@ -136,7 +136,7 @@ def test_stale_manifest_rejects_the_whole_batch(tmp_path):
         _write_manifest(manifest, row)
         db.conn.execute("UPDATE transactions SET artifact_sha256 = 'new-artifact' WHERE id = ?", [row["id"]])
 
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, date.today())
 
         assert counts["stale"] == 1
         assert counts["applied"] == 0
@@ -155,8 +155,8 @@ def test_null_and_empty_strings_remain_distinct_identity_values(tmp_path):
         payload["fills"][0]["raw_asset_description"] = ""
         null_manifest.write_text(json.dumps(payload), encoding="utf-8")
 
-        assert db.apply_ticker_fills(empty_manifest)["applied"] == 1
-        counts = db.apply_ticker_fills(null_manifest)
+        assert db.apply_ticker_fills(empty_manifest, date.today())["applied"] == 1
+        counts = db.apply_ticker_fills(null_manifest, date.today())
 
         assert counts["stale"] == 1
         assert counts["applied"] == 0
@@ -170,7 +170,7 @@ def test_instrument_change_makes_manifest_stale(tmp_path):
         _write_manifest(manifest, row)
         db.conn.execute("UPDATE transactions SET instrument_type = 'option' WHERE id = ?", [row["id"]])
 
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, date.today())
 
         assert counts["stale"] == 1
         assert counts["applied"] == 0
@@ -185,7 +185,7 @@ def test_one_stale_row_rolls_back_all_fills_in_batch(tmp_path):
         _write_manifest(manifest, valid, stale)
         db.conn.execute("UPDATE transactions SET artifact_sha256 = 'new-artifact' WHERE id = ?", [stale["id"]])
 
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, date.today())
 
         assert counts["manifest_rows"] == 2
         assert counts["stale"] == 1
@@ -199,7 +199,7 @@ def test_manifest_identity_comparison_is_null_safe(tmp_path):
         row = _seed_row(db, nullable_identity=True)
         _write_manifest(manifest, row)
 
-        counts = db.apply_ticker_fills(manifest)
+        counts = db.apply_ticker_fills(manifest, date.today())
 
         assert counts["stale"] == 0
         assert counts["applied"] == 1
@@ -214,7 +214,7 @@ def test_overlay_is_visible_only_after_knowledge_time(tmp_path):
         row = _seed_row(db)
         db.conn.execute("UPDATE transactions SET created_at = '2024-01-01' WHERE id = ?", [row["id"]])
         _write_manifest(manifest, row)
-        db.apply_ticker_fills(manifest)
+        db.apply_ticker_fills(manifest, date.today())
         db.conn.execute("UPDATE ticker_overlay SET applied_at = '2025-01-02' WHERE transaction_id = ?", [row["id"]])
 
         with db.canonical_as_of(date(2025, 1, 1)):
@@ -250,11 +250,11 @@ def test_manifest_requires_identity_and_frozen_resolver_provenance(tmp_path):
         del payload["fills"][0]["source_row_id"]
         manifest.write_text(json.dumps(payload), encoding="utf-8")
         with pytest.raises(ValueError, match="missing identity/result fields"):
-            db.apply_ticker_fills(manifest)
+            db.apply_ticker_fills(manifest, date.today())
 
         _write_manifest(manifest, row)
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         del payload["resolver"]["sec_sha256"]
         manifest.write_text(json.dumps(payload), encoding="utf-8")
         with pytest.raises(ValueError, match="Resolver provenance is missing"):
-            db.apply_ticker_fills(manifest)
+            db.apply_ticker_fills(manifest, date.today())

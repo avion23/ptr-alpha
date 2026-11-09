@@ -37,8 +37,8 @@ from analyzer.ocr.common import (
 
 # Written to the ``parser_version`` field of staging records (audit JSON only).
 # Canonical parse runs of this lane carry ``row_validated_version(recipe)`` and
-# ``engines_attempted = ENGINE_PREFIX + model``; sql_fragments.HOUSE_PARSE_SOURCE
-# classifies them as gemini_ocr from the ``visionb`` prefix.
+# ``engines_attempted = ENGINE_PREFIX + model``; parse_run_source classifies
+# them as gemini_ocr from the ``visionb`` prefix.
 GLM_PARSER_VERSION = "v1-glm53-vision"
 ENGINE_PREFIX = "visionb/"
 RENDER_DPI = 150

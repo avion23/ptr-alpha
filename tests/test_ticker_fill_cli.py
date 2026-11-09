@@ -41,9 +41,9 @@ def test_fill_tickers_publishes_only_source_matching_batches(tmp_path, monkeypat
     if stale:
         apply = Database.apply_ticker_fills
 
-        def changed_source(db, manifest):
+        def changed_source(db, manifest, as_of):
             db.conn.execute("UPDATE transactions SET instrument_type='option' WHERE source_record_id='missing'")
-            return apply(db, manifest)
+            return apply(db, manifest, as_of)
 
         monkeypatch.setattr(Database, "apply_ticker_fills", changed_source)
     manifest = tmp_path / "fills.json"

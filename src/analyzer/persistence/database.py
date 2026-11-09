@@ -36,7 +36,6 @@ from analyzer.persistence.transaction_repository import (
 from analyzer.persistence.work_repository import WorkRepository
 
 from analyzer.row_history import archive_rows
-from analyzer.ticker_resolver import TickerResolver
 
 
 logger = logging.getLogger(__name__)
@@ -192,20 +191,15 @@ class Database:
     def source_reports(self) -> SourceReportRepository:
         return self._source_reports
 
-    def apply_ticker_fills(
-        self, manifest: str | Path, as_of: date | None = None
-    ) -> dict[str, int]:
+    def apply_ticker_fills(self, manifest: str | Path, as_of: date) -> dict[str, int]:
         """Apply a source-identity-bound ticker manifest under writer ownership.
 
-        Manifest rows are matched against the canonical rows of ``as_of``;
-        ``None`` means today's UTC date, sampled here. Overlay knowledge begins
-        at batch application time. Historical ``canonical_as_of`` views never
+        Manifest rows are matched against the canonical rows of ``as_of``.
+        Overlay knowledge begins at batch application time. Historical ``canonical_as_of`` views never
         backdate a later resolution.
         """
         if self._read_only or self._closed:
             raise DatabaseError("Ticker fills require an open writer database")
-        if as_of is None:
-            as_of = datetime.now(timezone.utc).date()
         with self.canonical_as_of(as_of):
             return self._ticker_overlay.apply_ticker_fills(manifest)
 
@@ -872,20 +866,6 @@ class Database:
         self, tickers: list[str], start_date: date, end_date: date
     ) -> tuple[list[str], list[pd.Timestamp]]:
         return self.prices.get_missing(tickers, start_date, end_date)
-
-    def get_entry_prices(
-        self,
-        tickers: list[str],
-        start_date: date,
-        end_date: date,
-        resolver: TickerResolver | None = None,
-    ) -> pd.DataFrame:
-        return self.prices.get_entry_prices(
-            tickers,
-            start_date,
-            end_date,
-            resolver=resolver,
-        )
 
     def upsert_parse_run(
         self,

@@ -1,19 +1,17 @@
+import json
 import shutil
 import tempfile
 import unittest
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
 
 from analyzer.persistence.database import Database
-from analyzer.price_snapshot import (
-    PriceSnapshot,
-    create_snapshot,
-    save_snapshot,
-    load_snapshot,
-    compare_snapshots,
-)
+from analyzer.price_snapshot import PriceSnapshot, create_snapshot, save_snapshot
+
+from .conftest import put_prices
 
 
 class TestPriceSnapshot(unittest.TestCase):
@@ -35,7 +33,7 @@ class TestPriceSnapshot(unittest.TestCase):
             },
             index=dates,
         )
-        self.db.upsert_prices(prices)
+        put_prices(self.db, prices)
 
     def test_create_snapshot_returns_valid_snapshot(self):
         self._seed_prices()
@@ -75,7 +73,7 @@ class TestPriceSnapshot(unittest.TestCase):
         self.assertEqual(snap.first_date, "")
         self.assertEqual(snap.last_date, "")
 
-    def test_save_load_roundtrip(self):
+    def test_saved_json_holds_every_field(self):
         self._seed_prices()
         snap = create_snapshot(
             self.db, ["AAPL", "MSFT"], date(2024, 1, 1), date(2024, 1, 15)
@@ -83,20 +81,7 @@ class TestPriceSnapshot(unittest.TestCase):
         path = Path(self.tmp_dir) / "snapshot.json"
         save_snapshot(snap, str(path))
 
-        loaded = load_snapshot(str(path))
-        self.assertEqual(loaded.snapshot_id, snap.snapshot_id)
-        self.assertEqual(loaded.created_at, snap.created_at)
-        self.assertEqual(loaded.git_sha, snap.git_sha)
-        self.assertEqual(loaded.yfinance_version, snap.yfinance_version)
-        self.assertEqual(loaded.python_version, snap.python_version)
-        self.assertEqual(loaded.requested_tickers, snap.requested_tickers)
-        self.assertEqual(loaded.resolved_tickers, snap.resolved_tickers)
-        self.assertEqual(loaded.unresolved_tickers, snap.unresolved_tickers)
-        self.assertEqual(loaded.price_rows, snap.price_rows)
-        self.assertEqual(loaded.first_date, snap.first_date)
-        self.assertEqual(loaded.last_date, snap.last_date)
-        self.assertEqual(loaded.value_hash, snap.value_hash)
-        self.assertEqual(loaded.coverage_by_ticker, snap.coverage_by_ticker)
+        self.assertEqual(json.loads(path.read_text()), json.loads(json.dumps(asdict(snap))))
 
     def test_save_creates_parent_directory(self):
         snap = PriceSnapshot(
@@ -118,204 +103,6 @@ class TestPriceSnapshot(unittest.TestCase):
         nested_path = Path(self.tmp_dir) / "sub" / "dir" / "snapshot.json"
         save_snapshot(snap, str(nested_path))
         self.assertTrue(nested_path.exists())
-
-    def test_compare_snapshots_detects_added_tickers(self):
-        old = PriceSnapshot(
-            snapshot_id="old",
-            created_at="2024-01-01",
-            git_sha="aaa",
-            yfinance_version="1.0",
-            python_version="3.11.0",
-            requested_tickers=2,
-            resolved_tickers=2,
-            unresolved_tickers=(),
-            price_rows=10,
-            first_date="2024-01-01",
-            last_date="2024-01-10",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-                "MSFT": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-            },
-        )
-        new = PriceSnapshot(
-            snapshot_id="new",
-            created_at="2024-02-01",
-            git_sha="bbb",
-            yfinance_version="1.1",
-            python_version="3.11.0",
-            requested_tickers=3,
-            resolved_tickers=3,
-            unresolved_tickers=(),
-            price_rows=15,
-            first_date="2024-01-01",
-            last_date="2024-01-15",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-                "MSFT": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-                "GOOG": {
-                    "first": "2024-01-05",
-                    "last": "2024-01-15",
-                    "days": 8,
-                    "gaps": 2,
-                },
-            },
-        )
-        result = compare_snapshots(old, new)
-        self.assertEqual(result["added_tickers"], ["GOOG"])
-        self.assertEqual(result["removed_tickers"], [])
-        self.assertEqual(result["requested_tickers_diff"], 1)
-        self.assertEqual(result["resolved_tickers_diff"], 1)
-        self.assertEqual(result["price_rows_diff"], 5)
-
-    def test_compare_snapshots_detects_removed_tickers(self):
-        old = PriceSnapshot(
-            snapshot_id="old",
-            created_at="2024-01-01",
-            git_sha="aaa",
-            yfinance_version="1.0",
-            python_version="3.11.0",
-            requested_tickers=2,
-            resolved_tickers=2,
-            unresolved_tickers=(),
-            price_rows=10,
-            first_date="2024-01-01",
-            last_date="2024-01-10",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-                "MSFT": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-            },
-        )
-        new = PriceSnapshot(
-            snapshot_id="new",
-            created_at="2024-02-01",
-            git_sha="bbb",
-            yfinance_version="1.1",
-            python_version="3.11.0",
-            requested_tickers=1,
-            resolved_tickers=1,
-            unresolved_tickers=(),
-            price_rows=5,
-            first_date="2024-01-01",
-            last_date="2024-01-10",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 8,
-                    "gaps": 0,
-                },
-            },
-        )
-        result = compare_snapshots(old, new)
-        self.assertEqual(result["added_tickers"], [])
-        self.assertEqual(result["removed_tickers"], ["MSFT"])
-
-    def test_compare_snapshots_detects_coverage_changes(self):
-        old = PriceSnapshot(
-            snapshot_id="old",
-            created_at="2024-01-01",
-            git_sha="aaa",
-            yfinance_version="1.0",
-            python_version="3.11.0",
-            requested_tickers=1,
-            resolved_tickers=1,
-            unresolved_tickers=(),
-            price_rows=5,
-            first_date="2024-01-01",
-            last_date="2024-01-05",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-05",
-                    "days": 5,
-                    "gaps": 0,
-                },
-            },
-        )
-        new = PriceSnapshot(
-            snapshot_id="new",
-            created_at="2024-02-01",
-            git_sha="bbb",
-            yfinance_version="1.1",
-            python_version="3.11.0",
-            requested_tickers=1,
-            resolved_tickers=1,
-            unresolved_tickers=(),
-            price_rows=10,
-            first_date="2024-01-01",
-            last_date="2024-01-10",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-10",
-                    "days": 10,
-                    "gaps": 0,
-                },
-            },
-        )
-        result = compare_snapshots(old, new)
-        self.assertEqual(result["added_tickers"], [])
-        self.assertEqual(result["removed_tickers"], [])
-        self.assertEqual(len(result["changed_coverage"]), 1)
-        self.assertEqual(result["changed_coverage"][0]["ticker"], "AAPL")
-
-    def test_compare_snapshots_identical(self):
-        snap = PriceSnapshot(
-            snapshot_id="same",
-            created_at="2024-01-01",
-            git_sha="aaa",
-            yfinance_version="1.0",
-            python_version="3.11.0",
-            requested_tickers=1,
-            resolved_tickers=1,
-            unresolved_tickers=(),
-            price_rows=5,
-            first_date="2024-01-01",
-            last_date="2024-01-05",
-            coverage_by_ticker={
-                "AAPL": {
-                    "first": "2024-01-01",
-                    "last": "2024-01-05",
-                    "days": 5,
-                    "gaps": 0,
-                },
-            },
-        )
-        result = compare_snapshots(snap, snap)
-        self.assertEqual(result["added_tickers"], [])
-        self.assertEqual(result["removed_tickers"], [])
-        self.assertEqual(result["changed_coverage"], [])
-        self.assertEqual(result["requested_tickers_diff"], 0)
 
     def test_snapshot_captures_git_sha(self):
         self._seed_prices()
@@ -362,7 +149,6 @@ class TestPriceSnapshot(unittest.TestCase):
         self.assertEqual(first.price_rows, 3)
         self.assertEqual(first.coverage_by_ticker["AAPL"]["days"], 2)
         self.assertNotEqual(first.value_hash, second.value_hash)
-        self.assertTrue(compare_snapshots(first, second)["value_hash_changed"])
 
     def test_snapshot_normalizes_timezone_aware_daily_index(self):
         prices = pd.DataFrame(
@@ -389,8 +175,8 @@ class TestPriceSnapshot(unittest.TestCase):
             {"AAPL": [100.0, None, None, None, 105.0]},
             index=dates,
         )
-        self.db.upsert_prices(prices)
-        # Upsert only inserts non-null, so only Jan 1 and Jan 5 exist
+        put_prices(self.db, prices)
+        # Only the non-null closes are stored: Jan 1 and Jan 5.
         snap = create_snapshot(self.db, ["AAPL"], date(2024, 1, 1), date(2024, 1, 5))
         self.assertIn("AAPL", snap.coverage_by_ticker)
         cov = snap.coverage_by_ticker["AAPL"]

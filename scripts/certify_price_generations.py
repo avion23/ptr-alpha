@@ -9,13 +9,21 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    for _entry in (str(REPO_ROOT), str(REPO_ROOT / "src")):
+        if _entry not in sys.path:
+            sys.path.insert(0, _entry)
+
 import duckdb
 import pandas as pd
+
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 
 from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
@@ -205,19 +213,15 @@ def main():
             continue
         reason = certification["reason"]
         message = reason.split(": ", 1)[-1] if reason.startswith("yahoo:") else reason
-        if message.startswith("dividend reconstruction"):
+        if message.startswith("invalid dividend reconstruction"):
             category = "dividend reconstruction"
+        elif message.startswith("dividend evidence"):
+            category = "dividend evidence"
         elif message.startswith("dividend "):
             category = "missing dividend session"
-        elif message.startswith("independent fetches disagree"):
-            category = "adjusted-close fetch divergence"
-        elif message.startswith("independent adjustment factors disagree"):
-            category = "adjustment-factor fetch divergence"
-        elif message.startswith("independent fetches "):
-            category = "insufficient shared dates"
         elif message.startswith("unexplained adjustment-factor step"):
             category = "unexplained adjustment-factor step"
-        elif message.startswith("duplicate dates"):
+        elif message.startswith("duplicate dates") or message.startswith("missing date"):
             category = "invalid generation rows"
         else:
             category = message.split(":", 1)[0]

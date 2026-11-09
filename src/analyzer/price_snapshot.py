@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from analyzer.persistence.price_repository import PriceRepository, nyse_sessions
 from analyzer.price_index import normalize_price_index
 
 
@@ -76,8 +77,6 @@ def _compute_ticker_coverage(
     # Use the full requested window so missing leading and trailing sessions
     # count alongside internal gaps. These are coverage gaps only; no lifecycle
     # or terminal status is inferred from a missing quote.
-    from analyzer.persistence.price_repository import nyse_sessions
-
     expected_dates = nyse_sessions(requested_start, requested_end)
     expected_set = set(expected_dates)
     if ticker in prices.columns:
@@ -148,7 +147,7 @@ def create_snapshot(
     prices: pd.DataFrame | None = None,
 ) -> PriceSnapshot:
     if prices is None:
-        prices = db.get_prices(tickers, start, end)
+        prices = PriceRepository(db.conn).close_matrix(tickers, start, end)
     prices = normalize_price_index(prices)
     wanted = [ticker for ticker in tickers if ticker in prices.columns]
     prices = prices.loc[
@@ -208,49 +207,3 @@ def save_snapshot(snapshot: PriceSnapshot, path: str | Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w") as f:
         json.dump(asdict(snapshot), f, indent=2)
-
-
-def load_snapshot(path: str = "data/price_snapshot.json") -> PriceSnapshot:
-    with open(path) as f:
-        data = json.load(f)
-    # JSON arrays deserialize as lists; convert to tuple for frozen dataclass
-    if isinstance(data.get("unresolved_tickers"), list):
-        data["unresolved_tickers"] = tuple(data["unresolved_tickers"])
-    return PriceSnapshot(**data)
-
-
-def compare_snapshots(old: PriceSnapshot, new: PriceSnapshot) -> dict:
-    old_tickers = set(old.coverage_by_ticker.keys())
-    new_tickers = set(new.coverage_by_ticker.keys())
-
-    added = sorted(new_tickers - old_tickers)
-    removed = sorted(old_tickers - new_tickers)
-
-    changed = []
-    for ticker in sorted(old_tickers & new_tickers):
-        old_cov = old.coverage_by_ticker[ticker]
-        new_cov = new.coverage_by_ticker[ticker]
-        if old_cov != new_cov:
-            changed.append(
-                {
-                    "ticker": ticker,
-                    "old": old_cov,
-                    "new": new_cov,
-                }
-            )
-
-    return {
-        "old_snapshot_id": old.snapshot_id,
-        "new_snapshot_id": new.snapshot_id,
-        "old_created_at": old.created_at,
-        "new_created_at": new.created_at,
-        "added_tickers": added,
-        "removed_tickers": removed,
-        "changed_coverage": changed,
-        "requested_tickers_diff": new.requested_tickers - old.requested_tickers,
-        "resolved_tickers_diff": new.resolved_tickers - old.resolved_tickers,
-        "price_rows_diff": new.price_rows - old.price_rows,
-        "old_value_hash": old.value_hash,
-        "new_value_hash": new.value_hash,
-        "value_hash_changed": old.value_hash != new.value_hash,
-    }

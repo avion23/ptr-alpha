@@ -20,6 +20,7 @@ from pathlib import Path
 import duckdb
 
 from analyzer.asset_ticker_map import _without_account_metadata, asset_reason
+from analyzer.persistence.price_repository import PriceRepository
 from analyzer.issuer_resolution import IssuerCatalog, IssuerNameResolver, description_class, symbol_key
 
 METHOD_VERSION = "name-fill-v2"
@@ -101,9 +102,7 @@ def load_filler(snapshot: Path, sec_file: Path) -> tuple[NameFiller, dict]:
     if not sec_rows:
         raise ValueError("SEC ticker file is empty")
     with duckdb.connect(str(snapshot), read_only=True, config={"threads": 2}) as conn:
-        price_days = dict(conn.execute("""SELECT ticker,
-            list(CAST(date - DATE '1970-01-01' AS INTEGER) ORDER BY date)
-            FROM prices WHERE isfinite(close) AND close > 0 GROUP BY ticker""").fetchall())
+        price_days = PriceRepository(conn).session_days()
         if not price_days:
             raise ValueError("Snapshot has no positive-close price days")
         train = conn.execute("""SELECT c.asset_description, c.ticker, c.transaction_date, c.instrument_type

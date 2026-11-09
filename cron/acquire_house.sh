@@ -21,7 +21,7 @@ cd "$repo"
 
 # Refuse to run while another canonical writer is active (best-effort: the
 # all-years refresh and the backlog drain hold long write windows).
-if pgrep -f 'refresh --all-years|glm_stage.py stage' >/dev/null 2>&1; then
+if pgrep -f 'refresh --all-years' >/dev/null 2>&1; then
     printf 'another canonical writer is active; skipping this window\n'
     exit 0
 fi

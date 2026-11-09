@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -28,33 +27,6 @@ from pandas.tseries.offsets import CustomBusinessDay
 
 from analyzer.ticker_resolver import TickerResolver
 from analyzer.price_index import historical_price_exclusion
-
-logger = logging.getLogger(__name__)
-
-
-def ex_dividend_map(db, symbols: list[str], as_of_date) -> dict | None:
-    """Known ex-dates per ticker inside the 7-day contamination window.
-
-    Accept a database wrapper or connection. An unavailable dividends table
-    is None, distinct from an available table with no matching ex-dates;
-    receipts record that source state explicitly.
-    """
-    if not symbols:
-        return {}
-    try:
-        connection = getattr(db, "conn", db)
-        rows = connection.execute(
-            "SELECT ticker, ex_date FROM dividends "
-            "WHERE ticker = ANY(?) AND ex_date > ? AND ex_date <= ?",
-            [symbols, as_of_date - timedelta(days=7), as_of_date],
-        ).fetchall()
-    except Exception:
-        return None
-    out: dict[str, list] = {}
-    for ticker, ex_date in rows:
-        out.setdefault(str(ticker).strip().upper(), []).append(ex_date)
-    return out
-
 
 def _nyse_new_year_observance(day: pd.Timestamp) -> pd.Timestamp | None:
     """NYSE does not observe a Saturday New Year on the preceding Friday."""
@@ -160,6 +132,21 @@ def previous_nyse_session(day) -> pd.Timestamp:
     return pd.Timestamp(_previous_nyse_session_ns(day_ts.value))
 
 
+PRICE_BASIS: Final = "yfinance-adjusted-close-v1"
+
+SERVED_CLOSE_COLUMNS: Final = (
+    "ticker", "date", "close", "price_generation_id",
+    "comparability_status", "price_generation_basis",
+)
+
+
+class Comparability(str, Enum):
+    """Whether returns read from a ticker's served generation are certified."""
+
+    COMPARABLE = "comparable"
+    UNKNOWN = "unknown"
+
+
 class WindowUnavailableReason(str, Enum):
     HISTORICAL_ISSUER_UNAVAILABLE = "historical_issuer_unavailable"
     INVALID_TICKER = "invalid_ticker"
@@ -189,7 +176,7 @@ class ComparablePriceWindow:
     exit_adjustment_factor: float
     generation_id: str
     basis: str
-    comparability_status: str
+    comparability_status: Comparability
     evidence: dict
 
 
@@ -340,9 +327,6 @@ class PriceRepository:
                     reason, f"{table} lacks required columns: {sorted(required - columns)}"
                 )
 
-        # Local import avoids a module-level cycle through price_source/database.
-        from analyzer.price_source import _PRICE_BASIS
-
         symbols_list = list(symbols)
         action_tickers = sorted(
             set(symbols_list)
@@ -362,7 +346,7 @@ class PriceRepository:
             "AND v.date BETWEEN ? AND ? "
             "AND v.basis=? AND g.basis=? "
             "ORDER BY v.ticker, v.generation, v.date",
-            [symbols_list, start, end, _PRICE_BASIS, _PRICE_BASIS],
+            [symbols_list, start, end, PRICE_BASIS, PRICE_BASIS],
         ).fetchdf()
         if price_rows.empty:
             price_rows = empty_prices
@@ -485,11 +469,8 @@ class PriceRepository:
                 "no stored adjusted-generation rows overlap the requested window",
             )
 
-        # Local imports avoid a module-level cycle through price_source/database.
-        from analyzer.price_source import (
-            _PRICE_BASIS,
-            certify_generations_jointly,
-        )
+        # Local import: price_source imports the database, which imports this module.
+        from analyzer.price_source import certify_generations_jointly
 
         state = evidence._states.get(symbol)
         served_generation, served_status = state if state else (None, None)
@@ -507,8 +488,8 @@ class PriceRepository:
             if (
                 group["value_basis"].isna().any()
                 or group["generation_basis"].isna().any()
-                or not group["value_basis"].eq(_PRICE_BASIS).all()
-                or not group["generation_basis"].eq(_PRICE_BASIS).all()
+                or not group["value_basis"].eq(PRICE_BASIS).all()
+                or not group["generation_basis"].eq(PRICE_BASIS).all()
             ):
                 rejected_basis += 1
                 continue
@@ -688,328 +669,91 @@ class PriceRepository:
             exit_close=float(exit_row["close"]),
             exit_adjustment_factor=float(exit_row["adjustment_factor"]),
             generation_id=str(generation_id),
-            basis=_PRICE_BASIS,
-            comparability_status="comparable",
+            basis=PRICE_BASIS,
+            comparability_status=Comparability.COMPARABLE,
             evidence=evidence,
         )
 
-    def get(self, tickers: list[str], start_date: date, end_date: date) -> pd.DataFrame:
-        if not tickers:
-            return pd.DataFrame()
+    def served_closes(self, tickers: list[str], start, end_exclusive) -> pd.DataFrame:
+        """Closes of each ticker's served generation in [start, end), with provenance.
 
-        result = self.conn.execute(
-            """
-            SELECT date, ticker, close
-            FROM prices
-            WHERE ticker IN (SELECT UNNEST(?))
-              AND date BETWEEN ? AND ?
-              AND close > 0
-              AND isfinite(close)
-            ORDER BY date, ticker
-        """,
-            [tickers, start_date, end_date],
-        ).fetchdf()
-
-        if result.empty:
-            return pd.DataFrame()
-
-        pivot = result.pivot(index="date", columns="ticker", values="close")
-        return pivot
-
-    def upsert(self, df: pd.DataFrame) -> None:
-        if df.empty:
-            return
-
-        normalized = df.copy()
-        try:
-            index = pd.DatetimeIndex(pd.to_datetime(normalized.index))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Price index must contain valid dates") from exc
-        if index.tz is not None:
-            index = index.tz_localize(None)
-        index = index.normalize()
-        if index.has_duplicates:
-            raise ValueError("Price index contains duplicate calendar dates")
-        normalized.index = index
-
-        df_reset = normalized.reset_index().copy()
-        index_col_name = df_reset.columns[0]
-        prices_long = df_reset.melt(
-            id_vars=[index_col_name], var_name="ticker", value_name="close"
-        )
-        prices_long = prices_long.rename(columns={index_col_name: "date"})
-        prices_long["close"] = pd.to_numeric(prices_long["close"], errors="coerce")
-        has_close = prices_long["close"].notna()
-        valid_close = (
-            has_close
-            & np.isfinite(prices_long["close"])
-            & (prices_long["close"] > 0)
-        )
-        rejected = int((has_close & ~valid_close).sum())
-        if rejected:
-            logger.warning("Rejected %d non-finite or non-positive price observations", rejected)
-        prices_long = prices_long.loc[valid_close]
-        if prices_long.empty:
-            return
-
-        self.conn.execute("""
-            INSERT INTO prices (ticker, date, close)
-            SELECT ticker, date, close
-            FROM prices_long
-            ON CONFLICT (ticker, date) DO UPDATE SET
-                close = EXCLUDED.close
-        """)
-
-    def get_missing(
-        self, tickers: list[str], start_date: date, end_date: date
-    ) -> tuple[list[str], list[pd.Timestamp]]:
-        if not tickers:
-            return [], []
-
-        required_dates = nyse_sessions(start_date, end_date)
-        if required_dates.empty:
-            return [], []
-
-        existing = self.conn.execute(
-            """
-            SELECT DISTINCT ticker, date
-            FROM prices
-            WHERE ticker IN (SELECT UNNEST(?))
-              AND date BETWEEN ? AND ?
-              AND close > 0
-              AND isfinite(close)
-        """,
-            [tickers, start_date, end_date],
-        ).fetchdf()
-
-        if existing.empty:
-            return tickers, required_dates.to_list()
-
-        existing_tickers = set(existing["ticker"].unique())
-        missing_tickers = [t for t in tickers if t not in existing_tickers]
-
-        existing["date"] = pd.to_datetime(existing["date"])
-        required_dates_set = set(required_dates)
-        per_ticker_dates = existing.groupby("ticker")["date"].apply(set)
-
-        tickers_with_gaps = list(missing_tickers)
-        gap_dates: set[pd.Timestamp] = set()
-        for ticker in tickers:
-            if ticker not in per_ticker_dates.index:
-                gap_dates.update(required_dates_set)
-                continue
-
-            ticker_dates = per_ticker_dates[ticker]
-            gaps = required_dates_set - ticker_dates
-            if gaps:
-                tickers_with_gaps.append(ticker)
-                gap_dates.update(gaps)
-
-        if tickers_with_gaps:
-            missing_dates_list = sorted(gap_dates)
-            logger.debug(
-                "Per-ticker price gaps: %d tickers with missing dates (%d distinct dates)",
-                len(tickers_with_gaps),
-                len(missing_dates_list),
-            )
-            return tickers_with_gaps, missing_dates_list
-
-        return [], []
-
-    def get_entry_prices(
-        self,
-        tickers: list[str],
-        start_date: date,
-        end_date: date,
-        resolver: TickerResolver | None = None,
-    ) -> pd.DataFrame:
-        if not tickers:
-            return pd.DataFrame()
-
-        if resolver is None:
-            resolver = TickerResolver()
-
-        # Entry identity is resolved at the public decision boundary. Rename
-        # aliases therefore vary by disclosure date, not by the private
-        # transaction date that was unavailable to the market at execution.
-        pairs = self.conn.execute(
-            """
-            SELECT DISTINCT ticker, disclosure_date
-            FROM canonical_transactions
-            WHERE ticker IN (SELECT UNNEST(?))
-              AND disclosure_date BETWEEN ? AND ?
-            """,
-            [tickers, start_date, end_date],
-        ).fetchdf()
-
-        if pairs.empty:
-            return pd.DataFrame()
-
-        alias_tickers = sorted(resolver.RENAME_MAP)
-        map_raw: list[str] = []
-        map_disclosure_date: list[object] = []
-        map_resolved: list[str] = []
-        expanded_tickers: list[str] = []
-        seen: set[str] = set()
-        for _, pair in pairs.iterrows():
-            raw = pair["ticker"]
-            disclosure_date = pair["disclosure_date"]
-            resolution = resolver.resolve(raw, disclosure_date)
-            if resolution.status in {"acquired", "date_required", "pre_listing"}:
-                continue
-            resolved = resolution.price_symbol
-            map_raw.append(raw)
-            map_disclosure_date.append(disclosure_date)
-            map_resolved.append(resolved)
-            for t in (raw, resolved):
-                if t not in seen:
-                    seen.add(t)
-                    expanded_tickers.append(t)
-
-        if not map_raw:
-            return pd.DataFrame()
-
-        result = self.conn.execute(
-            """
-            WITH ticker_map(raw, disclosure_date, resolved) AS (
-                SELECT UNNEST(?), UNNEST(?), UNNEST(?)
-            ),
-            resolved_tickers AS (
-                SELECT t.*, COALESCE(tm.resolved, t.ticker) AS resolved_ticker
-                FROM canonical_transactions t
-                JOIN ticker_map tm
-                  ON t.ticker = tm.raw
-                 AND t.disclosure_date IS NOT DISTINCT FROM tm.disclosure_date
-            )
-            SELECT r.member, r.ticker, r.resolved_ticker, r.transaction_date,
-                   r.disclosure_date, r.transaction_type, r.owner_code,
-                   r.amount_midpoint, r.instrument_type, r.strike_price,
-                   r.expiry_date
-            FROM resolved_tickers r
-            WHERE r.disclosure_date BETWEEN ? AND ?
-              AND (r.transaction_date IS NULL OR r.transaction_date <= r.disclosure_date)
-            ORDER BY r.ticker, r.transaction_date, r.disclosure_date,
-                     r.member, r.transaction_type, r.owner_code, r.id
-        """,
-            [
-                map_raw,
-                map_disclosure_date,
-                map_resolved,
-                start_date,
-                end_date,
-            ],
-        ).fetchdf()
-
-        if result.empty:
-            return result.drop(
-                columns=[c for c in ("resolved_ticker",) if c in result.columns]
-            )
-
-        return self._resolve_next_session_entries(
-            result, expanded_tickers, alias_tickers
-        )
-
-    def _resolve_next_session_entries(
-        self,
-        result: pd.DataFrame,
-        expanded_tickers: list[str],
-        alias_tickers: list[str],
-    ) -> pd.DataFrame:
-        """Replace candidate rows with executable next-session entry prices.
-
-        Outcomes enter on the next expected NYSE session after disclosure
-        (see signals core). The entry price is the exact close on that
-        session for the resolved ticker — never the last close on or before
-        disclosure. Rows without an exact next-session quote have no
-        executable entry and are dropped, matching _entry_prices_from_matrix.
+        The one reader of stored prices. Columns: ``SERVED_CLOSE_COLUMNS``.
+        A database without the generation tables has no prices.
         """
-        if result.empty:
-            return result.drop(
-                columns=[
-                    c
-                    for c in ("resolved_ticker", "entry_price_date")
-                    if c in result.columns
-                ]
-            )
-
-        result = result.copy()
-        result["disclosure_date"] = pd.to_datetime(result["disclosure_date"])
-        result["entry_price_date"] = pd.to_datetime(
-            [next_nyse_session(d) for d in result["disclosure_date"]]
-        )
-
-        min_entry = result["entry_price_date"].min()
-        max_entry = result["entry_price_date"].max()
-        price_rows = self.conn.execute(
-            """
-            SELECT ticker, date, close
-            FROM prices
-            WHERE ticker IN (SELECT UNNEST(?))
-              AND date BETWEEN ? AND ?
-              AND close > 0
-              AND isfinite(close)
-        """,
-            [expanded_tickers, min_entry.date(), max_entry.date()],
+        if not self.has_generation_store():
+            return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
+        return self.conn.execute(
+            "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
+            "s.comparability AS comparability_status, g.basis AS price_generation_basis "
+            "FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker "
+            "AND s.served_generation=v.generation "
+            "JOIN price_generations g ON g.ticker=v.ticker "
+            "AND g.generation=v.generation AND g.basis=v.basis "
+            "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ?",
+            [tickers, start, end_exclusive],
         ).fetchdf()
 
-        if price_rows.empty:
-            empty = result.iloc[0:0].copy()
-            empty["entry_price"] = pd.Series(dtype=float)
-            return empty.drop(
-                columns=[
-                    c
-                    for c in ("resolved_ticker", "entry_price_date")
-                    if c in empty.columns
-                ]
-            )
-
-        price_rows["date"] = pd.to_datetime(price_rows["date"]).dt.normalize()
-        lookup = {
-            (str(t), pd.Timestamp(d).normalize()): float(c)
-            for t, d, c in zip(
-                price_rows["ticker"], price_rows["date"], price_rows["close"]
-            )
-            if pd.notna(c)
-        }
-
-        alias_set = {str(t).strip().upper() for t in alias_tickers}
-        entry_dates = pd.to_datetime(result["entry_price_date"]).dt.normalize()
-        entry_prices: list[float | None] = []
-        for (_, row), entry_date in zip(result.iterrows(), entry_dates):
-            raw = row["ticker"]
-            resolved = row["resolved_ticker"]
-            if pd.isna(resolved):
-                resolved = raw
-            if str(raw).strip().upper() in alias_set:
-                candidates = [resolved]
-            elif str(resolved) == str(raw):
-                candidates = [resolved]
-            else:
-                candidates = [resolved, raw]
-            price: float | None = None
-            entry_key = pd.Timestamp(entry_date).normalize()
-            for cand in candidates:
-                hit = lookup.get((str(cand), entry_key))
-                if hit is not None:
-                    price = hit
-                    break
-            entry_prices.append(price)
-
-        result["entry_price"] = entry_prices
-        result = result[result["entry_price"].notna()]
-        if result.empty:
-            return result.drop(
-                columns=[
-                    c
-                    for c in ("resolved_ticker", "entry_price_date")
-                    if c in result.columns
-                ]
-            )
-
-        return result.drop(
-            columns=[
-                c
-                for c in ("resolved_ticker", "entry_price_date")
-                if c in result.columns
-            ]
+    def close_matrix(self, tickers: list[str], start_date: date, end_date: date) -> pd.DataFrame:
+        """Positive finite served closes as a date-by-ticker matrix, inclusive dates."""
+        if not tickers:
+            return pd.DataFrame()
+        rows = self.served_closes(
+            tickers, start_date, pd.Timestamp(end_date).date() + timedelta(days=1)
         )
+        close = pd.to_numeric(rows["close"], errors="coerce")
+        rows = rows.loc[np.isfinite(close) & (close > 0)]
+        if rows.empty:
+            return pd.DataFrame()
+        return rows.pivot(index="date", columns="ticker", values="close").sort_index()
+
+    def latest_date(self) -> date | None:
+        """Newest session with a served close, or None when no price is stored."""
+        if not self.has_generation_store():
+            return None
+        value = self.conn.execute(
+            "SELECT MAX(v.date) FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker "
+            "AND s.served_generation=v.generation"
+        ).fetchone()[0]
+        return None if value is None else pd.Timestamp(value).date()
+
+    def session_days(self) -> dict[str, list[int]]:
+        """Per ticker, the sorted days since 1970-01-01 that have a positive served close."""
+        if not self.has_generation_store():
+            return {}
+        return dict(
+            self.conn.execute(
+                "SELECT v.ticker, "
+                "list(CAST(v.date - DATE '1970-01-01' AS INTEGER) ORDER BY v.date) "
+                "FROM price_generation_values v "
+                "JOIN price_generation_state s ON s.ticker=v.ticker "
+                "AND s.served_generation=v.generation "
+                "WHERE isfinite(v.close) AND v.close > 0 GROUP BY v.ticker"
+            ).fetchall()
+        )
+
+    def has_generation_store(self) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT COUNT(*) FROM duckdb_tables() "
+                "WHERE table_name='price_generation_state'"
+            ).fetchone()[0]
+            > 0
+        )
+
+
+def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int:
+    """Drop the retired ``prices`` table; return the number of rows it held.
+
+    Nothing reads or writes it: the generation tables are the price store.
+    The caller owns the database lock and the snapshot publication.
+    """
+    exists = conn.execute(
+        "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name='prices'"
+    ).fetchone()[0]
+    if not exists:
+        return 0
+    rows = int(conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0])
+    conn.execute("DROP TABLE prices")
+    return rows

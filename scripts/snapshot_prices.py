@@ -8,7 +8,7 @@ writes a staged snapshot directory:
   pipeline code, and the repo configuration (SHA-256 over each, plus an
   aggregate over per-file digests);
 * ``snapshot.json`` — the canonical ``PriceSnapshot`` manifest (existing
-  ``price_snapshot.load_snapshot`` format);
+  ``price_snapshot.PriceSnapshot`` fields);
 * ``prices.parquet`` — the long (ticker, date, close) price artifact for
   downstream database loading.
 
@@ -41,7 +41,11 @@ if __name__ == "__main__":
 import pandas as pd
 
 from analyzer.persistence.database import Database
-from analyzer.persistence.price_repository import nyse_sessions, previous_nyse_session
+from analyzer.persistence.price_repository import (
+    PriceRepository,
+    nyse_sessions,
+    previous_nyse_session,
+)
 from analyzer.price_snapshot import create_snapshot, save_snapshot
 
 # Price pipeline code whose behavior is bound into the snapshot.
@@ -158,24 +162,21 @@ def build_manifest(
 
     db = Database(db_path, read_only=True)
     try:
-        tickers = sorted(
-            str(row[0])
-            for row in db.conn.execute(
-                "SELECT DISTINCT ticker FROM prices WHERE date BETWEEN ? AND ?",
-                [start, end],
-            ).fetchall()
-        )
-        snapshot = create_snapshot(db, tickers, start, end)
-        rows = db.conn.execute(
-            """
-            SELECT ticker, date, close FROM prices
-            WHERE date BETWEEN ? AND ? AND close > 0 AND isfinite(close)
-            ORDER BY ticker, date
-            """,
-            [start, end],
-        ).fetchdf()
+        repository = PriceRepository(db.conn)
+        matrix = repository.close_matrix(sorted(repository.session_days()), start, end)
+        tickers = sorted(str(ticker) for ticker in matrix.columns)
+        snapshot = create_snapshot(db, tickers, start, end, prices=matrix)
     finally:
         db.close()
+    rows = (
+        matrix.rename_axis(index="date", columns="ticker")
+        .stack()
+        .rename("close")
+        .reset_index()[["ticker", "date", "close"]]
+        .sort_values(["ticker", "date"], ignore_index=True)
+        if not matrix.empty
+        else pd.DataFrame(columns=["ticker", "date", "close"])
+    )
 
     code_digests, code_hash = hash_files(code_files or CODE_FILES)
     config_digests, config_hash = hash_files(config_files or CONFIG_FILES)
@@ -216,11 +217,7 @@ def build_manifest(
         snapshot_path = staging_dir / "snapshot.json"
         prices_path = staging_dir / "prices.parquet"
         manifest_path = staging_dir / "manifest.json"
-        if rows.empty:
-            prices_long = pd.DataFrame(columns=["ticker", "date", "close"])
-        else:
-            prices_long = rows
-        _write_prices_parquet(prices_long, prices_path)
+        _write_prices_parquet(rows, prices_path)
         save_snapshot(snapshot, snapshot_path)
         manifest_path.write_text(json.dumps(manifest, indent=2))
 

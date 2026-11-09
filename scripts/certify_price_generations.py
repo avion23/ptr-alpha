@@ -18,6 +18,7 @@ import duckdb
 import pandas as pd
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 
+from analyzer.persistence.price_repository import Comparability
 from analyzer.price_source import (
     _PRICE_BASIS,
     certify_adjusted_price_generations,
@@ -42,7 +43,7 @@ def _read_certifications(connection):
     states = {
         ticker: {
             "generation_id": served,
-            "comparability_status": status,
+            "comparability_status": Comparability(status),
             "alternate_generation": alternate,
             "reason": reason,
         }
@@ -87,7 +88,7 @@ def _read_certifications(connection):
                 ),
                 "old_state": states.get(ticker, {
                     "generation_id": None,
-                    "comparability_status": "unknown",
+                    "comparability_status": Comparability.UNKNOWN,
                     "alternate_generation": None,
                     "reason": "price comparability unknown: persisted state missing",
                 }),
@@ -97,7 +98,7 @@ def _read_certifications(connection):
 
 def _table_counts(connection):
     tables = (
-        "prices", "dividends", "price_generations", "price_generation_values",
+        "dividends", "price_generations", "price_generation_values",
         "price_generation_state", "canonical_transactions",
     )
     return {

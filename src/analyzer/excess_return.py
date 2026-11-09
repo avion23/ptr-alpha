@@ -17,10 +17,12 @@ import numpy as np
 import pandas as pd
 
 from analyzer.persistence.price_repository import (
+    PRICE_BASIS,
+    Comparability,
+    PriceRepository,
     next_nyse_session,
     previous_nyse_session,
 )
-from analyzer.price_source import _PRICE_BASIS, price_generation_schema_exists
 
 HORIZON_DAYS = 90
 
@@ -57,24 +59,7 @@ def return_window(
 
 def comparable_price_rows(db, tickers: list[str], start, end_exclusive) -> pd.DataFrame:
     """Served price-generation closes with provenance, for tickers in [start, end)."""
-    if not price_generation_schema_exists(db):
-        return pd.DataFrame(
-            columns=[
-                "ticker", "date", "close", "price_generation_id",
-                "comparability_status", "price_generation_basis",
-            ]
-        )
-    return db.conn.execute(
-        "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
-        "s.comparability AS comparability_status, g.basis AS price_generation_basis "
-        "FROM price_generation_values v "
-        "JOIN price_generation_state s ON s.ticker=v.ticker "
-        "AND s.served_generation=v.generation "
-        "JOIN price_generations g ON g.ticker=v.ticker "
-        "AND g.generation=v.generation AND g.basis=v.basis "
-        "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ?",
-        [tickers, start, end_exclusive],
-    ).fetchdf()
+    return PriceRepository(db.conn).served_closes(tickers, start, end_exclusive)
 
 
 def endpoint_closes(
@@ -110,7 +95,7 @@ def endpoint_closes(
     else:
         # Missing provenance is uncertainty, not evidence of comparability.
         eligible["_generation_id"] = None
-        eligible["_comparability_status"] = "unknown"
+        eligible["_comparability_status"] = Comparability.UNKNOWN
     if "price_generation_basis" in prices.columns:
         eligible["_generation_basis"] = prices.loc[
             eligible.index, "price_generation_basis"
@@ -211,17 +196,9 @@ def excess_return_for_window(
     states = [closes.get(key) for key in keys]
     if None in states:
         return math.nan, ReturnStatus.MISSING_PRICE
-    generation_ids = []
-    for _, generation_id, status, basis in states:
-        if (
-            status != "comparable"
-            or basis != _PRICE_BASIS
-            or generation_id is None
-            or pd.isna(generation_id)
-            or not str(generation_id).strip()
-        ):
-            return math.nan, ReturnStatus.NONCOMPARABLE
-        generation_ids.append(str(generation_id))
+    generation_ids = [_certified_generation(state) for state in states]
+    if None in generation_ids:
+        return math.nan, ReturnStatus.NONCOMPARABLE
     if generation_ids[0] != generation_ids[1] or generation_ids[2] != generation_ids[3]:
         return math.nan, ReturnStatus.NONCOMPARABLE
     security_entry, security_exit, spy_entry, spy_exit = (s[0] for s in states)
@@ -242,12 +219,16 @@ def session_close(
     state = closes.get((ticker, session.value))
     if state is None:
         return math.nan
-    close, generation_id, status, basis = state
-    if (
-        status != "comparable"
-        or basis != _PRICE_BASIS
-        or generation_id is None
-        or pd.isna(generation_id)
-    ):
-        return math.nan
-    return close
+    return state[0] if _certified_generation(state) is not None else math.nan
+
+
+def _certified_generation(state: tuple[float, object, object, object]) -> str | None:
+    """Generation id of an endpoint close, or None unless it is a certified adjusted close."""
+    _, generation_id, status, basis = state
+    match Comparability(status):
+        case Comparability.UNKNOWN:
+            return None
+        case Comparability.COMPARABLE:
+            if basis != PRICE_BASIS or generation_id is None or pd.isna(generation_id):
+                return None
+            return str(generation_id).strip() or None

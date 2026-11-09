@@ -1,4 +1,9 @@
-"""YFinance-backed price fetcher with cache merge."""
+"""Yahoo price fetches and the generation store they are written to.
+
+A generation is one adjusted-close history of a ticker (close and adjustment
+factor per session). ``price_generation_state`` names the generation served to
+readers and whether its returns are certified comparable.
+"""
 
 import logging
 import hashlib
@@ -6,7 +11,9 @@ import math
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, timedelta
+from enum import Enum
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +22,13 @@ import yfinance as yf
 
 from analyzer.price_index import normalize_price_index
 from analyzer.persistence.database import Database
+from analyzer.persistence.ownership import resolve_read_path
+from analyzer.persistence.price_repository import (
+    PRICE_BASIS as _PRICE_BASIS,
+    Comparability,
+    PriceRepository,
+    nyse_sessions,
+)
 from analyzer.exceptions import DataSourceError
 from analyzer.settings import Settings
 from analyzer.ticker_resolver import TickerResolver
@@ -22,7 +36,6 @@ from analyzer.ticker_resolver import TickerResolver
 logger = logging.getLogger(__name__)
 
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}([.-][A-Z]{1,2})?$")
-_PRICE_BASIS = "yfinance-adjusted-close-v1"
 # Provider-only continuity aliases not owned by TickerResolver. These keep
 # historical filing symbols addressable without changing actor/ticker policy.
 _PRICE_PROVIDER_ALIAS_MAP = {
@@ -94,69 +107,57 @@ def _compare_price_paths(
     return result
 
 
-def compare_price_return_paths(old: pd.Series, new: pd.Series) -> dict:
-    """Compare whole-overlap returns, ignoring a single constant level scale.
+@dataclass(frozen=True, slots=True)
+class PathAgreement:
+    """Outcome of comparing two adjusted histories of one ticker."""
 
-    ``scale`` is ``old_anchor / new_anchor`` at the last shared date. At least
-    two finite, positive shared closes are required to compare a return.
+    agrees: bool
+    scale: float | None  # old level / new level at the last shared session
+    overlap_count: int
+    max_close_error: float | None
+    max_factor_error: float | None
+    reason: str
+
+
+def adjusted_paths_agree(old: pd.DataFrame, new: pd.DataFrame) -> PathAgreement:
+    """The one scale-agreement check between two adjusted histories.
+
+    ``old`` and ``new`` are indexed by session with ``close`` and
+    ``adjustment_factor``. They agree when, on their shared sessions, the
+    close return paths match, the adjustment-factor paths match, and both
+    paths imply the same level scale, each within
+    ``_PRICE_CERTIFICATION_REL_TOL``. A constant level scale changes no return.
     """
-    return _compare_price_paths(old, new, _PRICE_CERTIFICATION_REL_TOL)
+    tolerance = _PRICE_CERTIFICATION_REL_TOL
+    close = _compare_price_paths(old["close"], new["close"], tolerance)
+    factor = _compare_price_paths(
+        old["adjustment_factor"], new["adjustment_factor"], tolerance
+    )
+    if not close["comparable"]:
+        agrees, reason = False, close["reason"]
+    elif not factor["comparable"]:
+        agrees = False
+        reason = f"adjustment-factor paths do not verify ({factor['reason']})"
+    else:
+        scale_error = abs(factor["scale"] / close["scale"] - 1.0)
+        agrees = scale_error <= tolerance
+        reason = (
+            close["reason"]
+            if agrees
+            else "adjusted-close and adjustment-factor scales disagree "
+            f"({scale_error:.8g})"
+        )
+    return PathAgreement(
+        agrees=agrees,
+        scale=close["scale"],
+        overlap_count=close["overlap_count"],
+        max_close_error=close["max_normalized_error"],
+        max_factor_error=factor["max_normalized_error"],
+        reason=reason,
+    )
 
 
-def resolve_setup_quotes(
-    db, tickers: list[str], as_of
-) -> dict[str, tuple[float, date]]:
-    """Use base quotes unless stale, then allow a newer certified served value.
-
-    The returned (price, date) pair preserves the scorer's freshness and
-    future-quote gates regardless of which table supplied the observation.
-    Missing base quotes and unknown served generations fail closed.
-    """
-    tickers = sorted({str(ticker).strip().upper() for ticker in tickers})
-    if not tickers:
-        return {}
-    cutoff = pd.Timestamp(as_of).date()
-    latest = db.conn.execute(
-        "SELECT ticker, close, date FROM prices WHERE ticker = ANY(?) "
-        "AND date <= ? "
-        "QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY date DESC) = 1",
-        [tickers, cutoff],
-    ).fetchdf()
-    quotes = {}
-    for row in latest.itertuples(index=False):
-        if row.close is not None and not pd.isna(row.close):
-            quotes[str(row.ticker).strip().upper()] = (
-                float(row.close), pd.Timestamp(row.date).date()
-            )
-
-    stale = [
-        ticker
-        for ticker, (_, quote_date) in quotes.items()
-        if (cutoff - quote_date).days > 5
-    ]
-    if not stale or not price_generation_schema_exists(db):
-        return quotes
-    states = price_generation_states(db, schema_exists=True)
-    for ticker in stale:
-        state = states.get(ticker, {})
-        generation = state.get("generation_id")
-        if state.get("comparability_status") != "comparable" or not generation:
-            continue
-        row = db.conn.execute(
-            "SELECT close, date FROM price_generation_values "
-            "WHERE ticker=? AND generation=? AND date<=? AND close IS NOT NULL "
-            "ORDER BY date DESC LIMIT 1",
-            [ticker, generation, cutoff],
-        ).fetchone()
-        if row is None:
-            continue
-        generation_date = pd.Timestamp(row[1]).date()
-        if generation_date > quotes[ticker][1]:
-            quotes[ticker] = (float(row[0]), generation_date)
-    return quotes
-
-
-# ── YFinancePriceSource: yfinance-backed price fetcher with cache merge ──
+# ── YFinancePriceSource: fetch missing sessions and merge them into the store ──
 
 
 class YFinancePriceSource:
@@ -202,20 +203,23 @@ class YFinancePriceSource:
         )
 
         raw_to_yf, yf_to_raw = _resolve_tickers(all_tickers)
-        cached_prices = self.db.get_prices(all_tickers, start, end)
+        cached_prices = PriceRepository(self.db.conn).close_matrix(
+            all_tickers, start, end
+        )
         if not cached_prices.empty:
             logger.info(
                 f"Loaded cached prices: {len(cached_prices.columns)} tickers, "
                 f"{len(cached_prices)} dates"
             )
 
-        missing_tickers, missing_dates = self.db.get_missing_price_data(
-            all_tickers,
-            start,
-            end,
-        )
-
-        if not missing_tickers and not missing_dates:
+        sessions = nyse_sessions(start, end)
+        missing_tickers = [
+            ticker
+            for ticker in all_tickers
+            if ticker not in cached_prices.columns
+            or cached_prices[ticker].reindex(sessions).isna().any()
+        ]
+        if sessions.empty or not missing_tickers:
             logger.info(f"Using fully cached prices for {len(all_tickers)} tickers")
             return _validate_and_log_prices(cached_prices, all_tickers)
 
@@ -227,7 +231,6 @@ class YFinancePriceSource:
             start,
             end,
             missing_tickers,
-            missing_dates,
         )
 
     def _fetch_and_merge_prices(
@@ -239,7 +242,6 @@ class YFinancePriceSource:
         start,
         end,
         missing_tickers,
-        missing_dates,
     ) -> pd.DataFrame:
         """Fetch missing data from yfinance and merge with the cache.
 
@@ -247,13 +249,11 @@ class YFinancePriceSource:
         window. yfinance ``auto_adjust`` prices are only self-consistent within
         a single download; a narrow gap repair would mix a stale pre-action
         cached basis with the post-action basis after a split. Re-fetching the
-        full window keeps every ticker on one adjustment basis. Because
-        ``get_missing`` uses the NYSE trading-day calendar, complete tickers are
-        never flagged, so this full-window path runs only for genuinely
-        incomplete tickers.
+        full window keeps every ticker on one adjustment basis. Gaps are
+        counted against the NYSE calendar, so complete tickers are never
+        fetched again.
         """
-        fetch_tickers = missing_tickers if missing_tickers else all_tickers
-        fetch_resolved = sorted({raw_to_yf.get(t, t) for t in fetch_tickers})
+        fetch_resolved = sorted({raw_to_yf.get(t, t) for t in missing_tickers})
 
         logger.info(
             f"Fetching price data for {len(fetch_resolved)} tickers using yfinance"
@@ -272,13 +272,10 @@ class YFinancePriceSource:
         adjusted_prices = self._extract_field_prices(
             data, "Adj Close", fetch_resolved, required=False
         )
-        price_basis = _PRICE_BASIS
         if adjusted_prices is None:
-            # Keep the response diagnosable, but _merge_price_generation will
-            # reject it without factors and will not persist or serve these raw
-            # Close observations as adjusted prices.
+            # Raw closes are not adjusted prices: without factors nothing is
+            # stored or served (_merge_fetched_generations skips them).
             new_prices = raw_prices
-            price_basis = "yfinance-close-only-unverified"
             adjustment_factors = pd.DataFrame(
                 np.nan, index=raw_prices.index, columns=raw_prices.columns
             )
@@ -308,25 +305,11 @@ class YFinancePriceSource:
             adjustment_factors, raw_to_yf
         ).reindex(index=new_prices.index, columns=new_prices.columns)
 
-        generation_states = {}
-        if self.db.is_read_only:
-            logger.info(
-                f"Read-only mode: merging {len(new_prices.columns)} fetched tickers with cache"
-            )
-            prices, generation_states = _merge_price_generation(
-                self.db, new_prices, adjustment_factors, price_basis,
-                persist=False, cached_prices=cached_prices,
-            )
-        else:
-            prices, generation_states = _merge_price_generation(
-                self.db, new_prices, adjustment_factors, price_basis,
-                persist=True, cached_prices=cached_prices,
-            )
-            logger.info(f"Cached {len(new_prices.columns)} ticker generations")
-
-        result = _validate_and_log_prices(prices, all_tickers)
-        result.attrs["price_generation_state"] = generation_states
-        return result
+        prices = _merge_fetched_generations(
+            self.db, new_prices, adjustment_factors, cached_prices,
+            persist=not self.db.is_read_only,
+        )
+        return _validate_and_log_prices(prices, all_tickers)
 
     def _download_yfinance(self, fetch_resolved: list[str], start, end) -> pd.DataFrame:
         max_retries = 3
@@ -454,14 +437,6 @@ def ensure_price_generation_schema(db: Database) -> None:
     """)
 
 
-def price_generation_schema_exists(db) -> bool:
-    count = db.conn.execute(
-        "SELECT COUNT(*) FROM duckdb_tables() "
-        "WHERE table_name='price_generation_state'"
-    ).fetchone()[0]
-    return count > 0
-
-
 def canonical_price_hash(
     ticker: str, prices: pd.Series, basis: str, generation: str
 ) -> str:
@@ -473,146 +448,6 @@ def canonical_price_hash(
             f"{float(close).hex()}\t{basis}\t{generation}\n".encode()
         )
     return digest.hexdigest()
-
-
-def legacy_price_generation_state(ticker: str, prices: pd.Series) -> dict:
-    """Legacy (pre-metadata) state for one ticker from its loaded prices.
-
-    This is the fallback half of :func:`price_generation_state`: when no state
-    row exists, the served generation is the hash of the ticker's full price
-    history under the legacy basis. ``prices`` must be the same rows the
-    per-ticker helper would read (ticker's history, date-ordered).
-    """
-    ticker = str(ticker).strip().upper()
-    if prices.empty:
-        return {
-            "generation_id": None, "comparability_status": "unknown",
-            "alternate_generation": None,
-            "reason": "price comparability unknown: generation metadata unavailable",
-        }
-    legacy_seed = canonical_price_hash(ticker, prices, "legacy-unverified", "legacy")
-    return {
-        "generation_id": f"legacy:{legacy_seed[:24]}",
-        "comparability_status": "unknown",
-        "alternate_generation": None,
-        "reason": "price comparability unknown: persisted prices predate generation metadata",
-    }
-
-
-def price_generation_state(db, ticker: str, *, as_of=None) -> dict:
-    """Return explicit served-generation metadata, including legacy uncertainty.
-
-    ``as_of`` bounds the legacy fallback hash to the decision's point-in-time
-    price history: later market data must never rewrite a historical
-    candidate's generation id (determinism under post-cutoff ingestion).
-    """
-    ticker = str(ticker).strip().upper()
-    if price_generation_schema_exists(db):
-        row = db.conn.execute(
-            "SELECT served_generation, comparability, alternate_generation, reason "
-            "FROM price_generation_state WHERE ticker=?", [ticker]
-        ).fetchone()
-        if isinstance(row, (tuple, list)) and len(row) == 4:
-            return {
-                "generation_id": row[0], "comparability_status": row[1],
-                "alternate_generation": row[2], "reason": row[3],
-            }
-    if as_of is None:
-        values = db.conn.execute(
-            "SELECT date, close FROM prices WHERE ticker=? ORDER BY date", [ticker]
-        ).fetchdf()
-    else:
-        values = db.conn.execute(
-            "SELECT date, close FROM prices WHERE ticker=? AND date <= ? "
-            "ORDER BY date",
-            [ticker, pd.Timestamp(as_of).date()],
-        ).fetchdf()
-    series = (
-        pd.Series(values.close.to_numpy(), index=pd.to_datetime(values.date))
-        if not values.empty
-        else pd.Series(dtype=float)
-    )
-    return legacy_price_generation_state(ticker, series)
-
-
-def price_generation_states(db, *, schema_exists: bool | None = None) -> dict[str, dict]:
-    """Every persisted served-generation state, keyed by exact stored ticker.
-
-    Batched :func:`price_generation_state`: one schema check and one query for
-    the whole batch instead of a per-ticker round trip. Tickers without a state
-    row are absent — callers pair this with :func:`legacy_price_generation_state`
-    for exactly the fallback the per-ticker helper performs. Normalize lookup
-    arguments, not stored keys: distinct SQL identities must remain distinct.
-    """
-    if schema_exists is None:
-        schema_exists = price_generation_schema_exists(db)
-    if not schema_exists:
-        return {}
-    rows = db.conn.execute(
-        "SELECT ticker, served_generation, comparability, "
-        "alternate_generation, reason FROM price_generation_state"
-    ).fetchall()
-    return {
-        ticker: {
-            "generation_id": served, "comparability_status": comparability,
-            "alternate_generation": alternate, "reason": reason,
-        }
-        for ticker, served, comparability, alternate, reason in rows
-    }
-
-
-def price_generation_basis(db, ticker: str, generation: str | None) -> str:
-    if generation and price_generation_schema_exists(db):
-        row = db.conn.execute(
-            "SELECT basis FROM price_generations WHERE ticker=? AND generation=?",
-            [str(ticker).strip().upper(), generation],
-        ).fetchone()
-        if isinstance(row, (tuple, list)) and row and row[0]:
-            return str(row[0])
-    return "legacy-unverified"
-
-
-def price_generation_basis_map(
-    db, *, schema_exists: bool | None = None
-) -> dict[tuple[str, str], str]:
-    """Every stored generation basis, keyed ``(ticker, generation)``.
-
-    Batched :func:`price_generation_basis`: one query for the whole batch.
-    Pairs absent from the map resolve to ``legacy-unverified``, which is
-    exactly the per-ticker helper's fallback for a missing header row.
-    """
-    if schema_exists is None:
-        schema_exists = price_generation_schema_exists(db)
-    if not schema_exists:
-        return {}
-    rows = db.conn.execute(
-        "SELECT ticker, generation, basis FROM price_generations"
-    ).fetchall()
-    return {
-        (ticker, generation): str(basis)
-        for ticker, generation, basis in rows
-        if basis
-    }
-
-
-def price_adjustment_factor(db, ticker: str, day, generation: str | None = None) -> float | None:
-    """Find the latest known adjusted/raw factor on or before a filing date."""
-    if not price_generation_schema_exists(db):
-        return None
-    if generation is None:
-        generation = price_generation_state(db, ticker).get("generation_id")
-    if not generation:
-        return None
-    row = db.conn.execute(
-        "SELECT adjustment_factor FROM price_generation_values "
-        "WHERE ticker=? AND generation=? AND date<=? "
-        "AND adjustment_factor IS NOT NULL ORDER BY date DESC LIMIT 1",
-        [str(ticker).strip().upper(), generation, pd.Timestamp(day).date()],
-    ).fetchone()
-    if not row:
-        return None
-    factor = float(row[0])
-    return factor if math.isfinite(factor) and factor > 0 else None
 
 
 def _generation_id(ticker: str, prices: pd.Series, factors: pd.Series, basis: str) -> str:
@@ -628,43 +463,11 @@ def _generation_id(ticker: str, prices: pd.Series, factors: pd.Series, basis: st
     return f"yahoo:{digest.hexdigest()[:24]}"
 
 
-def _store_generation(db, ticker, generation, series, factors, basis) -> str:
-    ensure_price_generation_schema(db)
-    value_hash = canonical_price_hash(ticker, series, basis, generation)
-    db.conn.execute(
-        "INSERT INTO price_generations(ticker,generation,basis,value_hash) "
-        "VALUES (?,?,?,?) ON CONFLICT(ticker,generation) DO UPDATE "
-        "SET value_hash=excluded.value_hash,basis=excluded.basis",
-        [ticker, generation, basis, value_hash],
-    )
-    rows = []
-    for day, close in series.dropna().sort_index().items():
-        factor = factors.get(day, np.nan)
-        rows.append((ticker, generation, pd.Timestamp(day).date(), float(close),
-                     float(factor) if pd.notna(factor) else None, basis))
-    if rows:
-        # One set-based insert avoids per-row autocommits on disk-backed stores.
-        db.conn.execute(
-            "INSERT INTO price_generation_values "
-            "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
-            "unnest(?::DATE[]), unnest(?::DOUBLE[]), "
-            "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]) "
-            "ON CONFLICT(ticker,generation,date) DO UPDATE SET "
-            "close=excluded.close, adjustment_factor=excluded.adjustment_factor, "
-            "basis=excluded.basis", [list(column) for column in zip(*rows)],
-        )
-    return value_hash
-
-
 def store_generations(db, entries) -> list[str]:
-    """Batched :func:`_store_generation` for many (ticker, generation) writes.
+    """Upsert generations given as (ticker, generation, closes, factors, basis).
 
-    Persists exactly the rows sequential per-ticker calls would: one schema
-    ensure, one batch of header upserts and one set-based values insert. When
-    several entries address the same (ticker, generation) identity the later
-    entry wins, which is what repeating the per-ticker call would leave in the
-    tables. This low-level helper does not manage transactions; callers own
-    the transaction around a coordinated refresh write.
+    One batch of header upserts and one set-based values insert; a later entry
+    for the same (ticker, generation) wins. The caller owns the transaction.
     """
     entries = list(entries)
     if not entries:
@@ -701,16 +504,6 @@ def store_generations(db, entries) -> list[str]:
             "basis=excluded.basis", [list(column) for column in zip(*values.values())],
         )
     return [header[3] for header in headers.values()]
-
-
-def _set_generation_state(db, ticker, generation, status, alternate=None, reason=None):
-    db.conn.execute(
-        "INSERT INTO price_generation_state VALUES (?,?,?,?,?) "
-        "ON CONFLICT(ticker) DO UPDATE SET served_generation=excluded.served_generation, "
-        "comparability=excluded.comparability, "
-        "alternate_generation=excluded.alternate_generation, reason=excluded.reason",
-        [ticker, generation, status, alternate, reason],
-    )
 
 
 def _generation_break(
@@ -876,23 +669,14 @@ def certify_adjusted_price_generations(
             continue
         overlap = len(chosen.index.intersection(other.index))
         min_overlap = overlap if min_overlap is None else min(min_overlap, overlap)
-        close_check = compare_price_return_paths(other["close"], chosen["close"])
-        factor_check = compare_price_return_paths(
-            other["adjustment_factor"], chosen["adjustment_factor"]
-        )
-        if close_check["max_normalized_error"] is not None:
-            max_fetch_error = max(max_fetch_error, close_check["max_normalized_error"])
-        if factor_check["max_normalized_error"] is not None:
+        agreement = adjusted_paths_agree(other, chosen)
+        if agreement.max_close_error is not None:
+            max_fetch_error = max(max_fetch_error, agreement.max_close_error)
+        if agreement.max_factor_error is not None:
             max_factor_fetch_error = max(
-                max_factor_fetch_error, factor_check["max_normalized_error"]
+                max_factor_fetch_error, agreement.max_factor_error
             )
-        scales_agree = (
-            close_check["scale"] is not None
-            and factor_check["scale"] is not None
-            and abs(factor_check["scale"] / close_check["scale"] - 1.0)
-            <= _PRICE_CERTIFICATION_REL_TOL
-        )
-        if not (close_check["comparable"] and factor_check["comparable"] and scales_agree):
+        if not agreement.agrees:
             disagreeing.append(generation)
 
     stats.update(
@@ -942,61 +726,59 @@ def certify_generations_jointly(
     return result
 
 
-def publish_price_generation_certification(db, ticker: str, certification: dict, old_state: dict):
-    """Publish certification via the same persisted generation-state owner."""
-    if certification.get("certified"):
-        generation = (
-            old_state.get("generation_id")
-            if old_state.get("comparability_status") == "comparable"
-            and old_state.get("generation_id")
-            else certification["generation_id"]
-        )
-        _set_generation_state(
-            db, ticker, generation, "comparable", None, certification["reason"]
-        )
-        return {
-            "generation_id": generation,
-            "comparability_status": "comparable",
-            "alternate_generation": None,
-            "reason": certification["reason"],
-        }
-    if (
-        old_state.get("comparability_status") == "comparable"
-        and old_state.get("generation_id")
-    ):
-        alternate = certification.get("generation_id")
-        reason = (
-            "served generation remains comparable; alternate certification failed: "
-            f"{certification.get('reason', 'no evidence')}"
-        )
-        _set_generation_state(
-            db, ticker, old_state["generation_id"], "comparable", alternate, reason
-        )
-        return {
-            "generation_id": old_state["generation_id"],
-            "comparability_status": "comparable",
-            "alternate_generation": alternate,
-            "reason": reason,
-        }
+def publish_price_generation_certification(
+    db, ticker: str, certification: dict, old_state: dict
+) -> dict:
+    """Write the served state a certification result implies; return it.
+
+    A served generation that is already comparable stays served and comparable
+    whatever the new result says: certification promotes, it never demotes.
+    """
     served = old_state.get("generation_id")
-    alternate = certification.get("generation_id")
-    reason = f"price comparability unknown: adjusted-generation certification failed: {certification.get('reason', 'no evidence')}"
-    _set_generation_state(db, ticker, served, "unknown", alternate, reason)
+    match Comparability(old_state["comparability_status"]):
+        case Comparability.COMPARABLE:
+            keep_served = bool(served)
+        case Comparability.UNKNOWN:
+            keep_served = False
+    alternate = None
+    if certification.get("certified"):
+        generation = served if keep_served else certification["generation_id"]
+        status = Comparability.COMPARABLE
+        reason = certification["reason"]
+    else:
+        generation = served
+        alternate = certification.get("generation_id")
+        detail = certification.get("reason", "no evidence")
+        if keep_served:
+            status = Comparability.COMPARABLE
+            reason = (
+                "served generation remains comparable; alternate certification "
+                f"failed: {detail}"
+            )
+        else:
+            status = Comparability.UNKNOWN
+            reason = (
+                "price comparability unknown: adjusted-generation certification "
+                f"failed: {detail}"
+            )
+    set_generation_states(db, [(ticker, generation, status, alternate, reason)])
     return {
-        "generation_id": served,
-        "comparability_status": "unknown",
+        "generation_id": generation,
+        "comparability_status": status,
         "alternate_generation": alternate,
         "reason": reason,
     }
 
 
 def set_generation_states(db, rows) -> None:
-    """Batched :func:`_set_generation_state`: one prepared statement batch.
+    """Upsert (ticker, served, comparability, alternate, reason) state rows.
 
-    This low-level helper does not manage transactions; callers own the
-    transaction around a coordinated refresh write.
+    The caller owns the transaction.
     """
-    rows = list(rows)
+    rows = [
+        (ticker, served, Comparability(status).value, alternate, reason)
+        for ticker, served, status, alternate, reason in rows
+    ]
     if not rows:
         return
     db.conn.executemany(
@@ -1008,340 +790,386 @@ def set_generation_states(db, rows) -> None:
     )
 
 
-def _all_ticker_values(db, ticker):
-    rows = db.conn.execute(
-        "SELECT date, close FROM prices WHERE ticker=? ORDER BY date", [ticker]
-    ).fetchdf()
-    if rows.empty:
-        return pd.Series(dtype=float), pd.Series(dtype=float)
-    series = pd.Series(rows.close.to_numpy(dtype=float), index=pd.to_datetime(rows.date))
-    factors = pd.Series(np.nan, index=series.index, dtype=float)
-    if price_generation_schema_exists(db):
-        state = price_generation_state(db, ticker)
-        generation = state.get("generation_id")
-        if generation:
-            known = db.conn.execute(
-                "SELECT date, adjustment_factor FROM price_generation_values "
-                "WHERE ticker=? AND generation=?", [ticker, generation]
-            ).fetchdf()
-            if not known.empty:
-                known.index = pd.to_datetime(known.date)
-                factors = pd.to_numeric(known.adjustment_factor, errors="coerce").reindex(series.index)
-    return series, factors
+# ── Merging an incoming generation into the served one ──
 
 
-def _all_ticker_values_batch(db, tickers, states, *, schema_exists=None):
-    """Batched :func:`_all_ticker_values` for many tickers in O(1) queries.
+@dataclass(frozen=True, slots=True)
+class ServedGeneration:
+    """The generation readers see for one ticker; ``frame`` is indexed by session."""
 
-    One history query and one batched factor read replace the per-ticker
-    round trips (schema check, state lookup, history reload, factor reload).
-    ``states`` is a pre-read :func:`price_generation_states` mapping keyed by
-    stored ticker; lookup arguments are normalized like the SQL reader.
-    Tickers absent from it fall back to
-    :func:`legacy_price_generation_state` over exactly the table rows the
-    per-ticker helper would re-read, so every generation id is unchanged.
+    generation: str
+    basis: str
+    comparability: Comparability
+    frame: pd.DataFrame  # close, adjustment_factor
+
+
+class MergeAction(Enum):
+    PROMOTED = "promoted"  # no served history: the incoming generation is served
+    EXTENDED = "extended"  # agrees: its new sessions are appended on the served scale
+    UNCHANGED = "unchanged"  # agrees and adds no session
+    REJECTED = "rejected"  # stored as the alternate; the served generation stays
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationMerge:
+    """What merging one incoming generation writes, and why."""
+
+    action: MergeAction
+    added: pd.Series  # closes of the sessions new to the served history
+    generations: tuple[tuple, ...]  # store_generations entries
+    state: tuple | None  # set_generation_states row
+    agreement: PathAgreement | None
+    reason: str | None
+
+
+def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
+    values = frame[["close", "adjustment_factor"]].to_numpy(dtype="float64")
+    return bool(len(values) and np.isfinite(values).all() and (values > 0).all())
+
+
+def merge_generation(
+    ticker: str,
+    served: ServedGeneration | None,
+    incoming_generation: str,
+    incoming: pd.DataFrame,
+) -> GenerationMerge:
+    """Decide how a valid adjusted fetch joins a ticker's served history.
+
+    ``incoming`` is indexed by session with finite positive ``close`` and
+    ``adjustment_factor`` on the adjusted basis. Served rows are never
+    rewritten, and a comparable served generation is never demoted: a fetch
+    that does not verify against it is kept as the alternate generation.
     """
-    tickers = [str(ticker) for ticker in tickers]
-    result = {
-        ticker: (pd.Series(dtype=float), pd.Series(dtype=float))
-        for ticker in tickers
-    }
-    if not result:
-        return result
-    if schema_exists is None:
-        schema_exists = price_generation_schema_exists(db)
-    rows = db.conn.execute(
-        "SELECT ticker, date, close FROM prices "
-        "WHERE ticker IN (SELECT UNNEST(?)) ORDER BY ticker, date",
-        [tickers],
-    ).fetchdf()
-    series_map = {}
-    if not rows.empty:
-        for ticker, frame in rows.groupby("ticker", sort=False):
-            series_map[str(ticker)] = pd.Series(
-                frame.close.to_numpy(dtype=float), index=pd.to_datetime(frame.date)
-            )
-    wanted_factors = {}
-    for ticker in tickers:
-        series = series_map.get(ticker, pd.Series(dtype=float))
-        state = states.get(str(ticker).strip().upper()) or legacy_price_generation_state(ticker, series)
-        result[ticker] = (series, pd.Series(np.nan, index=series.index, dtype=float))
-        generation = state.get("generation_id")
-        if generation:
-            wanted_factors[ticker] = generation
-    known = price_generation_factors(db, wanted_factors, schema_exists=schema_exists)
-    for ticker in tickers:
-        raw = known.get(ticker)
-        if raw is None or raw.empty:
-            continue
-        series, _ = result[ticker]
-        result[ticker] = (
-            series,
-            pd.to_numeric(raw, errors="coerce").reindex(series.index),
+    incoming_entry = (
+        ticker, incoming_generation, incoming["close"],
+        incoming["adjustment_factor"], _PRICE_BASIS,
+    )
+    if served is None:
+        return GenerationMerge(
+            MergeAction.PROMOTED,
+            incoming["close"],
+            (incoming_entry,),
+            (ticker, incoming_generation, Comparability.COMPARABLE, None, None),
+            None,
+            None,
         )
-    return result
+
+    agreement = None
+    match served.comparability:
+        case Comparability.UNKNOWN:
+            reason = "price comparability unknown: served generation is not comparable"
+        case Comparability.COMPARABLE:
+            if served.basis != _PRICE_BASIS or not _valid_adjusted_frame(served.frame):
+                reason = (
+                    "served generation remains comparable; new fetch stored as "
+                    "alternate, not merged: served history lacks verified "
+                    "adjustment-factor evidence"
+                )
+            else:
+                agreement = adjusted_paths_agree(served.frame, incoming)
+                reason = (
+                    None
+                    if agreement.agrees
+                    else "served generation remains comparable; new fetch stored "
+                    f"as alternate, not merged: {agreement.reason}"
+                )
+    if reason is not None:
+        return GenerationMerge(
+            MergeAction.REJECTED,
+            incoming["close"].iloc[0:0],
+            (incoming_entry,),
+            (ticker, served.generation, served.comparability, incoming_generation, reason),
+            agreement,
+            reason,
+        )
+
+    new_sessions = incoming.index.difference(served.frame.index)
+    if new_sessions.empty:
+        return GenerationMerge(
+            MergeAction.UNCHANGED, incoming["close"].iloc[0:0], (), None, agreement, None
+        )
+    # One constant puts the fetch on the served level; returns are unchanged.
+    scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
+    merged = pd.concat([served.frame[["close", "adjustment_factor"]], scaled]).sort_index()
+    generation = _generation_id(
+        ticker, merged["close"], merged["adjustment_factor"], _PRICE_BASIS
+    )
+    return GenerationMerge(
+        MergeAction.EXTENDED,
+        scaled["close"],
+        ((ticker, generation, merged["close"], merged["adjustment_factor"], _PRICE_BASIS),),
+        (
+            ticker, generation, Comparability.COMPARABLE, None,
+            f"verified adjusted return paths; level scale={agreement.scale:.12g}",
+        ),
+        agreement,
+        None,
+    )
 
 
-def price_generation_factors(
-    db, wanted: dict[str, str], *, schema_exists: bool | None = None
-) -> dict[str, pd.Series]:
-    """Numeric adjustment factors for the given ``(ticker, generation)`` pairs.
+def served_generations(
+    conn, tickers: list[str], *, catalog: str | None = None
+) -> dict[str, ServedGeneration]:
+    """Served generation of each ticker that has one with stored values.
 
-    Batched replacement for the per-ticker reload inside
-    :func:`_all_ticker_values`: one schema check and one query for the whole
-    batch. Returned series are indexed by date but deliberately NOT reindexed
-    onto a price index, so the caller can align them onto whichever history it
-    holds (pre- or post-insert). Non-numeric legacy values coerce to NaN, as in
-    the per-ticker reader. Tickers with no wanted generation or no stored
-    rows get an empty series — reindexing or ``.get`` on it yields the same
-    all-NaN factors the per-ticker read produces.
+    ``catalog`` names an attached database; the default is the connection's own.
     """
-    factors = {str(ticker): pd.Series(dtype=float) for ticker in wanted}
-    if schema_exists is None:
-        schema_exists = price_generation_schema_exists(db)
-    if not wanted or not schema_exists:
-        return factors
-    con = db.conn
-    con.execute(
-        "CREATE OR REPLACE TEMP TABLE _price_gen_want "
-        "(ticker VARCHAR, generation VARCHAR)"
-    )
-    con.executemany(
-        "INSERT INTO _price_gen_want VALUES (?,?)",
-        sorted((str(ticker), str(generation)) for ticker, generation in wanted.items()),
-    )
-    rows = con.execute(
-        "SELECT v.ticker, v.date, v.adjustment_factor "
-        "FROM price_generation_values v "
-        "JOIN _price_gen_want w ON w.ticker = v.ticker AND w.generation = v.generation"
+    prefix = f"{catalog}." if catalog else ""
+    rows = conn.execute(
+        "SELECT s.ticker, s.served_generation, s.comparability, g.basis, "
+        "v.date, v.close, v.adjustment_factor "
+        f"FROM {prefix}price_generation_state s "
+        f"JOIN {prefix}price_generations g ON g.ticker=s.ticker "
+        "AND g.generation=s.served_generation "
+        f"JOIN {prefix}price_generation_values v ON v.ticker=s.ticker "
+        "AND v.generation=s.served_generation "
+        "WHERE s.ticker IN (SELECT UNNEST(?)) ORDER BY s.ticker, v.date",
+        [list(tickers)],
     ).fetchdf()
-    if rows.empty:
-        return factors
-    for ticker, frame in rows.groupby("ticker", sort=False):
-        factors[str(ticker)] = pd.Series(
-            pd.to_numeric(frame.adjustment_factor, errors="coerce").to_numpy(),
-            index=pd.to_datetime(frame.date),
-            name="adjustment_factor",
+    served = {}
+    for ticker, group in rows.groupby("ticker", sort=False):
+        frame = pd.DataFrame(
+            {
+                "close": pd.to_numeric(group["close"], errors="coerce").to_numpy(),
+                "adjustment_factor": pd.to_numeric(
+                    group["adjustment_factor"], errors="coerce"
+                ).to_numpy(dtype="float64"),
+            },
+            index=pd.DatetimeIndex(pd.to_datetime(group["date"])),
         )
-    return factors
+        served[str(ticker)] = ServedGeneration(
+            generation=str(group["served_generation"].iloc[0]),
+            basis=str(group["basis"].iloc[0]),
+            comparability=Comparability(group["comparability"].iloc[0]),
+            frame=frame,
+        )
+    return served
 
 
-def _merge_price_generation(db, new_prices, new_factors, basis, *, persist, cached_prices):
-    """Extend a served history only after returns and adjustment basis agree.
+def _merge_fetched_generations(
+    db, new_prices, new_factors, cached_prices, *, persist: bool
+) -> pd.DataFrame:
+    """Merge one fetch per ticker into the store; return cached plus added closes.
 
-    Existing overlap rows stay untouched. A new level scale is applied to the
-    incoming closes and factors together, and only when both paths verify it.
+    A fetch without finite positive adjustment factors is not an adjusted
+    price history: it is logged and neither stored nor returned.
     """
     output = (
         cached_prices.copy()
         if not cached_prices.empty
-        else pd.DataFrame(index=new_prices.index)
+        else pd.DataFrame(index=pd.DatetimeIndex([]))
     )
-    states = {}
-    incoming_map = {}
-    incoming_factor_map = {}
+    served = (
+        served_generations(db.conn, list(new_prices.columns))
+        if PriceRepository(db.conn).has_generation_store()
+        else {}
+    )
+    generations: list[tuple] = []
+    states: list[tuple] = []
     for ticker in new_prices.columns:
-        incoming = new_prices[ticker].dropna().astype(float)
-        if incoming.empty:
+        close = new_prices[ticker].dropna().astype(float)
+        if close.empty:
             continue
-        incoming_map[ticker] = incoming
-        incoming_factor_map[ticker] = (
-            new_factors[ticker].reindex(incoming.index) if ticker in new_factors else pd.Series(np.nan, index=incoming.index)
-        )
-    # Batched evidence: O(1) queries for the whole batch instead of O(T)
-    # round trips through _all_ticker_values and price_generation_state.
-    schema_ready = price_generation_schema_exists(db)
-    state_map = price_generation_states(db, schema_exists=schema_ready)
-    old_values = _all_ticker_values_batch(
-        db, incoming_map.keys(), state_map, schema_exists=schema_ready
-    )
-    basis_map = None
-    for ticker in incoming_map:
-        incoming = incoming_map[ticker]
-        factors = incoming_factor_map[ticker]
-        factors = pd.to_numeric(factors.reindex(incoming.index), errors="coerce")
-        factor_values = factors.to_numpy(dtype="float64")
-        if basis == "yfinance-close-only-unverified" or (
-            not np.isfinite(factor_values).all()
-            or (factor_values <= 0).any()
-        ):
-            prior = state_map.get(str(ticker).strip().upper(), {})
-            states[ticker] = {
-                "generation_id": prior.get("generation_id"),
-                "comparability_status": prior.get("comparability_status", "unknown"),
-                "alternate_generation": prior.get("alternate_generation"),
-                "reason": (
-                    "incoming Close-only prices are unverified; Adj Close "
-                    "adjustment-factor evidence is missing"
-                    if basis == "yfinance-close-only-unverified"
-                    else "incoming price generation lacks finite positive "
-                    "adjustment-factor evidence"
+        incoming = pd.DataFrame(
+            {
+                "close": close,
+                "adjustment_factor": pd.to_numeric(
+                    new_factors[ticker].reindex(close.index), errors="coerce"
                 ),
-                "overlap_count": 0,
-                "max_relative_divergence": None,
             }
-            continue
-
-        candidate_generation = _generation_id(ticker, incoming, factors, basis)
-        table_series, old_factors = old_values.get(
-            ticker, (pd.Series(dtype=float), pd.Series(dtype=float))
         )
-        old_all = table_series
-        old = old_all
-        if old.empty and ticker in cached_prices:
-            old = cached_prices[ticker].dropna().astype(float)
-            old_all = old
-            old_factors = pd.Series(np.nan, index=old.index, dtype=float)
-        current = state_map.get(str(ticker).strip().upper())
-        if not current or not current.get("generation_id"):
-            current = (
-                legacy_price_generation_state(ticker, old_all)
-                if not old_all.empty
-                else {
-                    "generation_id": None,
-                    "comparability_status": "unknown",
-                    "alternate_generation": None,
-                    "reason": "price comparability unknown: no served generation",
+        if not _valid_adjusted_frame(incoming):
+            logger.warning(
+                "%s: fetch lacks finite positive adjustment factors; not stored", ticker
+            )
+            continue
+        merge = merge_generation(
+            ticker,
+            served.get(ticker),
+            _generation_id(ticker, close, incoming["adjustment_factor"], _PRICE_BASIS),
+            incoming,
+        )
+        if merge.reason:
+            logger.warning("%s: %s", ticker, merge.reason)
+        generations.extend(merge.generations)
+        if merge.state is not None:
+            states.append(merge.state)
+        if not merge.added.empty:
+            output = output.reindex(
+                index=output.index.union(merge.added.index),
+                columns=output.columns.union([ticker], sort=False),
+            )
+            output.loc[merge.added.index, ticker] = merge.added
+    if persist:
+        store_generations(db, generations)
+        set_generation_states(db, states)
+    return output.sort_index()
+
+
+def merge_price_database(
+    temp_db: Path, canonical_db: Path, eligible: list[str], *, dry_run: bool = False
+) -> dict:
+    """Merge a refresh database's served generations and dividends into canonical.
+
+    Each eligible ticker's refreshed generation goes through
+    :func:`merge_generation` against the canonical served generation, so the
+    merge adds sessions and never rewrites or demotes served history. Missing
+    dividend keys are inserted. Merging the same database twice changes nothing.
+    One snapshot is published after a real merge.
+    """
+    canonical_db = Path(canonical_db)
+    if not canonical_db.exists():
+        raise FileNotFoundError(f"canonical database not found: {canonical_db}")
+    if canonical_db.resolve() == Path(temp_db).resolve():
+        raise ValueError("merge source and target must be different files")
+    tickers = sorted({str(ticker).strip().upper() for ticker in eligible})
+
+    canon = Database(canonical_db, read_only=dry_run)
+    try:
+        con = canon.conn
+        # duckdb 1.5.x cannot bind ATTACH paths as parameters.
+        attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
+        con.execute(f"ATTACH '{attach_path}' AS merge_src (READ_ONLY)")
+        try:
+            con.execute("BEGIN TRANSACTION")
+            try:
+                if not dry_run:
+                    ensure_price_generation_schema(canon)
+                source = served_generations(con, tickers, catalog="merge_src")
+                served = (
+                    served_generations(con, sorted(source))
+                    if PriceRepository(con).has_generation_store()
+                    else {}
+                )
+                generations: list[tuple] = []
+                states: list[tuple] = []
+                conflicts: dict[str, GenerationMerge] = {}
+                unknown: dict[str, str] = {}
+                added_rows = 0
+                for ticker, incoming in source.items():
+                    usable = (
+                        incoming.comparability is Comparability.COMPARABLE
+                        and incoming.basis == _PRICE_BASIS
+                        and _valid_adjusted_frame(incoming.frame)
+                    )
+                    if not usable:
+                        unknown[ticker] = (
+                            "price comparability unknown: refreshed generation is "
+                            "not a comparable adjusted history"
+                        )
+                        continue
+                    merge = merge_generation(
+                        ticker, served.get(ticker), incoming.generation, incoming.frame
+                    )
+                    generations.extend(merge.generations)
+                    if merge.state is not None:
+                        states.append(merge.state)
+                    added_rows += len(merge.added)
+                    if merge.reason is None:
+                        continue
+                    logger.warning("%s: %s", ticker, merge.reason)
+                    if merge.agreement is not None and merge.agreement.overlap_count >= 2:
+                        conflicts[ticker] = merge
+                    else:
+                        unknown[ticker] = merge.reason
+                stats = {
+                    "price_candidates": added_rows,
+                    "price_conflict_tickers": len(conflicts),
+                    "price_conflict_rows": sum(
+                        merge.agreement.overlap_count for merge in conflicts.values()
+                    ),
+                    "price_conflict_reasons": {
+                        ticker: merge.reason for ticker, merge in conflicts.items()
+                    },
+                    "price_unknown_tickers": len(unknown),
+                    "price_unknown_reasons": unknown,
+                    "max_relative_divergence": max(
+                        (
+                            float(merge.agreement.max_close_error or 0.0)
+                            for merge in conflicts.values()
+                        ),
+                        default=0.0,
+                    ),
                 }
-            )
-        served = current.get("generation_id")
-
-        if old_all.empty:
-            generation = candidate_generation
-            if persist:
-                db.upsert_prices(new_prices[[ticker]])
-                _store_generation(db, ticker, generation, incoming, factors, basis)
-                _set_generation_state(db, ticker, generation, "comparable")
-            if ticker not in output.columns:
-                output[ticker] = np.nan
-            output = output.reindex(output.index.union(incoming.index))
-            output.loc[incoming.index, ticker] = incoming
-            states[ticker] = {
-                "generation_id": generation,
-                "comparability_status": "comparable",
-                "alternate_generation": None,
-                "reason": None,
-                "overlap_count": 0,
-                "max_relative_divergence": None,
-            }
-            continue
-
-        if basis_map is None:
-            basis_map = price_generation_basis_map(db, schema_exists=schema_ready)
-        old_basis = basis_map.get(
-            (str(ticker).strip().upper(), str(served)), "legacy-unverified"
-        )
-        old_factors = pd.to_numeric(
-            old_factors.reindex(old_all.index), errors="coerce"
-        )
-        old_factor_values = old_factors.to_numpy(dtype="float64")
-        old_factors_valid = (
-            np.isfinite(old_factor_values).all() and (old_factor_values > 0).all()
-        )
-        close_check = compare_price_return_paths(old_all, incoming)
-        overlap_count = close_check["overlap_count"]
-        max_relative = close_check["max_normalized_error"]
-        reason = None
-
-        if not old_factors_valid or old_basis == "legacy-unverified" or not served:
-            reason = (
-                "price comparability unknown: served history lacks verified "
-                "adjustment-factor metadata"
-            )
-        elif current.get("comparability_status") != "comparable":
-            reason = (
-                "price comparability unknown: existing served generation is not comparable"
-            )
-        elif not close_check["comparable"]:
-            reason = f"price comparability unknown: {close_check['reason']}"
-        else:
-            factor_check = _compare_price_paths(
-                old_factors, factors, _PRICE_CERTIFICATION_REL_TOL
-            )
-            if not factor_check["comparable"]:
-                reason = (
-                    "price comparability unknown: adjustment-factor paths do not verify "
-                    f"({factor_check['reason']})"
+                if not dry_run:
+                    store_generations(canon, generations)
+                    set_generation_states(canon, states)
+                stats["dividend_candidates"] = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
+                        "FROM merge_src.dividends) s "
+                        "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                        "SELECT 1 FROM dividends d "
+                        "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+                        [tickers],
+                    ).fetchone()[0]
                 )
-            else:
-                scale_error = abs(factor_check["scale"] / close_check["scale"] - 1.0)
-                if scale_error > _PRICE_CERTIFICATION_REL_TOL:
-                    reason = (
-                        "price comparability unknown: adjusted-close and "
-                        f"adjustment-factor scales disagree ({scale_error:.8g})"
+                if not dry_run and stats["dividend_candidates"]:
+                    con.execute(
+                        "INSERT INTO dividends (ticker, ex_date, cash_amount) "
+                        "SELECT s.ticker, s.ex_date, s.cash_amount FROM ("
+                        "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
+                        "FROM merge_src.dividends GROUP BY ticker, ex_date) s "
+                        "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                        "SELECT 1 FROM dividends d "
+                        "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+                        [tickers],
                     )
+                con.execute("ROLLBACK" if dry_run else "COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+            stats["prices_added"] = 0 if dry_run else stats["price_candidates"]
+            stats["dividends_added"] = 0 if dry_run else stats["dividend_candidates"]
+            stats["dry_run"] = dry_run
+        finally:
+            con.execute("DETACH merge_src")
+        if not dry_run:
+            canon.publish_snapshot()
+        return stats
+    finally:
+        canon.close()
 
-        if reason is not None:
-            preserve_served_comparability = (
-                current.get("comparability_status") == "comparable"
-                and bool(served)
-            )
-            served_status = (
-                "comparable" if preserve_served_comparability else "unknown"
-            )
-            state_reason = (
-                "served generation remains comparable; alternate generation rejected: "
-                f"{reason}"
-                if preserve_served_comparability
-                else reason
-            )
-            if persist and served:
-                if (str(ticker).strip().upper(), str(served)) not in basis_map:
-                    _store_generation(
-                        db, ticker, served, old_all, old_factors, old_basis
-                    )
-                _store_generation(
-                    db, ticker, candidate_generation, incoming, factors, basis
-                )
-                _set_generation_state(
-                    db, ticker, served, served_status, candidate_generation,
-                    state_reason,
-                )
-            states[ticker] = {
-                "generation_id": served,
-                "comparability_status": served_status,
-                "alternate_generation": candidate_generation,
-                "reason": state_reason,
-                "overlap_count": overlap_count,
-                "max_relative_divergence": max_relative,
-            }
-            continue
 
-        # Convert the incoming generation onto the served generation's scale.
-        # Retain old overlapping values exactly; only genuinely new dates enter
-        # the canonical prices table.
-        scale = close_check["scale"]
-        scaled_incoming = incoming * scale
-        scaled_factors = factors * scale
-        merged = old_all.combine_first(scaled_incoming)
-        merged_factors = old_factors.combine_first(scaled_factors)
-        new_dates = incoming.index.difference(old_all.index)
-        generation = (
-            _generation_id(ticker, merged, merged_factors, old_basis)
-            if len(new_dates)
-            else served
-        )
-        if persist and len(new_dates):
-            db.upsert_prices(
-                pd.DataFrame({ticker: scaled_incoming.reindex(new_dates)})
-            )
-        if persist and len(new_dates):
-            _store_generation(db, ticker, generation, merged, merged_factors, old_basis)
-            _set_generation_state(db, ticker, generation, "comparable")
-        if len(new_dates):
-            if ticker not in output.columns:
-                output[ticker] = np.nan
-            output = output.reindex(output.index.union(new_dates))
-            output.loc[new_dates, ticker] = scaled_incoming.reindex(new_dates)
-        states[ticker] = {
-            "generation_id": generation,
-            "comparability_status": "comparable",
-            "alternate_generation": None,
-            "reason": None,
-            "overlap_count": overlap_count,
-            "max_relative_divergence": max_relative,
-        }
-    return output.sort_index(), states
+def unmerged_keys(temp_db: Path, canonical_db: Path, eligible: list[str]) -> int:
+    """Count refreshed keys that canonical lacks after a merge; 0 means consumed.
+
+    Read from a fresh read-only connection, so "the merge happened" is checked
+    rather than assumed. A price key counts when the refreshed ticker is
+    comparable and its session is in neither the served nor the alternate
+    canonical generation; a dividend key counts when canonical lacks it.
+    """
+    tickers = sorted({str(ticker).strip().upper() for ticker in eligible})
+    canon = Database(canonical_db, read_only=True)
+    try:
+        con = canon.conn
+        attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
+        con.execute(f"ATTACH '{attach_path}' AS verify_src (READ_ONLY)")
+        try:
+            missing = con.execute(
+                "SELECT COUNT(*) FROM verify_src.price_generation_state ss "
+                "JOIN verify_src.price_generation_values sv ON sv.ticker=ss.ticker "
+                "AND sv.generation=ss.served_generation "
+                "WHERE ss.comparability=? AND ss.ticker IN (SELECT UNNEST(?)) "
+                "AND NOT EXISTS (SELECT 1 FROM price_generation_state s "
+                "JOIN price_generation_values v ON v.ticker=s.ticker "
+                "AND v.generation IN (s.served_generation, s.alternate_generation) "
+                "WHERE s.ticker=sv.ticker AND v.date=sv.date)",
+                [Comparability.COMPARABLE.value, tickers],
+            ).fetchone()[0]
+            missing += con.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
+                "FROM verify_src.dividends) s "
+                "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                "SELECT 1 FROM dividends d "
+                "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+                [tickers],
+            ).fetchone()[0]
+            return int(missing)
+        finally:
+            con.execute("DETACH verify_src")
+    finally:
+        canon.close()
 
 
 # ── Helpers ──

@@ -1,6 +1,7 @@
 import hashlib
 import os
 import signal
+import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -1121,3 +1122,93 @@ def test_tolerant_parse_skips_docs_via_ptr_skip_docs(tmp_path, monkeypatch):
         normal_path
     )
     assert engines == ["won:pdfplumber"]
+
+
+def test_named_refresh_requeues_needs_review_work_in_every_lane(tmp_path, monkeypatch):
+    """A named --refresh-recipe run requeues a needs_review work in every
+    configured lane, not only lanes[0].
+
+    register() is ON CONFLICT DO NOTHING, so a needs_review API-lane work under
+    the current recipe can never be revived by escalation from a local failure
+    alone; without the all-lane requeue the named re-read silently never
+    dispatches a paid read.
+    """
+    from analyzer.ocr import coordinator, workers
+    from analyzer.ocr.contracts import (
+        ExtractionLane,
+        ExtractionOutcome,
+        ResultBundle,
+        WorkEnvelope,
+        task_key,
+    )
+    from analyzer.ocr.workers import extraction_recipe
+
+    source, db = _pipeline_source(tmp_path, monkeypatch, ["doc"])
+    row = db.conn.execute(
+        "SELECT artifact_sha256 FROM house_pdf_artifacts WHERE doc_id='doc'"
+    ).fetchone()
+    artifact_sha256 = row[0]
+
+    def poison(lane: ExtractionLane) -> None:
+        recipe = extraction_recipe(lane)
+        work = WorkEnvelope(
+            task_id=task_key("doc", 2021, "captured-g1", artifact_sha256, recipe, lane),
+            attempt_id=str(uuid.uuid4()),
+            doc_id="doc",
+            archive_year=2021,
+            generation_id="captured-g1",
+            artifact_sha256=artifact_sha256,
+            artifact_path=str(tmp_path / "2021" / "pdfs" / "doc.pdf"),
+            member="First Last",
+            filing_date="2022-01-04",
+            page_count=1,
+            extraction_recipe=recipe,
+            lane=lane,
+        )
+        db.work.register(work)
+        db.conn.execute(
+            "UPDATE extraction_work SET status='needs_review', detail='stale replay' "
+            "WHERE task_id=?",
+            [work.task_id],
+        )
+
+    for lane in (ExtractionLane.LOCAL, ExtractionLane.GLM):
+        poison(lane)
+
+    dispatched: list[ExtractionLane] = []
+
+    def worker(work, spool):
+        dispatched.append(work.lane)
+        rows = (
+            [] if work.lane is ExtractionLane.LOCAL else [_local_transaction()]
+        )
+        if work.lane is ExtractionLane.LOCAL:
+            rows = [_local_transaction(transaction_date="not-a-date")]
+        return workers._publish(
+            ResultBundle(
+                work,
+                ExtractionOutcome.CANDIDATE,
+                rows,
+                evidence={"artifact_verified": True, "engines": ["stub"]},
+            ),
+            spool,
+        )
+
+    monkeypatch.setattr(workers, "extract_document", worker)
+    try:
+        coordinator.run_pipeline(
+            tmp_path,
+            [2021],
+            database=db,
+            local_workers=1,
+            glm_workers=1,
+            refresh_recipe=True,
+            extract_doc_ids=["doc"],
+        )
+        assert ExtractionLane.GLM in dispatched, (
+            "named refresh did not dispatch the needs_review glm work"
+        )
+        assert ExtractionLane.LOCAL in dispatched
+    finally:
+        source.close()
+        db.close()

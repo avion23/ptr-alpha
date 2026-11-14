@@ -720,9 +720,15 @@ def run_pipeline(
                     if existing:
                         # An explicitly named filing whose read failed under the
                         # current recipe gets another attempt; without this a
-                        # needs_review scan could never leave that state.
+                        # needs_review scan could never leave that state. Every
+                        # configured lane is requeued: register() is ON CONFLICT
+                        # DO NOTHING, so a needs_review API-lane work is never
+                        # revived by escalation from a local failure alone.
                         if refresh_recipe and extract_doc_ids is not None and existing[0] in {"needs_review", "failed"}:
-                            db.work.requeue(key)
+                            for lane in lanes:
+                                db.work.requeue(task_key(
+                                    item["doc_id"], item["archive_year"], item["generation_id"],
+                                    item["artifact_sha256"], recipes[lane], lane))
                         return
                 try:
                     if not item["artifact_sha256"]:

@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from copy import deepcopy
@@ -57,6 +58,12 @@ MAX_TOKENS_PER_PAGE = 1500
 ZAI_MAX_TOKENS_CEILING = 131072
 LOW_EFFORT_MODEL = "glm-5.3-flash"
 
+# One in-flight request carries at most this many page images. Larger single
+# requests cannot finish inside the request timeout cap (TIMEOUT_MAX_SECONDS)
+# on this endpoint: measured 2026-11-14/15, <=8-page reads complete while
+# 9+-page uploads die on the connection or the read timeout every retry.
+MAX_PAGES_PER_REQUEST = 8
+
 # requests' read timeout is an idle timeout; long reasoning precedes the body.
 # The cap bounds how long one hung connection can hold a worker.
 CONNECT_TIMEOUT_SECONDS = 10.0
@@ -96,6 +103,19 @@ _PAGE_BINDING = (
     "source fields. This overrides only the raw_cells object transport instruction; decoding must "
     "preserve every position and value without inference."
 )
+
+# The raw_cells transport tail is shared verbatim by the whole-document and
+# chunk bindings.
+_RAW_CELLS_TRANSPORT = _PAGE_BINDING[_PAGE_BINDING.index("\nCompact raw_cells transport"):]
+_CHUNK_BINDING = (
+    "\nInput binding: this request supplies {chunk} page images: physical PDF pages {first} "
+    "through {last} of a {total}-page document, in physical PDF order. Output PAGES: {total} "
+    "in the header. Output exactly PAGE: {first} through PAGE: {last}, each once, using those "
+    "absolute page numbers; never the 1-based position inside this request. "
+    "Use image positions, not printed page numbers; copied sheets still have distinct physical positions. "
+    "Every ROW must be one complete valid JSON object on one line. Escape quotes and newlines "
+    "inside strings; no trailing commas, Markdown, or prose outside the required format."
+) + _RAW_CELLS_TRANSPORT
 
 
 class ReadErrorKind(str, Enum):
@@ -179,7 +199,12 @@ def read_pages(
     *,
     response_sink: Callable[[str], None] | None = None,
 ) -> str:
-    """Send all page images in order, prompt last; return the raw completion.
+    """Send page images in order, prompt last; return the raw completion.
+
+    Low-effort reads longer than ``MAX_PAGES_PER_REQUEST`` pages are split
+    into consecutive chunk requests with absolute page numbering; the chunk
+    outputs are merged into one document-shaped completion. Other models keep
+    the single-request transport.
 
     Only a complete ``finish_reason`` of ``stop`` (or none) is a reading. Every
     failure raises ``VisionReadError`` with its kind. ``response_sink`` receives
@@ -188,7 +213,27 @@ def read_pages(
     if not page_data_urls:
         raise VisionReadError(ReadErrorKind.PERMANENT, "visionb requires at least one page image")
     low_effort = config.model.lower() == LOW_EFFORT_MODEL
-    prompt = PROMPT + (_PAGE_BINDING.format(pages=len(page_data_urls)) if low_effort else "")
+    total = len(page_data_urls)
+    if not low_effort or total <= MAX_PAGES_PER_REQUEST:
+        prompt = PROMPT + (_PAGE_BINDING.format(pages=total) if low_effort else "")
+        return _read_one_request(page_data_urls, prompt, config, response_sink)
+    texts: list[str] = []
+    for start in range(0, total, MAX_PAGES_PER_REQUEST):
+        chunk = page_data_urls[start:start + MAX_PAGES_PER_REQUEST]
+        prompt = PROMPT + _CHUNK_BINDING.format(
+            chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total)
+        text = _read_one_request(chunk, prompt, config, response_sink)
+        texts.append(_absolute_page_numbers(text, start))
+    return _merge_chunk_outputs(texts)
+
+
+def _read_one_request(
+    page_data_urls: list[str],
+    prompt: str,
+    config: VisionBConfig,
+    response_sink: Callable[[str], None] | None,
+) -> str:
+    """One POST: images in order, prompt last, strict completion contract."""
     payload = {
         "model": config.model,
         "temperature": 0,
@@ -201,7 +246,7 @@ def read_pages(
             ],
         }],
     }
-    if low_effort:
+    if config.model.lower() == LOW_EFFORT_MODEL:
         payload["reasoning_effort"] = "low"
     headers = {"Content-Type": "application/json"}
     if config.api_key:
@@ -244,6 +289,35 @@ def read_pages(
     if not isinstance(text, str) or not text.strip():
         raise VisionReadError(ReadErrorKind.TRANSIENT, "visionb empty completion")
     return text
+
+
+def _absolute_page_numbers(text: str, offset: int) -> str:
+    """Renumber a chunk that answered with 1-based positions despite the binding.
+
+    Applied only when every declared PAGE marker is exactly 1..N of this
+    chunk: any other layout is left untouched for the strict parser to judge.
+    """
+    declared = [int(match.group(1)) for match in re.finditer(r"(?m)^PAGE: (\d+)\s*$", text)]
+    if offset == 0 or not declared or sorted(declared) != list(range(1, len(declared) + 1)):
+        return text
+    return re.sub(
+        r"(?m)^PAGE: (\d+)\s*$", lambda match: f"PAGE: {int(match.group(1)) + offset}", text)
+
+
+def _merge_chunk_outputs(texts: list[str]) -> str:
+    """Join chunk completions into one document-shaped completion.
+
+    The first chunk keeps its SCHEMA/MEMBER/PAGES header; later chunks keep
+    only their PAGE blocks so the merged output declares each page once.
+    """
+    merged = texts[0]
+    for text in texts[1:]:
+        lines = text.splitlines()
+        index = 0
+        while index < len(lines) and lines[index].split(":", 1)[0] in {"SCHEMA", "MEMBER", "PAGES"}:
+            index += 1
+        merged += "\n" + "\n".join(lines[index:])
+    return merged
 
 
 def classify_http_error(status_code: int, snippet: str) -> VisionReadError:

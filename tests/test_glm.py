@@ -69,11 +69,17 @@ def post(monkeypatch):
     calls = []
 
     def install(response):
+        remaining = list(response) if isinstance(response, list) else None
+
         def fake_post(url, *, json=None, headers=None, timeout=None):
             calls.append({"url": url, "payload": json, "headers": headers, "timeout": timeout})
-            if isinstance(response, Exception):
-                raise response
-            return response
+            if remaining is not None:
+                item = remaining.pop(0)
+            else:
+                item = response
+            if isinstance(item, Exception):
+                raise item
+            return item
 
         monkeypatch.setattr(glm.requests, "post", fake_post)
         return calls
@@ -285,3 +291,54 @@ def test_staging_record_hash_ignores_review_stamps_of_older_records():
     stamped = {**record, "audit": "pass", "audited_at_utc": "2026-10-20T00:00:00Z", "asset_review": True}
     assert glm.staging_record_sha256(stamped) == glm.staging_record_sha256(record)
     assert glm.staging_record_sha256({**record, "rows": [["x"]]}) != glm.staging_record_sha256(record)
+
+
+def _chunk_response(pages, member="Jane Doe", total=None):
+    body = [f"SCHEMA: 4", f"MEMBER: {member}", f"PAGES: {total if total is not None else max(pages)}"]
+    for page in pages:
+        body.append(f"PAGE: {page}")
+        body.append("NO_TRANSACTIONS")
+    return _Response(content="\n".join(body) + "\n")
+
+
+def test_long_low_effort_reads_are_chunked_and_merged(post):
+    calls = post([_chunk_response(range(1, 9), total=20), _chunk_response(range(9, 17), total=20),
+                  _chunk_response(range(17, 21), total=20)])
+    sink: list[str] = []
+    pages = [DATA_URL] * 20
+    text = glm.read_pages(
+        pages, VisionBConfig.from_env(ENV), response_sink=sink.append)
+
+    assert len(calls) == 3
+    image_counts = [len([p for p in call["payload"]["messages"][0]["content"] if "image_url" in p])
+                    for call in calls]
+    assert image_counts == [8, 8, 4]
+    for call in calls:
+        binding = call["payload"]["messages"][0]["content"][-1]["text"]
+        assert binding.startswith(common.PROMPT)
+    first, second, third = (call["payload"]["messages"][0]["content"][-1]["text"] for call in calls)
+    assert "pages 1 through 8 of a 20-page document" in first
+    assert "pages 9 through 16 of a 20-page document" in second
+    assert "pages 17 through 20 of a 20-page document" in third
+    assert len(sink) == 3
+
+    parsed = common.parse_gemini_output(text, expected_page_count=20)
+    assert parsed.page_count == 20
+    assert parsed.covered_pages == frozenset(range(1, 21))
+
+
+def test_chunk_answering_with_one_based_pages_is_renumbered(post):
+    calls = post([_chunk_response(range(1, 9), total=20),
+                  _chunk_response(range(1, 9), total=20),  # model ignores the binding
+                  _chunk_response(range(1, 5), total=20)])
+    text = glm.read_pages([DATA_URL] * 20, VisionBConfig.from_env(ENV))
+
+    parsed = common.parse_gemini_output(text, expected_page_count=20)
+    assert parsed.covered_pages == frozenset(range(1, 21))
+
+
+def test_eight_or_fewer_pages_stay_one_request(post):
+    calls = post([_Response()])
+    glm.read_pages([DATA_URL] * glm.MAX_PAGES_PER_REQUEST, VisionBConfig.from_env(ENV))
+    assert len(calls) == 1
+    assert "exactly 8 page images" in calls[0]["payload"]["messages"][0]["content"][-1]["text"]

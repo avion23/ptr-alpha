@@ -697,6 +697,28 @@ def recommend(
     signal["sellers"] = [members_text(entries) for entries in signal["sellers"]]
     signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
+    from analyzer.decision_receipts import record_recommend_safely
+
+    record_recommend_safely(
+        data_dir,
+        decision.date(),
+        shown,
+        {
+            "mu": float(hyper["mu"]),
+            "tau": float(hyper["tau2"] ** 0.5),
+            "sigma": float(hyper["sigma2"] ** 0.5),
+            "between_member_variance_detected": bool(hyper["between_member_variance_detected"]),
+            "funnel": funnel,
+            "snapshot_path": str(snapshot_path),
+            "roster_label": roster_label,
+            "episodes": len(episodes),
+            "active_purchases": len(active),
+            "active_call_options": int(active["option"].sum()),
+            "active_sales": len(active_sales),
+            "stocks_with_signal": len(signal),
+            "shown_rows": len(shown),
+        },
+    )
     print(
         shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
                "entry_ref", "current", "ratio", "below_entry",

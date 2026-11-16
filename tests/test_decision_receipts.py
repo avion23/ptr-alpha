@@ -1,0 +1,141 @@
+"""Contract tests for the recommend decision-receipt ledger.
+
+From the contract (src/analyzer/decision_receipts.py docstrings): identical
+content is an idempotent no-op; different content on a date gets its own
+receipt and ledger line; the ledger is a hash chain that detects any
+tampering; appending preserves earlier lines byte-for-byte.
+"""
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from analyzer.decision_receipts import (
+    LedgerError,
+    date_index,
+    record_recommend_decision,
+    verify_decision,
+)
+
+
+def ranked_frame(seed: int) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ticker": [f"T{seed}A", f"T{seed}B"],
+            "edge": [1.5 + seed, 0.5],
+            "buyers": [f"member one(+0.40) member two(+1.10)", "member three(+0.20)"],
+            "ratio": [0.95, float("nan")],
+            "below_entry": [True, "no_current"],
+        }
+    )
+
+
+def header(seed: int) -> dict:
+    return {
+        "mu": -0.217,
+        "tau": 1.351,
+        "sigma": 14.267,
+        "between_member_variance_detected": True,
+        "funnel": {"purchase_rows": 11, "eligible_rows": 3},
+        "snapshot_path": "/snap/test.duckdb",
+        "roster_label": "packaged",
+        "episodes": 100 + seed,
+        "active_purchases": 9,
+        "active_call_options": 2,
+        "active_sales": 5,
+        "stocks_with_signal": 2,
+        "shown_rows": 2,
+    }
+
+
+def test_first_receipt_creates_chain_and_verifies(tmp_path: Path):
+    path = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    assert path.exists() and path.read_text() != ""
+    ledger = (tmp_path / "recommendations" / "receipts.log").read_text().splitlines()
+    assert len(ledger) == 1
+    entry = __import__("json").loads(ledger[0])
+    assert entry["prev_line_hash"] == "0" * 64
+    assert entry["decision_date"] == "2026-11-16"
+    result = verify_decision(path)
+    assert result["agreement"] and result["replay"]["status"] == "integrity-only"
+
+
+def test_identical_rerun_is_idempotent_no_op(tmp_path: Path):
+    first = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    before = (tmp_path / "recommendations" / "receipts.log").read_text()
+    second = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    assert first == second
+    assert (tmp_path / "recommendations" / "receipts.log").read_text() == before
+    assert len(date_index(tmp_path, "2026-11-16")) == 1
+
+
+def test_different_content_same_date_gets_own_line_and_chain_links(tmp_path: Path):
+    record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(2), header(2))
+    record_recommend_decision(tmp_path, "2026-11-17", ranked_frame(3), header(3))
+    ledger = (tmp_path / "recommendations" / "receipts.log").read_text().splitlines()
+    assert len(ledger) == 3
+    assert sorted(date_index(tmp_path, "2026-11-16")) != []
+    import json
+
+    entries = [json.loads(line) for line in ledger]
+    assert entries[0]["decision_date"] == "2026-11-16"
+    assert entries[2]["decision_date"] == "2026-11-17"
+    for path_ in (tmp_path / "recommendations").rglob("*.json"):
+        assert verify_decision(path_)["agreement"]
+
+
+def test_appending_preserves_earlier_lines_byte_for_byte(tmp_path: Path):
+    log = tmp_path / "recommendations" / "receipts.log"
+    record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    before = log.read_bytes()
+    record_recommend_decision(tmp_path, "2026-11-17", ranked_frame(2), header(2))
+    after = log.read_bytes()
+    assert after.startswith(before)
+
+
+def test_tampered_history_breaks_verification_and_blocks_publication(tmp_path: Path):
+    """Tampering line 1 of a two-line chain rewrites its line_hash; line 2's
+    prev_line_hash then no longer matches — the loud, documented detection."""
+    import json
+
+    record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    record_recommend_decision(tmp_path, "2026-11-17", ranked_frame(2), header(2))
+    log = tmp_path / "recommendations" / "receipts.log"
+    lines = log.read_text().splitlines()
+    entry = json.loads(lines[0])
+    entry["published_at"] = "2030-01-01T00:00:00Z"
+    canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+    lines[0] = canonical
+    log.write_text("\n".join(lines) + "\n")
+    receipt = next((tmp_path / "recommendations" / "2026-11-16").glob("*.json"))
+    result = verify_decision(receipt)
+    assert not result["agreement"]
+    assert any("breaks the hash chain" in m for m in result["mismatches"])
+    with pytest.raises(LedgerError):
+        record_recommend_decision(tmp_path, "2026-11-18", ranked_frame(4), header(4))
+
+
+def test_receipt_collision_is_detected(tmp_path: Path):
+    path = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    path.chmod(0o644)
+    import json
+
+    content = path.read_text()
+    rewritten = json.loads(content)
+    del rewritten["git_sha"]
+    path.write_text(
+        json.dumps(rewritten, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
+    from analyzer.decision_receipts import DecisionConflict
+
+    with pytest.raises(DecisionConflict):
+        record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+
+
+def test_nan_and_nat_freeze_replay_safe(tmp_path: Path):
+    frame = ranked_frame(1)
+    frame.loc[0, "ratio"] = float("nan")
+    path = record_recommend_decision(tmp_path, "2026-11-16", frame, header(1))
+    assert verify_decision(path)["agreement"]

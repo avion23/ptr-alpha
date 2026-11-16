@@ -19,6 +19,7 @@ no cross-report amendment or restatement relationship is inferred.
 """
 
 import hashlib
+import os
 import logging
 import random
 import re
@@ -358,6 +359,10 @@ class SenateEFDSource:
             except Exception as exc:  # noqa: BLE001 - best-effort network cleanup
                 logger.debug("Failed to close prior eFD session: %s", exc)
         session = cffi_requests.Session(impersonate=BROWSER_IMPERSONATE)
+        proxy = os.environ.get("SENATE_EFD_PROXY")
+        if proxy:
+            session.proxies = {"http": proxy, "https": proxy}
+            logger.info("eFD session egressing via SENATE_EFD_PROXY")
         self._session = session
         resp = session.get(f"{EFD_BASE}/search/", timeout=REQUEST_TIMEOUT)
         if resp.status_code != 200:

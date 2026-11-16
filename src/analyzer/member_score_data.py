@@ -185,6 +185,78 @@ def price_episodes(db, episodes: pd.DataFrame) -> pd.DataFrame:
     return priced
 
 
+_FUNNEL_ROW_OUTCOMES = frozenset({"invalid_dates", "below_ptr_floor", "admitted"})
+
+
+def purchase_funnel_outcomes(
+    purchases: pd.DataFrame, prepared: pd.DataFrame
+) -> pd.Series:
+    """Exactly one funnel outcome per purchase row, indexed like ``purchases``.
+
+    Values: ``"invalid_dates"`` (transaction date missing or after the
+    disclosure date), a named ``_exclusion_reason`` from ``prepare_trades``,
+    ``"below_ptr_floor"`` (floor-blocked with no other reason), ``"admitted"``,
+    or ``"unaccounted"`` for a row ``prepare_trades`` dropped without a named
+    cause — it shows up in the funnel, it is never silently lost. An exclusion
+    reason outranks the floor flag, matching the eligible-frame build. Pure:
+    the only inputs are the two frames.
+    """
+    stray = len(prepared.index.difference(purchases.index))
+    if stray:
+        raise ValueError(f"prepared holds {stray} rows outside the purchase frame")
+    tx = pd.to_datetime(purchases["transaction_date"], errors="coerce")
+    disclosed = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
+    invalid = (tx.isna() | disclosed.isna() | (tx > disclosed)).to_numpy()
+    outcomes = pd.Series("admitted", index=purchases.index, dtype=object)
+    outcomes.loc[~purchases.index.isin(prepared.index)] = "unaccounted"
+    outcomes.loc[invalid] = "invalid_dates"
+
+    prepared_outcomes = pd.Series("admitted", index=prepared.index, dtype=object)
+    if "_exclusion_reason" in prepared.columns:
+        unusable = prepared["_exclusion_reason"].notna().to_numpy()
+        prepared_outcomes.loc[unusable] = prepared.loc[
+            unusable, "_exclusion_reason"
+        ].to_numpy()
+    if "_ptr_floor_blocked_reason" in prepared.columns:
+        floored = (
+            prepared["_ptr_floor_blocked_reason"].notna().to_numpy()
+            & prepared_outcomes.eq("admitted").to_numpy()
+        )
+        prepared_outcomes.loc[floored] = "below_ptr_floor"
+    # The frame's named verdict wins over the raw date flag for any row it kept.
+    outcomes.loc[prepared.index] = prepared_outcomes
+    return outcomes
+
+
+def purchase_funnel(
+    outcomes: pd.Series, no_person: dict[str, int], episodes: int
+) -> dict:
+    """Row-conserving purchase funnel for the ``member-score``/``recommend`` header.
+
+    ``outcomes`` is ``purchase_funnel_outcomes`` output, one outcome per
+    purchase row. Every row lands in exactly one bucket — invalid dates,
+    below PTR floor, one named exclusion reason (``unaccounted`` included),
+    no person id, or eligible — so the buckets sum to ``purchase_rows``.
+    Episodes aggregate eligible rows and are not part of the row sum.
+    """
+    counts = outcomes.value_counts()
+    no_person_id = int(sum(no_person.values()))
+    return {
+        "purchase_rows": int(len(outcomes)),
+        "invalid_dates": int(counts.get("invalid_dates", 0)),
+        "below_ptr_floor": int(counts.get("below_ptr_floor", 0)),
+        "excluded_by_reason": {
+            outcome: int(count)
+            for outcome, count in counts.items()
+            if outcome not in _FUNNEL_ROW_OUTCOMES
+        },
+        "no_person_id": no_person_id,
+        "no_person_id_by_reason": dict(no_person),
+        "eligible_rows": int(counts.get("admitted", 0)) - no_person_id,
+        "episodes": int(episodes),
+    }
+
+
 def load_priced_episodes(
     db,
     people: list[dict],
@@ -201,16 +273,11 @@ def load_priced_episodes(
     with db.canonical_as_of(canonical_date):
         trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
         purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
-        tx = pd.to_datetime(purchases["transaction_date"], errors="coerce")
-        disclosed = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
-        invalid_dates = int((tx.isna() | disclosed.isna() | (tx > disclosed)).sum())
         prepared = prepare_trades(
             trades, include_below_floor=True, keep_excluded=True, options=True
         )
-        below_floor = prepared["_ptr_floor_blocked_reason"].notna()
-        unusable = prepared["_exclusion_reason"].notna()
-        below_floor = below_floor & ~unusable
-        eligible = prepared.loc[~below_floor & ~unusable]
+        outcomes = purchase_funnel_outcomes(purchases, prepared)
+        eligible = prepared.loc[outcomes.loc[prepared.index].eq("admitted")]
 
         episodes, no_person = build_episodes(eligible, MemberResolver(people))
         names = {
@@ -218,16 +285,7 @@ def load_priced_episodes(
             or f"{person['name'].get('first', '')} {person['name']['last']}"
             for person in people
         }
-        funnel = {
-            "purchase_rows": len(purchases),
-            "invalid_dates": invalid_dates,
-            "below_ptr_floor": int(below_floor.sum()),
-            "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
-            "no_person_id": sum(no_person.values()),
-            "no_person_id_by_reason": no_person,
-            "eligible_rows": len(eligible) - sum(no_person.values()),
-            "episodes": len(episodes),
-        }
+        funnel = purchase_funnel(outcomes, no_person, len(episodes))
 
         priced = price_episodes(db, episodes)
         return priced, names, funnel

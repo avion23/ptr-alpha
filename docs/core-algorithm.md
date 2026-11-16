@@ -23,6 +23,10 @@ All returns use adjusted closes, with the stock and SPY taken on the same dates.
 - Unit: (person, ticker, block). A person-ticker's matured episodes are sorted by transaction date; a block starts at the first episode and absorbs every episode less than 90 days after the block start; the next episode starts a new block. The unit's y is the mean Q1 of the block's episodes. Units of one member and stock therefore never share Q1 days (a 90-day window starting exactly 90 days later shares only an endpoint).
 - Matured at time t: disclosure date < t and Q1 exit date < t. Blocks are formed from the episodes matured at t only.
 
+## Options admission
+
+An admitted call episode is a purchase of its underlying and reuses the stock episode's yardstick unchanged: the same Q1 from `excess_return.py`, the same entry close, the same 90-day maturity, blocks and walk-forward gates. There is no leverage or premium weighting — units stay unweighted, and strike, contract count, expiry and premium are never parsed in the scoring path. Puts are never scored: a put-classified row is excluded with a named reason (`put_option`, printed) and cannot reach `matured_units` in any `as_of`. The display contract is unchanged: `recommend` keeps edge ranking, the `(call)` markers from the episode flag, `below_entry` measured on the underlying's price, and the put-exclusion printout. The purchase funnel conserves rows: every purchase row lands in exactly one bucket — invalid dates, below PTR floor, one named exclusion reason, no person id, or eligible — the buckets sum to the purchase-row total, and the by-reason counts are printed by `member-score`/`recommend` as today. A row the frame loses without a named cause is reported as `unaccounted`; silent row loss is a defect.
+
 ## Member score (Bayes)
 
 For member i with units y_i1 .. y_in:

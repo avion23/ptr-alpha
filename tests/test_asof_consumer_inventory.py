@@ -70,6 +70,9 @@ EXEMPT = {
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
+    "scripts/import_dolthub_prices.py:missing_tickers": 1,  # Price-import universe, not decision selection.
+    "scripts/correct_ticker_fills.py:plan": 2,  # Caller-owned scope: main binds canonical_as_of(today); selects name-derived tickers to repair.
+    "scripts/correct_ticker_fills.py:apply": 1,  # Owner-held repair: archives the old row into transaction_versions.
     "src/analyzer/persistence/canonical_view.py:create_canonical_view": 4,  # Scope implementation itself.
     "src/analyzer/persistence/schema.py:_init_transactions_table": 1,  # Schema/history initialization.
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.

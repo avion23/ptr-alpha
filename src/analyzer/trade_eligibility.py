@@ -521,6 +521,17 @@ def classify_option(
     return OptionClass.UNCLASSIFIABLE
 
 
+def option_classes(rows: pd.DataFrame) -> pd.Series:
+    """``classify_option`` of every row, indexed like ``rows`` (missing text columns read as None)."""
+    columns = [
+        rows[name] if name in rows.columns else pd.Series(None, index=rows.index, dtype=object)
+        for name in ("instrument_type", "raw_asset_class", "asset_description", "raw_asset_description")
+    ]
+    return pd.Series(
+        [classify_option(*texts) for texts in zip(*columns)], index=rows.index, dtype=object
+    )
+
+
 def extract_underlying_symbol(description) -> str | None:
     """The underlying stated in an option description, else None.
 

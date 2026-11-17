@@ -1,7 +1,7 @@
 """R11 funnel conservation: every purchase row lands in exactly one bucket.
 
 Written from `docs/option-scoring-spec.md` (R11) against the live scoring path
-(`prepare_trades(..., options=True)`, the only path `load_priced_episodes`
+(`prepare_trades(...)`, the only path `load_priced_episodes`
 runs). No database, no clock: fixed dates, in-memory frames, a stub person
 resolver. The classification itself is `trade_eligibility`'s contract; these
 tests pin only the accounting — one outcome per row, buckets sum to the row
@@ -96,7 +96,7 @@ def _purchases() -> pd.DataFrame:
 
 def _prepared_and_outcomes(rows: pd.DataFrame):
     prepared = prepare_trades(
-        rows, include_below_floor=True, keep_excluded=True, options=True
+        rows, include_below_floor=True, keep_excluded=True
     )
     return prepared, purchase_funnel_outcomes(rows, prepared)
 
@@ -116,13 +116,13 @@ def test_every_purchase_row_gets_exactly_one_outcome():
     assert not outcomes.isna().any()
     assert outcomes.astype(bool).all()
 
-    # Pinned families against the live options=True path.
+    # Pinned families against the live path.
     assert outcomes.iloc[0] == "admitted"
     assert outcomes.iloc[1] == "admitted"
     assert outcomes.iloc[2] == "admitted"  # [OP] call admitted as underlying
     assert outcomes.iloc[3] == "admitted"  # instrument call admitted as underlying
-    assert outcomes.iloc[4] == "put_option"
-    assert outcomes.iloc[5] == "put_option"
+    assert outcomes.iloc[4] == "admitted"  # a purchased put is a short bet on the underlying
+    assert outcomes.iloc[5] == "admitted"
     # Ambiguous direction: excluded under a named reason, never guessed into a
     # call and never admitted (the reason's name belongs to classification, R4).
     ambiguous = outcomes.iloc[6]
@@ -162,10 +162,9 @@ def test_live_scoring_path_funnel_reports_options_truth():
     _, outcomes = _prepared_and_outcomes(rows)
     funnel = purchase_funnel(outcomes, {}, 0)
 
-    # The legacy funnel counted call rows under an `option` reason (the brief's
-    # option: 158); on the live path calls are admitted, puts are the only
-    # option-family exclusion, and the `option` reason is unreachable.
-    assert funnel["excluded_by_reason"]["put_option"] == 2
+    # Calls and purchased puts are admitted; the legacy `option` and
+    # `put_option` reasons are unreachable.
+    assert "put_option" not in funnel["excluded_by_reason"]
     assert "option" not in funnel["excluded_by_reason"]
     assert "unaccounted" not in funnel["excluded_by_reason"]
 
@@ -211,3 +210,20 @@ def test_empty_frames_conserve_to_zero():
     assert funnel["eligible_rows"] == 0
     assert funnel["episodes"] == 0
     assert funnel["excluded_by_reason"] == {}
+
+
+def test_option_rows_are_counted_once_by_class_and_outcome():
+    from analyzer.member_score_data import option_funnel
+
+    rows = _purchases()
+    _, outcomes = _prepared_and_outcomes(rows)
+    counts = option_funnel(rows, outcomes)
+
+    assert counts["call"] == {"admitted": 2}
+    assert counts["put"] == {"admitted": 2}
+    assert sum(counts["short_sale_ambiguous"].values()) == 1
+    assert "short_sale_ambiguous" in counts and "none" not in counts
+    classified = sum(sum(by_outcome.values()) for by_outcome in counts.values())
+    assert classified == 5  # every option row of the frame, no stock row
+    # Each counted outcome is the row's own outcome.
+    assert set(outcomes.iloc[2:7]) >= {"admitted"}

@@ -207,7 +207,7 @@ def test_receipt_failure_does_not_withhold_recommendation(monkeypatch, tmp_path)
     episodes["option"] = False
     funnel = header(1)["funnel"] | {
         "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
-        "no_person_id_by_reason": {}, "excluded_by_reason": {}, "episodes": len(episodes),
+        "no_person_id_by_reason": {}, "excluded_by_reason": {}, "option_rows": {}, "episodes": len(episodes),
         "episodes_scanned": 0,
     }
     db = SimpleNamespace(close=lambda: None)

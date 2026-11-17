@@ -119,6 +119,7 @@ def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
                 "ticker": ["AAA", "AAA"],
                 "transaction_date": pd.to_datetime(["2024-01-02", "2024-01-03"]),
                 "scanned": [False, False],
+                "side": [1, 1],
             }
         )
         calls = 0
@@ -169,7 +170,7 @@ def test_current_cor_generation_is_excluded_before_fast_global_return():
         {(ticker, day) for ticker in ("COR", "SPY") for day in (entry, exit_date)},
     )
     episodes = pd.DataFrame(
-        {"ticker": ["COR"], "transaction_date": pd.to_datetime([tx])}
+        {"ticker": ["COR"], "transaction_date": pd.to_datetime([tx]), "side": [1]}
     )
 
     result = add_returns(episodes, closes)
@@ -230,6 +231,7 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
                 ]
             ),
             "n_filings": [1, 2, 1, 3, 1, 1],
+            "side": [1] * 6,
         }
     )
 

@@ -3,7 +3,6 @@ import pytest
 
 from analyzer.trade_eligibility import (
     _UNSUPPORTED_ASSET_RE,
-    equity_rejection_reason,
     PTR_PURCHASE_BELOW_FLOOR_REASON,
     prepare_trades,
     purchase_below_ptr_floor_reason,
@@ -11,14 +10,15 @@ from analyzer.trade_eligibility import (
 
 
 def _equity_transaction_row(row):
-    return equity_rejection_reason(
-        row.get("ticker_origin"),
-        row.get("source"),
-        row.get("raw_asset_class"),
-        row.get("asset_description"),
-        row.get("raw_asset_description"),
-        row.get("instrument_type"),
-    ) is None
+    """True when the row is a usable equity trade (not an option, nothing excluded)."""
+    frame = pd.DataFrame([dict(row)]).assign(
+        transaction_type="Purchase",
+        transaction_date=pd.Timestamp("2025-01-14"),
+        disclosure_date=pd.Timestamp("2025-01-17"),
+        member=row.get("member", "Nancy Pelosi"),
+    )
+    prepared = prepare_trades(frame, keep_excluded=True)
+    return bool(prepared["_exclusion_reason"].isna().iloc[0] and not prepared["_is_option"].iloc[0])
 
 
 def _transactions(
@@ -129,7 +129,7 @@ def test_equity_guard_rejects_corporate_securities_marker(description):
         ("IBIT", "iShares Bitcoin Trust ETF (IBIT) [ST]", False),
         ("ETHE", "Grayscale Ethereum Trust ETF (ETHE) [ST]", False),
         ("FBTC", "Fidelity Wise Origin Bitcoin Fund (FBTC) [ST]", False),
-        ("SPCX", "SpaceX Class A Common Stock [ST]", True),
+        ("NVDA", "Nvidia Class A Common Stock [ST]", True),
         ("IBIT", "Apple Inc. Class A Common Stock [ST]", True),
         ("BTCM", "Bitcoin Mining Co Class A Common Stock [ST]", True),
     ],
@@ -238,13 +238,15 @@ def test_prepare_trades_excludes_non_equity_provenance_rows_before_counting():
     assert prepared["member"].tolist() == ["Alice", "Carol"]
 
 
-def test_prepare_trades_excludes_option_instrument_rows_before_counting():
+def test_prepare_trades_admits_option_instrument_rows_with_their_direction():
     transactions = _transactions(("Alice", "Option Buyer", "Carol"))
     transactions["instrument_type"] = ["stock", "call", "put"]
 
     prepared = prepare_trades(transactions)
 
-    assert prepared["member"].tolist() == ["Alice"]
+    assert prepared["member"].tolist() == ["Alice", "Option Buyer", "Carol"]
+    assert prepared["_is_option"].tolist() == [False, True, True]
+    assert prepared["_direction"].tolist() == [1, 1, -1]
 
 
 def test_prepare_trades_private_safe_and_existing_fund_boundary():
@@ -272,7 +274,10 @@ def test_prepare_trades_rejects_misclassified_stock_option_from_raw_evidence():
 
     prepared = prepare_trades(transactions)
 
-    assert prepared["member"].tolist() == ["Stock Buyer"]
+    # "Stock Option" asset class without a direction stays unsupported; the
+    # structured Option Type: Put row is a purchased put.
+    assert prepared["member"].tolist() == ["Stock Buyer", "Legacy Option"]
+    assert prepared["_direction"].tolist() == [1, -1]
 
 
 

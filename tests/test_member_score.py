@@ -19,7 +19,9 @@ from analyzer.excess_return import (
     return_window,
 )
 from analyzer.member_names import MemberResolver
+from analyzer.persistence.price_repository import PRICE_BASIS
 from analyzer.member_score import (
+    add_returns,
     ACTIVE_DAYS,
     SourceSet,
     active_purchases,
@@ -71,6 +73,7 @@ def simulate(n_persons=300, tau=3.0, month_sd=4.0, noise=20.0, per_month=3, seed
                         "q1_exit": tx + pd.Timedelta(days=HORIZON_DAYS),
                         "q1_status": ReturnStatus.OK.value,
                         "q1_entry_close": 100.0,
+                        "side": 1,
                         "option": False,
                         "scanned": False,
                     }
@@ -86,6 +89,7 @@ def _episodes(rows):
     frame["q1_exit"] = frame["transaction_date"] + pd.Timedelta(days=HORIZON_DAYS)
     frame["q1_status"] = ReturnStatus.OK.value
     frame["q1_entry_close"] = 100.0
+    frame["side"] = 1
     frame["option"] = False
     frame["scanned"] = False
     return frame
@@ -245,6 +249,7 @@ def test_episodes_keep_earliest_disclosure_and_flag_scanned_only_when_every_row_
             "disclosure_date": pd.to_datetime(["2020-03-20", "2020-03-01", "2020-03-01", "2020-03-01"]),
             "_resolved_symbol": ["AAA"] * 4,
             "_is_option": [True, True, False, False],
+            "_direction": [1, 1, 1, 1],
         }
     )
     episodes, excluded = build_episodes(purchases, MemberResolver(roster))
@@ -276,8 +281,11 @@ HYPER = {"mu": 0.0, "tau2": 4.0, "month_var": 16.0, "episode_var": 400.0, "outco
 
 
 def _active(rows):
-    """rows: (person, ticker[, option[, scanned]])."""
-    frame = pd.DataFrame([(r + (False, False))[:4] for r in rows], columns=["person_id", "ticker", "option", "scanned"])
+    """rows: (person, ticker[, option[, scanned[, side]]])."""
+    frame = pd.DataFrame(
+        [r + (False, False, 1)[len(r) - 2:] for r in rows],
+        columns=["person_id", "ticker", "option", "scanned", "side"],
+    )
     return frame.assign(q1_entry_close=100.0)
 
 
@@ -423,7 +431,7 @@ def test_packaged_roster_is_hash_pinned(tmp_path):
         read_pinned_roster(roster, provenance)
 
 
-FUNNEL = {"purchase_rows": 0, "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
+FUNNEL = {"option_rows": {}, "purchase_rows": 0, "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
           "no_person_id_by_reason": {}, "eligible_rows": 0, "episodes": 0, "episodes_scanned": 0,
           "excluded_by_reason": {}}
 
@@ -501,12 +509,13 @@ def test_purchase_preparation_reports_why_a_row_is_unusable():
     )
     kept = prepare_trades(rows, keep_excluded=True)
     reasons = kept["_exclusion_reason"]
-    assert reasons.isna().tolist() == [True, False, False, False, False]
-    assert reasons.iloc[1:].tolist() == ["non_equity_ticker", "no_ticker", "non_equity_instrument", "blank_member"]
-    assert len(prepare_trades(rows)) == 1
+    assert reasons.isna().tolist() == [True, False, False, True, False]
+    assert reasons.dropna().tolist() == ["non_equity_ticker", "no_ticker", "blank_member"]
+    assert len(prepare_trades(rows)) == 2
 
 
-def test_call_options_count_as_purchases_of_the_underlying_and_puts_are_excluded():
+def test_calls_are_long_purchased_puts_are_short_and_sold_puts_and_exercises_are_excluded():
+    from analyzer.models import TransactionType
     from analyzer.trade_eligibility import prepare_trades
 
     day = pd.Timestamp("2022-03-01")
@@ -517,21 +526,80 @@ def test_call_options_count_as_purchases_of_the_underlying_and_puts_are_excluded
             "transaction_date": day,
             "disclosure_date": day + pd.Timedelta(days=10),
             "member": "Robert Smith",
-            "ticker": ["AAPL", "AAPL", "AAPL", "AAPL", "AAPL"],
-            "instrument_type": ["option", "call", "put", None, None],
+            "ticker": "AAPL",
+            "instrument_type": ["option", "call", "put", None, None, None],
             "asset_description": [
                 "Apple Inc (AAPL) [OP]",
                 "Apple Inc (AAPL) [OP] Purchased 10 call options",
                 "Apple Inc (AAPL) [OP] put options",
                 "Apple Inc (AAPL) [OP] Puts",
                 "Apple Inc (AAPL) [ST]",
+                "Apple Inc (AAPL) [OP] Exercised 10 call options",
             ],
             "amount_midpoint": 50000.0,
         }
     )
-    kept = prepare_trades(rows, keep_excluded=True, options=True)
-    assert kept["_exclusion_reason"].isna().tolist() == [True, True, False, False, True]
-    assert kept["_exclusion_reason"].dropna().tolist() == ["put_option", "put_option"]
-    assert kept["_is_option"].tolist() == [True, True, False, False, False]
-    plain = prepare_trades(rows, keep_excluded=True)
-    assert plain["_exclusion_reason"].tolist()[:3] == ["option"] * 3
+    kept = prepare_trades(rows, keep_excluded=True)
+    assert kept["_exclusion_reason"].iloc[:5].isna().all()
+    assert kept["_exclusion_reason"].iloc[5] == "option_exercise"
+    assert kept["_is_option"].tolist() == [True, True, True, True, False, False]
+    assert kept["_direction"].tolist() == [1, 1, -1, -1, 1, 1]
+    assert kept["_option_class"].tolist()[2] == "put"
+    sold = prepare_trades(
+        rows.assign(transaction_type="Sale"), keep_excluded=True, transaction_type=TransactionType.SALE
+    )
+    assert sold["_exclusion_reason"].isna().tolist() == [True, True, False, False, True, False]
+    assert sold["_exclusion_reason"].dropna().tolist() == ["put_sale", "put_sale", "option_exercise"]
+
+
+def test_episodes_keep_a_put_apart_from_stock_bought_the_same_day_and_flip_its_return():
+    roster = [
+        {"id": "A000001", "name": {"first": "Robert", "last": "Smith"},
+         "terms": [{"type": "rep", "start": "2015-01-01", "end": "2030-01-01"}]},
+    ]
+    day = pd.Timestamp("2020-02-03")
+    purchases = pd.DataFrame(
+        {
+            "member": "Robert Smith",
+            "source": "house_pdf",
+            "doc_id": "20012345",
+            "chamber": "house",
+            "transaction_date": day,
+            "disclosure_date": day + pd.Timedelta(days=20),
+            "_resolved_symbol": "AAA",
+            "_is_option": [False, True],
+            "_direction": [1, -1],
+        }
+    )
+    episodes, _ = build_episodes(purchases, MemberResolver(roster))
+    assert episodes[["side", "option"]].values.tolist() == [[-1, True], [1, False]]
+    entry, exit_day = return_window(day, StartRule.ON_OR_AFTER)
+    closes = {
+        ("AAA", entry.value): (100.0, "g", "comparable", PRICE_BASIS),
+        ("AAA", exit_day.value): (90.0, "g", "comparable", PRICE_BASIS),
+        ("SPY", entry.value): (100.0, "g", "comparable", PRICE_BASIS),
+        ("SPY", exit_day.value): (100.0, "g", "comparable", PRICE_BASIS),
+    }
+    priced = add_returns(episodes, closes)
+    assert priced["q1"].tolist() == pytest.approx([10.0, -10.0])  # put gains when the stock falls
+    assert priced["q1_entry_close"].tolist() == pytest.approx([100.0, 100.0])
+
+
+def test_put_buyers_count_against_the_stock_with_the_members_edge():
+    purchases = _active([("a", "AAA", True, False, -1), ("b", "AAA"), ("a", "BBB", True, False, -1), ("c", "CCC", True, False, -1)])
+    signal = stock_signal(purchases, _table(a=2.0, b=1.0, c=-1.0), HYPER)
+    assert signal.loc["AAA", "edge"] == pytest.approx(1.0 - 2.0)
+    assert signal.loc["AAA", "n_buyers"] == 1 and signal.loc["AAA", "n_put_buyers"] == 1
+    assert signal.loc["AAA", "put_buyers"] == [("a", 2.0, True, False)]
+    assert signal.loc["BBB", "edge"] == pytest.approx(-2.0) and signal.loc["BBB", "n_buyers"] == 0
+    assert signal.loc["CCC", "edge"] == pytest.approx(1.0)  # a below-average member's put points up
+    assert signal.loc["AAA", "edge_sd"] == pytest.approx((2 * 0.25) ** 0.5)
+    both = _active([("a", "AAA", True, False, -1), ("a", "AAA", True, False, 1)])
+    assert stock_signal(both, _table(a=2.0), HYPER).empty
+
+
+def test_entry_ref_is_the_long_buyers_price_not_the_put_buyers():
+    purchases = _active([("a", "AAA"), ("b", "AAA", True, False, -1)])
+    purchases["q1_entry_close"] = [80.0, 200.0]
+    signal = stock_signal(purchases, _table(a=1.0, b=1.0), HYPER)
+    assert signal.loc["AAA", "entry_ref"] == pytest.approx(80.0)

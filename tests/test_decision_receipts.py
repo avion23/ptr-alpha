@@ -208,6 +208,7 @@ def test_receipt_failure_does_not_withhold_recommendation(monkeypatch, tmp_path)
     funnel = header(1)["funnel"] | {
         "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
         "no_person_id_by_reason": {}, "excluded_by_reason": {}, "episodes": len(episodes),
+        "episodes_scanned": 0,
     }
     db = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(
@@ -232,4 +233,4 @@ def test_receipt_failure_does_not_withhold_recommendation(monkeypatch, tmp_path)
         "recommend", "--as-of", "2018-12-01", "--data-dir", str(tmp_path),
     ])
     assert isinstance(result.exception, LedgerError)
-    assert "entry_ref" in result.output and "T11" in result.output
+    assert "entry_ref" in result.output and "T33_0" in result.output

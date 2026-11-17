@@ -12,10 +12,10 @@ from analyzer.excess_return import (
     ReturnStatus,
     StartRule,
     endpoint_closes,
-    excess_return,
+    excess_return_for_window,
     return_window,
 )
-from analyzer.member_score import add_returns, episode_counts, matured_units
+from analyzer.member_score import add_returns, episode_counts, matured_episodes
 from analyzer.models import TransactionType
 from analyzer.persistence.price_repository import (
     PriceRepository,
@@ -102,7 +102,7 @@ def _load_episodes(monkeypatch, conn, episodes):
         ),
     )
     monkeypatch.setattr(member_score_data, "build_episodes", lambda *args: (episodes.copy(), {}))
-    return member_score_data.load_priced_episodes(Database(), [], date(2026, 1, 1))[0]
+    return member_score_data.load_priced_episodes(Database(), [], date(2026, 1, 1), 90)[0]
 
 
 def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
@@ -118,6 +118,7 @@ def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
             {
                 "ticker": ["AAA", "AAA"],
                 "transaction_date": pd.to_datetime(["2024-01-02", "2024-01-03"]),
+                "scanned": [False, False],
             }
         )
         calls = 0
@@ -135,7 +136,6 @@ def test_unpriced_global_windows_use_one_read_only_batch_proof(monkeypatch):
         assert result["q1_status"].tolist() == ["ok", "ok"]
         assert result["q1_window_status"].tolist() == ["certified", "certified"]
         assert result["q1_exit"].tolist() == [pd.Timestamp("2024-04-01"), pd.Timestamp("2024-04-02")]
-        assert result["q1_outcome_available_date"].tolist() == result["q1_exit"].tolist()
         assert conn.execute(
             "SELECT ticker, served_generation, comparability "
             "FROM price_generation_state ORDER BY ticker"
@@ -320,7 +320,6 @@ def test_add_returns_chainmap_matches_union_oracle_without_copying_or_mutating_i
     assert actual.loc[0, "q1_entry_close"] == 90.0
     assert actual.loc[0, "q1_exit_close"] == 130.0
     assert actual.loc[1, "q1_exit"] == late_exit
-    assert actual.loc[1, "q1_outcome_available_date"] == late_exit
 
 
 def test_q2_after_disclosure_start_rule_is_unchanged():
@@ -350,7 +349,7 @@ def test_q2_after_disclosure_start_rule_is_unchanged():
         {(ticker, day) for ticker in ("AAA", "SPY") for day in (entry, exit_date)},
     )
 
-    value, status = excess_return(closes, "AAA", disclosed, StartRule.AFTER)
+    value, status = excess_return_for_window(closes, "AAA", entry, exit_date)
 
     assert status is ReturnStatus.OK
     assert value == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)

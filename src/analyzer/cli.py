@@ -842,8 +842,12 @@ def member_score_eval(
         stocks = frames["stocks"]
         report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
                fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
+        report("1 member persistence, member-months weighted by model precision, pp per SD",
+               fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag, weight="precision")
         report("2 follower capture: return from the session after disclosure on the same z-score, pp per SD",
                fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag)
+        report("2 follower capture, weighted by model precision, pp per SD",
+               fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag, weight="precision")
         report("3 calibration: member-month Q1 on posterior mean, pp per pp (1 under the model)",
                pooled_slope, frames["members"], "x_score")
         report("3 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",

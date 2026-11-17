@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Removed (2026-11-17)
+
+- `parsing/docling_parser.py` and the Tesseract/pdf2image backend in
+  `parsing/ocr_parser.py` (9 of 4,176 scans read; no production caller);
+  `pytesseract` and `pdf2image` dependencies. `ocr_parser.py` keeps only the
+  text-line parser the cascade uses.
+- `scripts/ocr_parallel.py` (wrapper over `pipeline --gemini-workers`).
+- The commented-out DISABLED Gemini cron line in `cron/crontab.txt`.
+
 ### Removed (2026-11-08, owner decision: keep only the core chain)
 
 - CLI commands `analyze`, `backtest`, `portfolio`, `fetch-form4`, `follow-member`,

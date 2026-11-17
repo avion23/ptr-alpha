@@ -1326,17 +1326,6 @@ def test_bound_worker_reports_quota_without_retry_or_database(monkeypatch, tmp_p
     assert not list(tmp_path.rglob("*.duckdb"))
 
 
-@pytest.mark.parametrize("flag", ["--timeout", "--doc-ids", "--retry-failed"])
-def test_parallel_rejects_unsupported_legacy_flags(monkeypatch, flag):
-    from scripts import ocr_parallel
-    import sys
-
-    monkeypatch.setattr(sys, "argv", ["ocr_parallel", flag, "123"])
-    with pytest.raises(SystemExit) as exc:
-        ocr_parallel.main()
-    assert exc.value.code == 2
-
-
 def test_result_cannot_be_normalized_for_another_document(tmp_path):
     from analyzer.ocr.contracts import ExtractionOutcome, ResultBundle
     from analyzer.ocr.normalization import normalize_candidate

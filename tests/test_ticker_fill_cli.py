@@ -96,3 +96,24 @@ def test_fill_tickers_never_overwrites_an_existing_manifest(tmp_path, monkeypatc
     assert "already exists" in result.output
     assert manifest.read_text() == "user content"
     assert not (tmp_path / "congress.duckdb").exists()
+
+
+def test_fill_tickers_publishes_nothing_when_no_fill_applies(tmp_path, monkeypatch):
+    path = tmp_path / "congress.duckdb"
+    with Database(path) as db:
+        row = dict(source_record_id="bond", ticker=None, instrument_type="bond", member="Jane Doe",
+                   chamber="senate", source_row_id="1", transaction_date=date(2024, 6, 4),
+                   disclosure_date=date(2024, 6, 12), transaction_type="Purchase",
+                   asset_description="Example Corp", raw_asset_description="")
+        db.upsert_transactions(pd.DataFrame([row]), source="senate_efd")
+    monkeypatch.setattr(
+        "analyzer.ticker_fill_model.load_filler",
+        lambda *_: (SimpleNamespace(fill=lambda *args: (None, "debt")), dict(method_version="name-fill-v2", sec_sha256="b" * 64, snapshot_path=str(tmp_path))),
+    )
+    result = CliRunner().invoke(app, [
+        "fill-tickers", "--data-dir", str(tmp_path), "--manifest", str(tmp_path / "fills.json"),
+    ])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["overlay"]["applied"] == 0 and report["snapshot"] is None
+    assert not (tmp_path / "congress.duckdb.snapshots").exists()

@@ -24,7 +24,13 @@ def _install_crontab_fixture(root: Path, env: dict[str, str]) -> None:
     bin_dir = root / "bin"
     bin_dir.mkdir()
     crontab = bin_dir / "crontab"
-    contract = (REPO / "cron" / "crontab.txt").read_text().replace("@REPO@", str(REPO))
+    # The jobs are installed for the main checkout, also when the tests run in a worktree.
+    sys.path.insert(0, str(REPO))
+    from scripts.doctor import installed_checkout
+
+    contract = (REPO / "cron" / "crontab.txt").read_text().replace(
+        "@REPO@", str(installed_checkout(REPO))
+    )
     crontab.write_text(
         "#!/bin/sh\ncat <<'CRONTAB_FIXTURE'\n" + contract + "\nCRONTAB_FIXTURE\n"
     )
@@ -88,7 +94,7 @@ class DoctorIntegrationTest(TestCase):
         self.assertIn("[PASS] dividends.populated", output)
         self.assertIn("[PASS] doctor.alive", output)
         self.assertIn("[PASS] crontab.contract", output)
-        self.assertIn("repo cron lines match cron/crontab.txt", output)
+        self.assertIn("match cron/crontab.txt", output)
         self.assertNotIn("unavailable", output)  # synthetic schema is sufficient
 
     def test_starved_dividends_and_dead_heartbeat_fail(self):
@@ -123,3 +129,18 @@ class DoctorIntegrationTest(TestCase):
         )
         self.assertEqual(1, result.returncode)
         self.assertIn("has never fired", result.stdout + result.stderr)
+
+
+class InstalledCheckoutTest(TestCase):
+    def test_a_linked_worktree_is_checked_against_the_main_checkout(self):
+        sys.path.insert(0, str(REPO))
+        from scripts.doctor import installed_checkout
+
+        with tempfile.TemporaryDirectory() as root:
+            main = Path(root) / "main"
+            worktree = Path(root) / "elsewhere" / "wt"
+            (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+            worktree.mkdir(parents=True)
+            (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/wt\n")
+            self.assertEqual(installed_checkout(worktree), main)
+            self.assertEqual(installed_checkout(main), main)

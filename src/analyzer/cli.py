@@ -375,10 +375,9 @@ def parse(
     ctx: typer.Context,
     year: int | None = typer.Option(None, help="House archive year to process (default: this year)"),
     data_dir: str = typer.Option("data", help="Data directory"),
-    use_gemini_ocr: bool = typer.Option(
-        False,
-        "--gemini-ocr",
-        help="Use Gemini LLM OCR for zero-row PDFs (slower, costs API quota)",
+    glm_workers: int = typer.Option(
+        0, min=0,
+        help="Billable Z.AI vision lane slots (glm) for filings the parser cannot read; zero disables it",
     ),
     force_full_reparse: bool = typer.Option(
         False,
@@ -386,14 +385,14 @@ def parse(
         help="Ignore deterministic parse fingerprints and reparse every cached PDF",
     ),
 ):
-    """Parse official acquired scope; API extraction requires --gemini-ocr."""
+    """Parse one House archive year with the deterministic parser; the Z.AI vision lane runs only with --glm-workers."""
     from analyzer.ocr.coordinator import run_pipeline
 
     app_ctx = get_context(ctx, data_dir, read_only=False)
     result = run_pipeline(app_ctx.settings.data.data_dir, [year or _today(ctx).year],
                           database=app_ctx.transaction_source.db,
                           local_workers=app_ctx.transaction_source.parallel_workers,
-                          gemini_workers=int(use_gemini_ocr),
+                          glm_workers=glm_workers,
                           refresh_recipe=force_full_reparse)
     import json
     print(json.dumps(result, default=str))
@@ -410,12 +409,18 @@ def pipeline(
     ),
     status: bool = typer.Option(False, "--status", help="Read published work/status without starting workers"),
     local_workers: int = typer.Option(3, min=0),
-    gemini_workers: int = typer.Option(0, min=0, help="Explicit billable Gemini slots; zero disables Gemini"),
-    glm_workers: int = typer.Option(0, min=0, help="Explicit billable GLM slots; zero disables GLM"),
+    gemini_workers: int = typer.Option(0, min=0, help="Billable slots of the older Gemini lane; zero disables it. The vision lane in use is --glm-workers"),
+    glm_workers: int = typer.Option(0, min=0, help="Billable Z.AI vision lane slots (glm-5.3-flash, named glm in code); zero disables it"),
     refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
     replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored API/manual results of documents without canonical rows; no workers, no dispatch, one snapshot"),
 ):
-    """Run the durable document coordinator, or inspect its published status."""
+    """Run the durable document coordinator, or inspect its published status.
+
+    Scanned filings are read by the Z.AI vision lane (--glm-workers). With
+    --status and --year, ``scope``, ``unresolved``, ``resolved`` and
+    ``documents`` cover the named years; ``work`` counts the work queue of
+    every year and is printed as ``work_all_years``.
+    """
     import json
     from analyzer.ocr.coordinator import pipeline_status, run_pipeline
 
@@ -424,6 +429,10 @@ def pipeline(
         if extract_doc_id is not None:
             _cli_exit(1, "--extract-doc-id applies only when running the pipeline")
         result = pipeline_status(data_dir, years=year, **routed_scope)
+        if year is not None and doc_id is None:
+            # pipeline_status limits the work queue by --doc-id only; under
+            # --year its counts are global, so the key says so.
+            result = {("work_all_years" if key == "work" else key): value for key, value in result.items()}
     elif replay_stored:
         if extract_doc_id is not None or gemini_workers or glm_workers or refresh_recipe:
             _cli_exit(1, "--replay-stored takes no extraction options")
@@ -446,7 +455,7 @@ def fill_tickers(
     ctx: typer.Context,
     manifest: Path = typer.Option(..., help="Write a new source-bound JSON fill manifest; never overwrite"),
     sec_file: Path | None = typer.Option(None, help="Current SEC company_tickers.json (default: <data-dir>/ticker_cache/company_tickers.json)"),
-    data_dir: str = typer.Option("data", help="Database directory to fill and publish once"),
+    data_dir: str = typer.Option("data", help="Database directory to fill; one snapshot is published when a fill is applied"),
     dry_run: bool = typer.Option(False, help="Write the manifest and report counts; apply and publish nothing"),
 ):
     """Fill missing canonical tickers by name against the current snapshot and SEC file."""
@@ -501,7 +510,8 @@ def fill_tickers(
         if counts["stale"] or counts["conflict"]:
             print(json.dumps({"overlay": counts, "manifest": str(manifest)}))
             _cli_exit(1, "Error: ticker fill batch rejected; source identity or existing fill differs")
-        snapshot = db.publish_snapshot()
+        # Nothing applied means the database is unchanged: publish nothing.
+        snapshot = db.publish_snapshot() if counts["applied"] else None
     print(json.dumps({"rows_considered": len(rows), "outcomes": reasons,
                       "overlay": counts, "manifest": str(manifest), "snapshot": snapshot}))
 
@@ -513,14 +523,14 @@ def _replay_date(ctx: typer.Context, canonical_date: str | None) -> date:
 
 
 def _load_member_score_inputs(
-    data_dir: str, roster: str | None, replay_date: date, horizon_days: int
+    data_dir: str, roster: str | None, replay_date: date, horizon_days: int, benchmark
 ):
     from analyzer.member_score_data import load_priced_episodes, load_roster
 
     people, roster_label = load_roster(Path(roster) if roster else None)
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
-        episodes, names, funnel = load_priced_episodes(db, people, replay_date, horizon_days)
+        episodes, names, funnel = load_priced_episodes(db, people, replay_date, horizon_days, benchmark)
     except BaseException:
         db.close()
         raise
@@ -542,6 +552,22 @@ _SOURCES_OPTION = typer.Option(
 _HORIZON_OPTION = typer.Option(
     None, "--horizon", help="Outcome horizon in calendar days (default 180)"
 )
+_BENCHMARK_OPTION = typer.Option(
+    "sector",
+    "--benchmark",
+    help="What a purchase's return is measured against: sector (the Select Sector SPDR ETF of "
+    "the stock's SIC industry, SPY for a stock without one; default) or spy. Against SPY about "
+    "half of the measured persistence is sector exposure (docs/core-algorithm.md, Benchmark)",
+)
+
+
+def _benchmark(value: str):
+    from analyzer.excess_return import Benchmark
+
+    try:
+        return Benchmark(value)
+    except ValueError:
+        _cli_exit(1, "Error: --benchmark must be sector or spy")
 
 
 def _source_set(value: str):
@@ -573,13 +599,38 @@ def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
         f"{funnel['no_person_id_by_reason']}, eligible {funnel['eligible_rows']} -> "
         f"{funnel['episodes']} episodes ({funnel['episodes_scanned']} only in scanned House filings)"
     )
+    quality = funnel["row_quality"]
+
+    def share(part: dict) -> str:
+        return f"{part['usable']} of {part['rows']} ({part['usable'] / max(part['rows'], 1):.1%})"
+
+    print(
+        "data quality, purchase rows with person id, resolved ticker and price series: "
+        f"{share(quality['all'])}; electronic House + Senate {share(quality['electronic'])}, "
+        f"scanned House {share(quality['scanned'])}; rows without (a row can lack several): "
+        f"person id {quality['all']['no_person_id']}, resolved ticker {quality['all']['no_ticker']}, "
+        f"price series {quality['all']['no_price_series']}"
+    )
     print(f"rows excluded as not a usable equity or option purchase, by reason: {funnel['excluded_by_reason']}")
     print(f"option purchase rows by class and outcome: {funnel['option_rows']}")
 
 
-def _print_model(hyper: dict, horizon_days: int) -> None:
+def _benchmark_text(benchmark, episodes: pd.DataFrame) -> str:
+    from analyzer.excess_return import Benchmark
+
+    match benchmark:
+        case Benchmark.SPY:
+            return "SPY"
+        case Benchmark.SECTOR:
+            return (
+                "the stock's sector ETF (SPY for "
+                f"{int(episodes['benchmark_fallback'].sum())} of {len(episodes)} episodes without a sector)"
+            )
+
+
+def _print_model(hyper: dict, horizon_days: int, benchmark_text: str) -> None:
     print(
-        f"outcome: {horizon_days}-day excess return vs SPY from the transaction date; "
+        f"outcome: {horizon_days}-day excess return vs {benchmark_text} from the transaction date; "
         f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
         f"member-month shock {hyper['month_var'] ** 0.5:.3f} pp  "
         f"single purchase {hyper['episode_var'] ** 0.5:.3f} pp  "
@@ -592,6 +643,7 @@ def member_score(
     ctx: typer.Context,
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
     sources: str = _SOURCES_OPTION,
+    benchmark: str = _BENCHMARK_OPTION,
     horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
@@ -600,15 +652,17 @@ def member_score(
     """Rank Congress members by the posterior of their OWN past purchases' excess return.
 
     Read-only. Each purchase is measured from its transaction date over the
-    horizon, vs SPY. Only purchases disclosed and matured strictly before
-    --as-of count.
+    horizon, against --benchmark. Only purchases disclosed and matured strictly
+    before --as-of count. The header prints the main data-quality number: the
+    share of purchase rows that have a person id, a resolved ticker and a price
+    series.
     """
     from analyzer.member_score import score_as_of, select_sources
 
     decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
-    source_set, horizon_days = _source_set(sources), _horizon(horizon)
+    source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days
+        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days, bench
     )
     db.close()
     episodes = select_sources(episodes, source_set)
@@ -621,7 +675,7 @@ def member_score(
     table["last_disclosure"] = table["last_disclosure"].dt.date
     _print_header(snapshot_path, roster_label, funnel)
     print(f"as of: {decision}; sources: {source_set.value} ({len(episodes)} episodes)")
-    _print_model(hyper, horizon_days)
+    _print_model(hyper, horizon_days, _benchmark_text(bench, episodes))
     print(
         f"between_member_variance_detected {hyper['between_member_variance_detected']}; "
         f"{hyper['n_units']} member-months of {hyper['n_persons']} persons "
@@ -630,7 +684,8 @@ def member_score(
     print(
         f"price attrition at --as-of: episodes {counts['episodes']}, not matured {counts['not_matured']}, "
         f"no price {counts['no_price']} (missing {counts['no_price_missing']}, "
-        f"non-comparable {counts['no_price_noncomparable']}), usable {counts['usable']}"
+        f"non-comparable {counts['no_price_noncomparable']}), usable {counts['usable']} "
+        f"({counts['terminal_exit']} of them closed at the last close of a series that ended inside the window)"
     )
     print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
 
@@ -641,12 +696,16 @@ def recommend(
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
     top: int = typer.Option(25, "--top", help="Number of stocks to print"),
     sources: str = _SOURCES_OPTION,
+    benchmark: str = _BENCHMARK_OPTION,
     horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
 ):
-    """Rank stocks by summed member edge (read-only).
+    """Rank stocks by summed member edge.
+
+    Reads the database read-only and appends one decision receipt under
+    <data-dir>/recommendations/ (a rerun of the same decision writes nothing).
 
     Purchases and sales are active from disclosure through disclosure
     date + 90 days; a member counts once per stock; a sale counts against the
@@ -668,9 +727,9 @@ def recommend(
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
     replay_date = _replay_date(ctx, canonical_date)
-    source_set, horizon_days = _source_set(sources), _horizon(horizon)
+    source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
     all_episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, replay_date, horizon_days
+        data_dir, roster, replay_date, horizon_days, bench
     )
     episodes = select_sources(all_episodes, source_set)
     no_score: str | None = None
@@ -698,7 +757,7 @@ def recommend(
         f"{len(active_purchases(all_episodes, decision)) - len(active)}; --sources all includes them)"
     )
     if hyper is not None:
-        _print_model(hyper, horizon_days)
+        _print_model(hyper, horizon_days, _benchmark_text(bench, episodes))
     print(
         f"active purchases {len(active)}: disclosed in the last {ACTIVE_DAYS} days; "
         f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}; "
@@ -765,6 +824,7 @@ def recommend(
         shown,
         {
             "sources": source_set.value,
+            "benchmark": bench.value,
             "horizon_days": horizon_days,
             "mu": None if hyper is None else float(hyper["mu"]),
             "tau": None if hyper is None else float(hyper["tau2"] ** 0.5),
@@ -790,13 +850,19 @@ def recommend(
 @app.command("member-score-eval")
 def member_score_eval(
     ctx: typer.Context,
+    sources: str = _SOURCES_OPTION,
+    benchmark: str = _BENCHMARK_OPTION,
     horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
 ):
-    """Measure whether member scores carry forward, for every source set (read-only; no verdict)."""
-    from analyzer.member_score import SourceSet, select_sources
+    """Measure whether member scores carry forward (read-only; no verdict).
+
+    Same --sources, --benchmark and --horizon as member-score and recommend, so
+    the measurement describes the score those commands use.
+    """
+    from analyzer.member_score import select_sources
     from analyzer.member_score_data import add_follower_returns
     from analyzer.member_score_eval import (
         fama_macbeth,
@@ -806,9 +872,9 @@ def member_score_eval(
         walk_forward,
     )
 
-    horizon_days = _horizon(horizon)
+    source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
     all_episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days
+        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days, bench
     )
     try:
         all_episodes = add_follower_returns(db, all_episodes, horizon_days)
@@ -818,7 +884,8 @@ def member_score_eval(
     lag = overlap_lag(horizon_days)
     print(
         f"Do the scores carry forward? Measurements, no verdict. Outcome: {horizon_days}-day excess "
-        f"return vs SPY; walk-forward by month; Newey-West lag {lag}."
+        f"return vs {_benchmark_text(bench, select_sources(all_episodes, source_set))}; "
+        f"walk-forward by month; Newey-West lag {lag}."
     )
 
     def report(label: str, function, *args, **kwargs) -> None:
@@ -837,38 +904,37 @@ def member_score_eval(
             f"months {r['months']}  n {r['n']}  95% [{r['ci_low']:.3f}, {r['ci_high']:.3f}]{skipped}"
         )
 
-    for source_set in SourceSet:
-        episodes = select_sources(all_episodes, source_set)
-        print(f"sources: {source_set.value} ({len(episodes)} episodes)")
-        frames = walk_forward(episodes)
-        stocks = frames["stocks"]
-        report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
-               fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
-        report("1 member persistence, member-months weighted by model precision, pp per SD",
-               fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag, weight="precision")
-        report("2 follower capture: return from the session after disclosure on the same z-score, pp per SD",
-               fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag)
-        report("2 follower capture, weighted by model precision, pp per SD",
-               fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag, weight="precision")
-        report("3 calibration: member-month Q1 on posterior mean, pp per pp (1 under the model)",
-               pooled_slope, frames["members"], "x_score")
-        report("3 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
-               pooled_slope, stocks, "x")
-        report("3 stock adding-up, stocks with >= 2 distinct buyers",
-               pooled_slope, stocks.loc[stocks["n_buyers"] >= 2] if len(stocks) else stocks, "x")
-        try:
-            h = split_half(episodes)
-        except ValueError as error:
-            print(f"  4 split-half persistence: not estimable ({error})")
-            continue
-        print(
-            f"  4 split-half persistence: {h['members']} members with >= 5 traded months in each half "
-            f"(tau {h['tau2'] ** 0.5:.3f} pp, member-month shock {h['month_var'] ** 0.5:.3f} pp, "
-            f"single purchase {h['episode_var'] ** 0.5:.3f} pp)\n"
-            f"      Pearson {h['pearson']:.3f} 95% [{h['pearson_ci_low']:.3f}, {h['pearson_ci_high']:.3f}]  "
-            f"Spearman {h['spearman']:.3f} 95% [{h['spearman_ci_low']:.3f}, {h['spearman_ci_high']:.3f}]  "
-            f"model-implied {h['implied']:.3f}"
-        )
+    episodes = select_sources(all_episodes, source_set)
+    print(f"sources: {source_set.value} ({len(episodes)} episodes)")
+    frames = walk_forward(episodes)
+    stocks = frames["stocks"]
+    report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
+           fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
+    report("1 member persistence, member-months weighted by model precision, pp per SD",
+           fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag, weight="precision")
+    report("2 follower capture: return from the session after disclosure on the same z-score, pp per SD",
+           fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag)
+    report("2 follower capture, weighted by model precision, pp per SD",
+           fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag, weight="precision")
+    report("3 calibration: member-month Q1 on posterior mean, pp per pp (1 under the model)",
+           pooled_slope, frames["members"], "x_score")
+    report("3 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
+           pooled_slope, stocks, "x")
+    report("3 stock adding-up, stocks with >= 2 distinct buyers",
+           pooled_slope, stocks.loc[stocks["n_buyers"] >= 2] if len(stocks) else stocks, "x")
+    try:
+        h = split_half(episodes)
+    except ValueError as error:
+        print(f"  4 split-half persistence: not estimable ({error})")
+        return
+    print(
+        f"  4 split-half persistence: {h['members']} members with >= 5 traded months in each half "
+        f"(tau {h['tau2'] ** 0.5:.3f} pp, member-month shock {h['month_var'] ** 0.5:.3f} pp, "
+        f"single purchase {h['episode_var'] ** 0.5:.3f} pp)\n"
+        f"      Pearson {h['pearson']:.3f} 95% [{h['pearson_ci_low']:.3f}, {h['pearson_ci_high']:.3f}]  "
+        f"Spearman {h['spearman']:.3f} 95% [{h['spearman_ci_low']:.3f}, {h['spearman_ci_high']:.3f}]  "
+        f"model-implied {h['implied']:.3f}"
+    )
 
 
 def end_to_end_freshness(app_ctx: AppContext, today: date) -> list[FreshnessCheck]:

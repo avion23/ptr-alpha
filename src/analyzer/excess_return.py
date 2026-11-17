@@ -1,7 +1,7 @@
 """The one excess-return calculation, shared by every score and outcome.
 
 An excess return is the adjusted-close return of a ticker minus the adjusted-close
-return of a benchmark (SPY) over the same two session closes, in percent. Adjusted closes
+return of a benchmark (SPY or the ticker's sector ETF) over the same two session closes, in percent. Adjusted closes
 encode reinvested dividends and splits, so this is total-return excess. Both
 endpoints of a ticker (and both of SPY) must come from one known-comparable
 price generation; anything else is reported, not repaired.
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from enum import Enum
+from enum import Enum, StrEnum
 
 import numpy as np
 import pandas as pd
@@ -27,6 +27,13 @@ from analyzer.persistence.price_repository import (
 # Outcome horizon in calendar days. 180 chosen 2026-11-17 (docs/core-algorithm.md, "Horizon").
 HORIZON_DAYS = 180
 BENCHMARK = "SPY"
+
+
+class Benchmark(StrEnum):
+    """What a purchase's return is measured against. A printed option, never a hidden choice."""
+
+    SPY = "spy"  # every purchase against SPY
+    SECTOR = "sector"  # against the purchase's sector SPDR ETF; SPY when the ticker has no sector
 
 
 class StartRule(Enum):
@@ -166,8 +173,8 @@ def excess_return_for_window(
 
     Window selection belongs to the caller (``return_window``); this function
     only prices the supplied sessions. ``benchmark`` is any ticker present in
-    ``closes`` (SPY by default; a sector ETF per ticker can be passed once a
-    point-in-time sector map exists). The value is NaN unless the status is OK.
+    ``closes`` (SPY by default; the episode's sector ETF under
+    ``Benchmark.SECTOR``). The value is NaN unless the status is OK.
     """
     entry = pd.Timestamp(entry).normalize()
     exit_date = pd.Timestamp(exit_date).normalize()

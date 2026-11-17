@@ -15,6 +15,7 @@ import pandas as pd
 from analyzer.excess_return import (
     BENCHMARK,
     HORIZON_DAYS,
+    Benchmark,
     StartRule,
     comparable_price_rows,
     endpoint_closes,
@@ -25,7 +26,9 @@ from analyzer.trade_eligibility import OptionClass, option_classes, prepare_trad
 from analyzer.member_score import (
     MEMBER_SOURCES,
     add_returns,
+    assign_benchmarks,
     build_episodes,
+    is_scanned_house_row,
     return_keys,
 )
 from analyzer.models import TransactionType
@@ -68,6 +71,40 @@ def load_roster(override: Path | None = None) -> tuple[list[dict], str]:
         return read_pinned_roster(roster, provenance)
 
 
+def terminal_exits(
+    episodes: pd.DataFrame, prices: pd.DataFrame, horizon_days: int, rule: StartRule
+) -> dict:
+    """Selections ``{episode index: {"terminal_exit": session}}`` for series that end in the window.
+
+    Terminal-exit rule: when the ticker's served series has its last close after
+    the entry session and before the scheduled exit, and the store (SPY) reaches
+    the scheduled exit, the position is closed at that last close and the
+    benchmark is measured over the same two sessions. Dropping these episodes
+    instead removes acquisition targets and failures from every member's record
+    (survivor bias). Approximations: the last exchange close stands in for the
+    cash received (for a cash acquisition it is within the deal spread of the
+    price paid; for a bankruptcy it overstates what holders recovered), and a
+    series that merely stopped being fetched is closed at its last close too,
+    which is a true return over a shorter window.
+    """
+    close = pd.to_numeric(prices["close"], errors="coerce")
+    valid = np.isfinite(close.to_numpy(dtype="float64")) & (close > 0).to_numpy()
+    days = pd.to_datetime(prices.loc[valid, "date"], errors="coerce").dt.normalize()
+    last = days.groupby(prices.loc[valid, "ticker"].to_numpy()).max()
+    store_end = last.get(BENCHMARK)
+    if store_end is None:
+        return {}
+    selections: dict = {}
+    for index, ticker, day in zip(episodes.index, episodes["ticker"], episodes["transaction_date"]):
+        last_close = last.get(ticker)
+        if last_close is None:
+            continue
+        entry, scheduled_exit = return_window(day, rule, horizon_days)
+        if entry < last_close < scheduled_exit <= store_end:
+            selections[index] = {"terminal_exit": last_close}
+    return selections
+
+
 def _price_selections(
     db,
     episodes: pd.DataFrame,
@@ -75,6 +112,7 @@ def _price_selections(
     initial: pd.DataFrame,
     horizon_days: int,
     rule: StartRule,
+    terminal: dict,
 ) -> dict:
     """Select bounded, locally certified windows for unresolved Q1 episodes."""
     selections: dict = {}
@@ -91,7 +129,7 @@ def _price_selections(
     for index, row in episodes.iterrows():
         if initial.at[index, "q1_status"] == "ok":
             continue
-        selection = selections.setdefault(index, {})
+        selection = selections.setdefault(index, dict(terminal.get(index, {})))
         identity_issue = historical_price_exclusion(row["ticker"], row["transaction_date"])
         if identity_issue:
             selection["window_status"] = "historical_issuer_unavailable"
@@ -100,7 +138,7 @@ def _price_selections(
         entry, scheduled_exit = return_window(row["transaction_date"], rule, horizon_days)
         expired = pd.notna(latest_spy) and scheduled_exit <= latest_spy
         if expired:
-            requested[index] = (row["ticker"], entry, scheduled_exit)
+            requested[index] = (row["ticker"], entry, selection.get("terminal_exit", scheduled_exit))
         else:
             selection["window_status"] = "outcome_not_yet_observable"
 
@@ -141,9 +179,10 @@ def _price_selections(
                 window.basis,
             ),
         }
+        # The priced exit is the scheduled one or the selection's terminal exit;
+        # add_returns derives both, so only the entry and the closes are passed.
         selection.update(
             entry_date=entry,
-            exit_date=exit_date,
             endpoint_closes=endpoint_closes,
             window_status="certified",
         )
@@ -164,12 +203,20 @@ def price_episodes(
     """
     if episodes.empty:
         return add_returns(episodes, {}, None, horizon_days, rule)
-    tickers = sorted(set(episodes["ticker"]) | {BENCHMARK})
+    benchmarks = (
+        episodes["benchmark"] if "benchmark" in episodes.columns
+        else pd.Series(BENCHMARK, index=episodes.index)
+    )
+    tickers = sorted(set(episodes["ticker"]) | {BENCHMARK} | set(benchmarks))
     prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
+    terminal = terminal_exits(episodes, prices, horizon_days, rule)
     keys = return_keys(episodes, horizon_days, rule)
+    for index, selection in terminal.items():
+        keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))
+        keys.add((benchmarks.at[index], selection["terminal_exit"]))
     closes = endpoint_closes(prices, keys)
-    initial = add_returns(episodes, closes, None, horizon_days, rule)
-    selections = _price_selections(db, episodes, prices, initial, horizon_days, rule)
+    initial = add_returns(episodes, closes, terminal, horizon_days, rule)
+    selections = _price_selections(db, episodes, prices, initial, horizon_days, rule, terminal)
     recovered = [
         index for index, selection in selections.items() if selection.get("endpoint_closes")
     ]
@@ -272,6 +319,76 @@ def purchase_funnel(
     }
 
 
+class _CachedResolver:
+    """One roster lookup per (member, source, chamber, day) for every consumer of a load."""
+
+    def __init__(self, resolver) -> None:
+        self._resolver = resolver
+        self._cache: dict = {}
+
+    def resolve(self, member, source, chamber, day):
+        key = (member, source, chamber, day)
+        if key not in self._cache:
+            self._cache[key] = self._resolver.resolve(member, source, chamber, day)
+        return self._cache[key]
+
+
+def purchase_row_quality(
+    purchases: pd.DataFrame, prepared: pd.DataFrame, resolver, series_days: dict[str, list[int]]
+) -> dict[str, dict[str, int]]:
+    """The main data-quality number, in purchase rows: who, what and a price are all known.
+
+    A purchase row is usable when it has (1) a person id from the roster
+    resolver, (2) a resolved ticker (``_resolved_symbol`` of ``prepare_trades``;
+    a row excluded as not an equity or option purchase has none) and (3) a price
+    series: the ticker's served closes span the transaction date. A row with an
+    invalid date pair has none of the three. Returned for ``all`` rows and
+    split into ``electronic`` (electronic House and Senate) and ``scanned``
+    (scanned House) rows: rows, usable, no_person_id, no_ticker,
+    no_price_series (a row can lack several, so the three do not sum to
+    rows - usable). ``series_days`` maps a ticker to its sorted served session
+    days since 1970-01-01 (``PriceRepository.session_days``).
+    """
+    epoch = pd.Timestamp("1970-01-01")
+    has_person, has_ticker, has_series = [], [], []
+    for member, source, chamber, day, symbol in zip(
+        prepared["member"],
+        prepared["source"],
+        prepared["chamber"],
+        pd.to_datetime(prepared["transaction_date"]),
+        prepared["_resolved_symbol"],
+    ):
+        chamber = chamber if isinstance(chamber, str) else None
+        has_person.append(resolver.resolve(member, source, chamber, day.date()).person_id is not None)
+        has_ticker.append(symbol is not None and not pd.isna(symbol))
+        days = series_days.get(symbol) if has_ticker[-1] else None
+        has_series.append(bool(days) and days[0] <= (day - epoch).days <= days[-1])
+    person, ticker, series = (
+        pd.Series(flags, index=prepared.index, dtype=bool).reindex(purchases.index, fill_value=False)
+        for flags in (has_person, has_ticker, has_series)
+    )
+    doc_ids = purchases["doc_id"] if "doc_id" in purchases.columns else [None] * len(purchases)
+    scanned = pd.Series(
+        [is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"], doc_ids)],
+        index=purchases.index,
+    )
+
+    def count(mask: pd.Series) -> dict[str, int]:
+        return {
+            "rows": int(mask.sum()),
+            "usable": int((mask & person & ticker & series).sum()),
+            "no_person_id": int((mask & ~person).sum()),
+            "no_ticker": int((mask & ~ticker).sum()),
+            "no_price_series": int((mask & ~series).sum()),
+        }
+
+    return {
+        "all": count(pd.Series(True, index=purchases.index)),
+        "electronic": count(~scanned),
+        "scanned": count(scanned),
+    }
+
+
 def option_funnel(rows: pd.DataFrame, outcomes: pd.Series) -> dict[str, dict[str, int]]:
     """Option rows by class (call, put, exercise, ...) and funnel outcome.
 
@@ -293,8 +410,11 @@ def load_priced_episodes(
     people: list[dict],
     canonical_date: date,
     horizon_days: int = HORIZON_DAYS,
+    benchmark: Benchmark = Benchmark.SPY,
 ):
     """Return (priced episodes, person names, row funnel) from a read-only db.
+
+    Each episode is measured against its ``benchmark`` (``assign_benchmarks``).
 
     Reads every disclosed Congress purchase promoted by ``canonical_date`` (a
     replay frame: the row set is today's corpus, not the one known at each past
@@ -311,7 +431,8 @@ def load_priced_episodes(
         outcomes = purchase_funnel_outcomes(purchases, prepared)
         eligible = prepared.loc[outcomes.loc[prepared.index].eq("admitted")]
 
-        episodes, no_person = build_episodes(eligible, MemberResolver(people))
+        resolver = _CachedResolver(MemberResolver(people))
+        episodes, no_person = build_episodes(eligible, resolver)
         names = {
             person["id"]: person["name"].get("official_full")
             or f"{person['name'].get('first', '')} {person['name']['last']}"
@@ -320,8 +441,11 @@ def load_priced_episodes(
         funnel = purchase_funnel(outcomes, no_person, len(episodes))
         funnel["option_rows"] = option_funnel(purchases, outcomes)
         funnel["episodes_scanned"] = int(episodes["scanned"].sum())
+        funnel["row_quality"] = purchase_row_quality(
+            purchases, prepared, resolver, PriceRepository(db.conn).session_days()
+        )
 
-        priced = price_episodes(db, episodes, horizon_days)
+        priced = price_episodes(db, assign_benchmarks(episodes, benchmark), horizon_days)
         return priced, names, funnel
 
 
@@ -333,7 +457,7 @@ def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON
     """
     follower = price_episodes(
         db,
-        episodes[["person_id", "ticker", "transaction_date", "side"]].assign(
+        episodes[["person_id", "ticker", "transaction_date", "side", "benchmark"]].assign(
             transaction_date=episodes["disclosure_date"]
         ),
         horizon_days,

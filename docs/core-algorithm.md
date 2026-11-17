@@ -47,7 +47,7 @@ Hyperparameters come from units matured before t, members with at least two unit
 - tau^2 = max(0, (MSB - MSW)/n0), n0 = (N - sum n_i^2 / N)/(k - 1)
 - mu: precision-weighted mean of member means
 
-When tau^2 = 0 the data shows no difference between members. The code reports that explicitly and prints no ranking.
+When tau^2 = 0 the data shows no difference between members, so every posterior equals mu; `recommend` still ranks stocks using its raw fallback edge and prints a warning. If posterior estimation fails but matured units exist, `member_score.raw_fallback` uses the same winsorised units, fixes tau^2 at 0, and sets mu to their winsorised grand mean; `recommend` prints the estimation failure and ranks the raw edge instead of suppressing the list. In either raw case, purchases contribute `n_units * (ybar - mu)` and sales contribute `-n_units * max(ybar - mu, 0)` under the seller floor. If there are no matured units, there is no raw list to rank.
 
 Outcome scale: today units are simple excess returns winsorised at the 1st and 99th percentile of matured units. Winsorising caps the large wins the hypothesis treats as evidence; log excess returns without winsorising are the candidate replacement. Persistence v2 (2026-11-08) ran the log/no-winsor form; neither form shows persistence (see below).
 

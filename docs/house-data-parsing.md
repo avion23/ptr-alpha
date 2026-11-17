@@ -74,44 +74,23 @@ Each backend produces normalized transaction candidates through `parse_pdf_table
 
 Important current behavior:
 
-- all four text engines are attempted;
-- pdfplumber, lattice, stream, and Tesseract aggregate rows from every returned table;
-- `pdftotext` aggregates rows from every returned table instead of stopping at the first non-empty table;
-- Docling likewise aggregates every returned table;
+- all four deterministic text engines are attempted: pdfplumber, Camelot lattice, Camelot stream, and `pdftotext`;
+- each engine aggregates rows from every returned table;
 - candidate diagnostics record engine row count, simple field-completeness quality, and elapsed time at debug level;
 - candidate multisets are compared by normalized transaction identity;
 - row-count/identity disagreement is recorded in `engines_attempted` telemetry.
 
-If pdfplumber's candidate multiset is contained in pdftotext's result, pdftotext is accepted. If pdftotext is contained in pdfplumber, pdfplumber is accepted. This is the cheap trusted-agreement path.
+Accept a candidate only when it covers the observed rows and the parser can establish completeness. When the pdfplumber and `pdftotext` candidates are nested by identity, require extractable text on every PDF page before trusting that agreement.
 
-Otherwise the parse remains uncertain. A text-layer filing does not need a model call when the deterministic parser establishes its rows.
+If row agreement or page coverage is unproven, do not treat the parse as complete or empty. `parse_pdf_worker()` raises `ParserCascadeError`; the per-document wrapper records the failure without aborting the annual pool.
 
-### 4. OCR path
+### 4. Scanned filings
 
-OCR is materially more expensive than text extraction:
+The deterministic cascade is a text-layer parser, not a local OCR path. For scanned or otherwise unresolved filings, use the separate Z.AI vision lane (named `glm` in code). Enable it explicitly with `pipeline --glm-workers`; provider workers default to zero.
 
-5. Docling, unless `PTR_SKIP_DOCLING=1`
-6. Tesseract
+Do not treat a failed text-layer parse as a successful empty result. Unproven coverage remains a per-document failure until a vision reading is run and admitted.
 
-Docling currently runs via unversioned `uvx --from docling`; if `uvx` is
-unavailable, the parser accepts whichever `docling` executable is on `PATH`.
-Docling is not in `uv.lock`, and conversion may fetch model artifacts. Thus
-the local Markdown parsing is deterministic, but the Docling conversion
-runtime is not pinned or guaranteed offline. CLI/help success and the
-Markdown parser fixtures do not establish end-to-end conversion compatibility.
-Treat Docling as unverified for reproducible/offline operation until an
-operator-approved, fully offline check with pre-provisioned exact package and
-model artifacts validates conversion on an approved corpus against existing
-acceptance without modifying source PDFs. `PTR_SKIP_DOCLING=1` bypasses
-Docling; the later Tesseract backend remains enabled.
-
-If Tesseract returns a candidate set, text/OCR candidates are reconciled while preserving the maximum observed multiplicity for each normalized transaction identity.
-
-If no backend establishes complete enough coverage, the document raises `ParserCascadeError`. It is quarantined as a per-document parse failure instead of aborting the entire annual pool.
-
-A per-document wall-clock watchdog bounds the accepted cascade. Docling/Tesseract subprocesses also have their own bounded execution paths. `PTR_SKIP_DOCS` is an explicit operator escape hatch for known pathological documents; skipped documents are recorded as failures, not successes.
-
-Vision transcription is separate. The measured local OCR attempts do not reliably read handwritten scans: use the Z.AI vision lane only when explicitly requested, or one Luna reader per filing. No transcription job is scheduled. Default provider worker counts are zero.
+A per-document wall-clock watchdog bounds the local cascade. `PTR_SKIP_DOCS` is an explicit operator escape hatch for known pathological documents; skipped documents are recorded as failures, not successes. No transcription job is scheduled.
 
 Manual Luna readings use `analyzer.ocr.manual` and schema 4. If native PDF input is unsupported, render the unchanged PDF locally to PNG without OCR and let the same reader make its first visual pass. Preserve the exact transcript, source artifact hash, actual model and reader identity; do not obtain a second witness or reread the image to resolve uncertainty.
 
@@ -203,9 +182,7 @@ The useful operational distinction is cost, not parser prestige.
 | Class | Engines | Typical cost | Use |
 | --- | --- | ---: | --- |
 | Text layer | pdfplumber, Camelot, pdftotext | milliseconds to seconds | default path |
-| Raster/OCR | Tesseract | seconds to minutes | legacy backend; not a reliable handwriting reader |
-| Large OCR pipeline | Docling | seconds to minutes with high memory | legacy backend; not a reliable handwriting reader |
-| External model | Z.AI vision lane / optional Gemini | API latency/quota/cost | explicitly started only |
+| Vision model | Z.AI vision lane (`glm`) | API latency/quota/cost | explicitly enabled for unresolved scans |
 | Single reader | Luna | model latency | one artifact-bound reading, shared row admission |
 
 The text path should do as much work as possible, but **uncertainty must not be converted into confidence merely to avoid OCR cost**.

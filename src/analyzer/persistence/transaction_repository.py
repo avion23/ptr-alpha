@@ -76,8 +76,6 @@ def drop_already_stored(db, df, *, source: str):
     stable ids (form4 validates them; 13F synthesizes them).
     Database-less test doubles pass through untouched.
     """
-    import pandas as pd
-
     conn = getattr(db, "conn", None)
     execute = getattr(conn, "execute", None)
     if (
@@ -504,11 +502,6 @@ class TransactionRepository:
             count_before = self.conn.execute(
                 "SELECT COUNT(*) FROM transactions"
             ).fetchone()[0]
-            self.conn.execute("""
-                CREATE TEMP TABLE filtered_staging_transactions AS
-                SELECT * FROM staging_transactions
-
-            """)
             insert_columns_sql = ", ".join(write_columns)
             mutable_columns = [
                 column
@@ -547,17 +540,17 @@ class TransactionRepository:
                 # All interpolated identifiers are fixed schema constants.
                 self.conn.execute(
                     f"INSERT INTO transaction_versions SELECT t.*, CURRENT_TIMESTAMP "
-                    f"FROM transactions t WHERE EXISTS (SELECT 1 FROM filtered_staging_transactions s WHERE {identity_sql})"
+                    f"FROM transactions t WHERE EXISTS (SELECT 1 FROM staging_transactions s WHERE {identity_sql})"
                 )
                 self.conn.execute(
                     f"""UPDATE transactions AS t SET {update_sql}
-                        FROM filtered_staging_transactions AS s
+                        FROM staging_transactions AS s
                         WHERE {identity_sql}"""  # nosec B608
                 )
                 self.conn.execute(
                     f"""INSERT INTO transactions ({insert_columns_sql})
                         SELECT {insert_columns_sql}
-                        FROM filtered_staging_transactions s
+                        FROM staging_transactions s
                         WHERE NOT EXISTS (
                             SELECT 1 FROM transactions t WHERE {identity_sql}
                         )"""  # nosec B608
@@ -567,7 +560,7 @@ class TransactionRepository:
                 self.conn.execute(
                     f"""INSERT INTO transactions ({insert_columns_sql})
                         SELECT {insert_columns_sql}
-                        FROM filtered_staging_transactions"""  # nosec B608
+                        FROM staging_transactions"""  # nosec B608
                 )
 
             count_after = self.conn.execute(
@@ -593,7 +586,6 @@ class TransactionRepository:
             # A failed caller-owned transaction must be rolled back before SQL
             # cleanup; otherwise cleanup masks the original insertion error.
             if succeeded or not _in_transaction:
-                self.conn.execute("DROP TABLE IF EXISTS filtered_staging_transactions")
                 self.conn.execute("DROP TABLE IF EXISTS staging_transactions")
         return inserted_count
 

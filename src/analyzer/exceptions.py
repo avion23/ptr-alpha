@@ -23,14 +23,6 @@ class AnalysisError(AnalyzerError):
 
 
 @dataclass(frozen=True, slots=True)
-class StepResult:
-    """Result of a pipeline step execution."""
-
-    success: bool
-    error: Exception | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class DataResult(Generic[T]):
     """Result of a computation that returns data."""
 

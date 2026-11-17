@@ -148,14 +148,11 @@ def prepare_trades(
     returned too, with the cause in ``_exclusion_reason`` (None when usable).
     """
     required = {"transaction_type", "transaction_date", "disclosure_date"}
-    if transactions_df.empty or not required.issubset(transactions_df.columns):
+    if not required.issubset(transactions_df.columns):
         return transactions_df.iloc[0:0].copy()
     purchases = transactions_df[
         transactions_df["transaction_type"] == transaction_type.value
     ].copy()
-    if purchases.empty:
-        return purchases
-
     sources = (
         purchases["source"].tolist()
         if "source" in purchases
@@ -167,7 +164,7 @@ def prepare_trades(
         else [None] * len(purchases)
     )
     floor_reasons = [
-        purchase_below_ptr_floor_reason(source, TransactionType.PURCHASE.value, amount)
+        purchase_below_ptr_floor_reason(source, transaction_type.value, amount)
         for source, amount in zip(sources, amounts)
     ]
     below_floor = pd.Series(
@@ -177,9 +174,6 @@ def prepare_trades(
         purchases["_ptr_floor_blocked_reason"] = floor_reasons
     elif below_floor.any():
         purchases = purchases.loc[~below_floor].copy()
-    if purchases.empty:
-        return purchases
-
     transaction_dates = pd.to_datetime(purchases["transaction_date"], errors="coerce")
     disclosure_dates = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
     purchases = purchases.loc[
@@ -187,9 +181,6 @@ def prepare_trades(
         & disclosure_dates.notna()
         & (transaction_dates <= disclosure_dates)
     ].copy()
-    if purchases.empty:
-        return purchases
-
     resolved_symbols = []
     exclusion_reasons = []
     canonical_members = []
@@ -637,7 +628,6 @@ def _canonical_member_or_blank(value) -> str:
     if not isinstance(value, str):
         return ""
     return member_identity_key(value)
-
 
 
 

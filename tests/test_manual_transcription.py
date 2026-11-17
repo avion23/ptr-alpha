@@ -436,14 +436,14 @@ def test_withdrawn_admission_decision_does_not_block_a_later_read(tmp_path):
         assert _stored_result_blocker(db, work.doc_id) is None
 
 
-def test_first_generation_rows_do_not_block_but_generation_bound_rows_do():
+def test_canonical_rows_block_regardless_of_generation_binding():
     from analyzer.ocr.coordinator import _stored_result_blocker
 
     with ParentDatabase() as db:
         db.conn.execute(
             "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', NULL, NULL)"
         )
-        assert _stored_result_blocker(db, "1") is None
+        assert "canonical rows" in _stored_result_blocker(db, "1")
         db.conn.execute(
             "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', 'house', 'g1')"
         )

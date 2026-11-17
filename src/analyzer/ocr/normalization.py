@@ -9,7 +9,7 @@ from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelo
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v7"
+NORMALIZATION_RECIPE = "house-ocr-normalization-v8"
 
 
 def typed_instrument_fields(row):
@@ -72,6 +72,9 @@ def normalize_amount(value):
                           amount_midpoint=float((low + high) / 2))
     elif opened:
         result.update(amount_kind="open", amount_lower=str(Decimal(opened[1].replace(",", ""))))
+    if result["amount_midpoint"] is not None and not math.isfinite(result["amount_midpoint"]):
+        result.update(amount_kind="unknown", amount_lower=None, amount_upper=None,
+                      amount_exact=None, amount_midpoint=None)
     return result
 
 

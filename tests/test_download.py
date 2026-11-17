@@ -1335,3 +1335,169 @@ def test_named_refresh_requeues_needs_review_work_in_every_lane(tmp_path, monkey
     finally:
         source.close()
         db.close()
+
+
+def test_named_refresh_requeues_blocked_recipe_refusal(tmp_path, monkeypatch):
+    """A blocked task whose detail is the exact 'extraction recipe changed'
+    refusal is the one blocked state a later read may reconsider (_admit):
+    the work was bound under a recipe the code no longer runs, so the named
+    --refresh-recipe run must requeue it under the current recipe. Without
+    this gate, editing extraction code while a run is in flight binds work
+    under a recipe that can never be re-read.
+    """
+    from analyzer.ocr import coordinator, workers
+    from analyzer.ocr.contracts import (
+        ExtractionLane,
+        ExtractionOutcome,
+        ResultBundle,
+        WorkEnvelope,
+        task_key,
+    )
+    from analyzer.ocr.workers import extraction_recipe
+
+    source, db = _pipeline_source(tmp_path, monkeypatch, ["doc"])
+    row = db.conn.execute(
+        "SELECT artifact_sha256 FROM house_pdf_artifacts WHERE doc_id='doc'"
+    ).fetchone()
+    artifact_sha256 = row[0]
+
+    def poison(lane: ExtractionLane) -> None:
+        recipe = extraction_recipe(lane)
+        work = WorkEnvelope(
+            task_id=task_key("doc", 2021, "captured-g1", artifact_sha256, recipe, lane),
+            attempt_id=str(uuid.uuid4()),
+            doc_id="doc",
+            archive_year=2021,
+            generation_id="captured-g1",
+            artifact_sha256=artifact_sha256,
+            artifact_path=str(tmp_path / "2021" / "pdfs" / "doc.pdf"),
+            member="First Last",
+            filing_date="2022-01-04",
+            page_count=1,
+            extraction_recipe=recipe,
+            lane=lane,
+        )
+        db.work.register(work)
+        db.conn.execute(
+            "UPDATE extraction_work SET status='blocked', "
+            "detail='extraction recipe changed' WHERE task_id=?",
+            [work.task_id],
+        )
+
+    for lane in (ExtractionLane.LOCAL, ExtractionLane.GLM):
+        poison(lane)
+
+    dispatched: list[ExtractionLane] = []
+
+    def worker(work, spool):
+        dispatched.append(work.lane)
+        rows = [_local_transaction()] if work.lane is ExtractionLane.GLM else []
+        return workers._publish(
+            ResultBundle(
+                work,
+                ExtractionOutcome.CANDIDATE,
+                rows,
+                evidence={"artifact_verified": True, "engines": ["stub"]},
+            ),
+            spool,
+        )
+
+    monkeypatch.setattr(workers, "extract_document", worker)
+    try:
+        coordinator.run_pipeline(
+            tmp_path,
+            [2021],
+            database=db,
+            local_workers=1,
+            glm_workers=1,
+            refresh_recipe=True,
+            extract_doc_ids=["doc"],
+        )
+        assert ExtractionLane.GLM in dispatched, (
+            "named refresh did not requeue the blocked recipe refusal"
+        )
+        assert ExtractionLane.LOCAL in dispatched
+    finally:
+        source.close()
+        db.close()
+
+
+def test_named_refresh_does_not_requeue_generic_blocked(tmp_path, monkeypatch):
+    """A generic blocked detail (wrong artifact, missing proof) is permanent:
+    the named refresh must not requeue it. Wrong-document stays final; only
+    the explicit recipe refusal (a binding the code no longer runs) is
+    reconsiderable, mirroring the _admit reconsideration contract."""
+    from analyzer.ocr import coordinator, workers
+    from analyzer.ocr.contracts import (
+        ExtractionLane,
+        ExtractionOutcome,
+        ResultBundle,
+        WorkEnvelope,
+        task_key,
+    )
+    from analyzer.ocr.workers import extraction_recipe
+
+    source, db = _pipeline_source(tmp_path, monkeypatch, ["doc"])
+    row = db.conn.execute(
+        "SELECT artifact_sha256 FROM house_pdf_artifacts WHERE doc_id='doc'"
+    ).fetchone()
+    artifact_sha256 = row[0]
+
+    def poison(lane: ExtractionLane) -> None:
+        recipe = extraction_recipe(lane)
+        work = WorkEnvelope(
+            task_id=task_key("doc", 2021, "captured-g1", artifact_sha256, recipe, lane),
+            attempt_id=str(uuid.uuid4()),
+            doc_id="doc",
+            archive_year=2021,
+            generation_id="captured-g1",
+            artifact_sha256=artifact_sha256,
+            artifact_path=str(tmp_path / "2021" / "pdfs" / "doc.pdf"),
+            member="First Last",
+            filing_date="2022-01-04",
+            page_count=1,
+            extraction_recipe=recipe,
+            lane=lane,
+        )
+        db.work.register(work)
+        db.conn.execute(
+            "UPDATE extraction_work SET status='blocked', "
+            "detail='bound artifact SHA-256 mismatch' WHERE task_id=?",
+            [work.task_id],
+        )
+
+    for lane in (ExtractionLane.LOCAL, ExtractionLane.GLM):
+        poison(lane)
+
+    dispatched: list[ExtractionLane] = []
+
+    def worker(work, spool):
+        dispatched.append(work.lane)
+        rows = [_local_transaction()] if work.lane is ExtractionLane.GLM else []
+        return workers._publish(
+            ResultBundle(
+                work,
+                ExtractionOutcome.CANDIDATE,
+                rows,
+                evidence={"artifact_verified": True, "engines": ["stub"]},
+            ),
+            spool,
+        )
+
+    monkeypatch.setattr(workers, "extract_document", worker)
+    try:
+        coordinator.run_pipeline(
+            tmp_path,
+            [2021],
+            database=db,
+            local_workers=1,
+            glm_workers=1,
+            refresh_recipe=True,
+            extract_doc_ids=["doc"],
+        )
+        assert dispatched == [], (
+            "named refresh requeued a generic blocked task; wrong-document must stay permanent"
+        )
+    finally:
+        source.close()
+        db.close()

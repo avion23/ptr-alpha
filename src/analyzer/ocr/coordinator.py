@@ -736,8 +736,9 @@ def run_pipeline(
                 if item["artifact_sha256"]:
                     key = task_key(item["doc_id"], item["archive_year"], item["generation_id"],
                                    item["artifact_sha256"], recipes[lanes[0]], lanes[0])
-                    existing = db.conn.execute("SELECT status FROM extraction_work WHERE task_id = ?",
-                                               [key]).fetchone()
+                    existing = db.conn.execute(
+                        "SELECT status, detail FROM extraction_work WHERE task_id = ?", [key]
+                    ).fetchone()
                     if existing:
                         # An explicitly named filing whose read failed under the
                         # current recipe gets another attempt; without this a
@@ -745,7 +746,17 @@ def run_pipeline(
                         # configured lane is requeued: register() is ON CONFLICT
                         # DO NOTHING, so a needs_review API-lane work is never
                         # revived by escalation from a local failure alone.
-                        if refresh_recipe and extract_doc_ids is not None and existing[0] in {"needs_review", "failed"}:
+                        # A recipe-refusal block is the one blocked state a
+                        # later read may reconsider (_admit): the work was
+                        # bound under a recipe the code no longer runs, so the
+                        # named refresh requeues it under the current recipe.
+                        # Generic blocked (wrong artifact, missing proof)
+                        # stays permanent.
+                        requeueable = existing[0] in {"needs_review", "failed"} or (
+                            existing[0] == "blocked"
+                            and existing[1] == "extraction recipe changed"
+                        )
+                        if refresh_recipe and extract_doc_ids is not None and requeueable:
                             for lane in lanes:
                                 db.work.requeue(task_key(
                                     item["doc_id"], item["archive_year"], item["generation_id"],

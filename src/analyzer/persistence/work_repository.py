@@ -42,10 +42,17 @@ class WorkRepository:
             ON CONFLICT DO NOTHING""", [work.task_id, _json(work.to_dict()), work.lane.value, priority])
 
     def requeue(self, task_id: str) -> None:
-        """Queue another attempt of a task whose last attempt ended without admission."""
+        """Queue another attempt of a task whose last attempt ended without admission.
+
+        A blocked task is requeueable only when its detail is the explicit
+        recipe refusal (the one blocked state _admit may reconsider): the work
+        was bound under a recipe the code no longer runs. Generic blocked
+        (wrong artifact, missing proof) stays permanent.
+        """
         self.conn.execute("""UPDATE extraction_work SET status = 'pending', lease_until = NULL,
             retry_at = NULL, detail = NULL, updated_at = CURRENT_TIMESTAMP
-            WHERE task_id = ? AND status IN ('needs_review', 'failed')""", [task_id])
+            WHERE task_id = ? AND (status IN ('needs_review', 'failed')
+                OR (status = 'blocked' AND detail = 'extraction recipe changed'))""", [task_id])
 
     def register_blocked(self, task_id: str, detail: str, *, scope: dict, priority=0):
         """Account for official scope lacking an artifact; not an extraction envelope."""

@@ -1162,7 +1162,6 @@ class TestLocalOcrCanaries(unittest.TestCase):
 
         for backend, extractor_name in (
             (parser_cascade._try_pdftotext, "extract_tables_with_pdftotext"),
-            (parser_cascade._try_docling, "extract_tables_with_docling"),
         ):
             with (
                 patch.object(parser_cascade, extractor_name, return_value=tables),
@@ -1224,15 +1223,9 @@ class TestLocalOcrCanaries(unittest.TestCase):
             ),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=[tx("A")]),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(
-                parser_cascade, "_try_tesseract", return_value=[tx("A"), tx("B")]
-            ),
         ):
-            _, rows, engines = parser_cascade.parse_pdf_worker(Path("complement.pdf"))
-
-        self.assertEqual({row["asset_description"] for row in rows}, {"A", "B"})
-        self.assertIn("won:reconciled_complete_ocr", engines)
+            with self.assertRaises(parser_cascade.ParserCascadeError):
+                parser_cascade.parse_pdf_worker(Path("complement.pdf"))
 
     def test_nonempty_but_incomplete_ocr_does_not_authorize_text_union(self):
         from analyzer.parsing import cascade as parser_cascade
@@ -1252,13 +1245,11 @@ class TestLocalOcrCanaries(unittest.TestCase):
             ),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=[tx("A")]),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(parser_cascade, "_try_tesseract", return_value=[tx("A")]),
         ):
             with self.assertRaises(parser_cascade.ParserCascadeError):
                 parser_cascade.parse_pdf_worker(Path("incomplete-ocr.pdf"))
 
-    def test_cascade_reconciles_complementary_rows_only_after_complete_ocr(self):
+    def test_cascade_reports_complementary_text_rows_as_unresolved(self):
         from analyzer.parsing import cascade as parser_cascade
 
         def tx(asset):
@@ -1274,14 +1265,9 @@ class TestLocalOcrCanaries(unittest.TestCase):
             patch.object(parser_cascade, "_try_camelot_lattice", return_value=[]),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[tx("B")]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=[]),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(
-                parser_cascade, "_try_tesseract", return_value=[tx("A"), tx("B")]
-            ),
         ):
-            _, rows, engines = parser_cascade.parse_pdf_worker(Path("complement.pdf"))
-        self.assertEqual({row["asset_description"] for row in rows}, {"A", "B"})
-        self.assertIn("won:reconciled_complete_ocr", engines)
+            with self.assertRaises(parser_cascade.ParserCascadeError):
+                parser_cascade.parse_pdf_worker(Path("complement.pdf"))
 
     def test_disjoint_or_single_text_engine_is_unresolved_without_complete_ocr(self):
         from analyzer.parsing import cascade as parser_cascade
@@ -1308,19 +1294,11 @@ class TestLocalOcrCanaries(unittest.TestCase):
                 patch.object(
                     parser_cascade, "_try_pdftotext", return_value=pdftotext_rows
                 ),
-                patch.object(parser_cascade, "_try_docling", return_value=[]),
-                patch.object(
-                    parser_cascade,
-                    "_try_tesseract",
-                    side_effect=parser_cascade.ParserBackendError(
-                        "ocr", RuntimeError("incomplete")
-                    ),
-                ),
             ):
                 with self.assertRaises(parser_cascade.ParserCascadeError):
                     parser_cascade.parse_pdf_worker(Path("uncertain.pdf"))
 
-    def test_seventeen_plus_three_complements_require_complete_ocr(self):
+    def test_seventeen_plus_three_complements_report_incompleteness(self):
         from analyzer.parsing import cascade as parser_cascade
 
         def tx(index):
@@ -1335,18 +1313,14 @@ class TestLocalOcrCanaries(unittest.TestCase):
         shared = [tx(index) for index in range(17)]
         first = shared + [tx(index) for index in range(17, 20)]
         second = shared + [tx(index) for index in range(20, 23)]
-        corroborated = [tx(index) for index in range(23)]
         with (
             patch.object(parser_cascade, "_try_pdfplumber", return_value=first),
             patch.object(parser_cascade, "_try_camelot_lattice", return_value=[]),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=second),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(parser_cascade, "_try_tesseract", return_value=corroborated),
         ):
-            _, rows, engines = parser_cascade.parse_pdf_worker(Path("17-plus-3.pdf"))
-        self.assertEqual(len(rows), 23)
-        self.assertIn("won:reconciled_complete_ocr", engines)
+            with self.assertRaises(parser_cascade.ParserCascadeError):
+                parser_cascade.parse_pdf_worker(Path("17-plus-3.pdf"))
 
     def test_multiplicity_expansion_requires_distinct_source_positions(self):
         from analyzer.parsing import cascade as parser_cascade
@@ -1390,8 +1364,6 @@ class TestLocalOcrCanaries(unittest.TestCase):
             patch.object(parser_cascade, "_try_camelot_lattice", return_value=[]),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=copies),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(parser_cascade, "_try_tesseract", return_value=[row.copy()]),
         ):
             with self.assertRaises(parser_cascade.ParserCascadeError):
                 parser_cascade.parse_pdf_worker(Path("repeated-coordinate.pdf"))
@@ -1415,8 +1387,6 @@ class TestLocalOcrCanaries(unittest.TestCase):
             patch.object(parser_cascade, "_try_camelot_lattice", return_value=[]),
             patch.object(parser_cascade, "_try_camelot_stream", return_value=[]),
             patch.object(parser_cascade, "_try_pdftotext", return_value=[row.copy()]),
-            patch.object(parser_cascade, "_try_docling", return_value=[]),
-            patch.object(parser_cascade, "_try_tesseract", return_value=[row.copy()]),
         ):
             _, rows, _ = parser_cascade.parse_pdf_worker(Path("duplicates.pdf"))
         self.assertEqual(rows, source_lots)

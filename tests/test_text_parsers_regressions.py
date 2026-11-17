@@ -59,20 +59,16 @@ def test_short_wrapped_ticker(ticker):
     assert rows[0][0] == f"Unlisted asset ({ticker}) [ST]"
 
 
-def test_text_agreement_on_partial_document_requires_ocr(monkeypatch):
+def test_text_agreement_on_partial_document_reports_incompleteness(monkeypatch):
     text_rows = parse_pdf_table([HEADER, row("Apple (AAPL)")])
-    all_rows = text_rows + parse_pdf_table([HEADER, row("IBM (IBM)")])
     pages = [page("Apple transaction"), page("")]
     monkeypatch.setattr("pdfplumber.open", lambda _: nullcontext(SimpleNamespace(pages=pages)))
     for name in ("_try_pdfplumber", "_try_pdftotext"):
         monkeypatch.setattr(cascade, name, lambda _: text_rows)
     for name in ("_try_camelot_lattice", "_try_camelot_stream"):
         monkeypatch.setattr(cascade, name, lambda _: [])
-    monkeypatch.setenv("PTR_SKIP_DOCLING", "1")
-    monkeypatch.setattr(cascade, "_try_tesseract", lambda _: all_rows)
-    _, transactions, engines = cascade.parse_pdf_worker(Path("mixed.pdf"))
-    assert "ocr" in engines
-    assert len(transactions) == 2
+    with pytest.raises(cascade.ParserCascadeError, match="text_page_coverage_unconfirmed"):
+        cascade.parse_pdf_worker(Path("mixed.pdf"))
 
 
 def test_flattened_owner_row_and_layout_are_one_lot(monkeypatch):
@@ -241,7 +237,6 @@ def test_arbitrary_asset_prefixes_remain_unresolved_in_cascade(
     monkeypatch.setattr(cascade, "_try_camelot_stream", lambda _: [])
     monkeypatch.setattr(cascade, "_try_pdftotext", lambda _: [pdftotext_row])
     monkeypatch.setattr(cascade, "_has_document_text_coverage", lambda _: True)
-    monkeypatch.setattr(cascade, "_try_tesseract", lambda _: [pdftotext_row])
     monkeypatch.setenv("PTR_SKIP_DOCLING", "1")
 
     with pytest.raises(cascade.ParserCascadeError):

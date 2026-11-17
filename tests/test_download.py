@@ -271,6 +271,52 @@ def test_identical_staged_pdf_repairs_invalid_canonical_before_skip(
         source.close()
         db.close()
 
+def test_non_ptr_metadata_correction_is_not_skipped_as_unchanged(tmp_path):
+    source, db = _source(tmp_path)
+    original, provenance = _acquired("ptr", "annual")
+    original.loc[original["doc_id"] == "annual", "filing_type"] = "A"
+    corrected = original.copy()
+    corrected.loc[corrected["doc_id"] == "annual", "first_name"] = "Corrected"
+    source._acquire_metadata_archive = MagicMock(
+        side_effect=[(original, provenance), (corrected, provenance)]
+    )
+
+    async def download(_session, doc_id, pdf_path, _url):
+        assert doc_id == "ptr"
+        pdf_path.write_bytes(b"%PDF-identical\n%%EOF")
+        return DownloadResult(doc_id=doc_id, status=DownloadStatus.SUCCESS)
+
+    source._download_pdf_async = download
+    try:
+        source.fetch_and_cache_pdfs(2021, refresh_metadata=True)
+        summary = source.fetch_and_cache_pdfs(2021, refresh_metadata=True)
+        assert summary.generation_status == "incomplete"
+        assert db.get_metadata(2021).set_index("DocID").loc["annual", "First"] == "Corrected"
+    finally:
+        source.close()
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("notification", "finding"),
+    [
+        ("2021-01-01", "notification before transaction"),
+        ("2021-01-05", "notification after disclosure"),
+        ("not-a-date", "invalid notification date"),
+    ],
+)
+def test_house_batch_rejects_impossible_notification(notification, finding):
+    from analyzer.download import prepare_house_parse_batch
+
+    path = Path("filing.pdf")
+    frame, findings = prepare_house_parse_batch(
+        {path: [_local_transaction(notification_date=notification)]},
+        {"filing": {"First": "First", "Last": "Last", "FilingDate": "2021-01-04"}},
+        "generation", {"filing": "a" * 64},
+    )
+    assert frame.empty
+    assert finding in findings["filing"]
+
 
 
 def test_forced_metadata_refresh_bypasses_http_cache_and_persists_archive(tmp_path):
@@ -736,9 +782,9 @@ def test_parse_cached_pdfs_isolates_per_pdf_cascade_failures(
         assert db.work.status()["by_state"] == {"accepted": 1, "needs_review": 1}
         bundles = {bundle.work.doc_id: bundle for bundle in (
             workers.load_result(path) for path in (tmp_path / "pipeline" / "results").glob("*.json"))}
-        assert bundles["badone"].evidence["failure"]["type"] == "ParserCascadeError"
-        assert "boom" in bundles["badone"].evidence["failure"]["message"]
-        assert bundles["badone"].raw_response == "%PDF-badone\n%%EOF"
+        assert bundles["badone"].evidence["failure_kind"] == "parse_error"
+        assert "unresolved parser completeness: boom" in bundles["badone"].evidence["failure"]["message"]
+        assert bundles["badone"].evidence["text_source"]["stdout"] == "%PDF-badone\n%%EOF"
         source.parse_cached_pdfs(2021)
         assert len(parsed) == 2
     finally:
@@ -929,13 +975,15 @@ def test_historical_unresolved_acceptance_gets_separate_idempotent_review_receip
     pdf = tmp_path / "2021" / "pdfs" / "historical.pdf"
     digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
     recipe = workers.extraction_recipe(ExtractionLane.LOCAL)
-    row = _local_transaction(notification_date="2021-01-01", raw_cells={"NF": "01/01/2021"})
+    row = _local_transaction(raw_cells={"NF": "01/03/2021"})
     frame = consolidate_transactions({pdf: [row]}, {"historical": {"First": "First", "Last": "Last", "FilingDate": "2021-01-03"}})
     frame["chamber"] = "house"
     frame["official_filing_date"] = pd.Timestamp("2021-01-03")
     frame["source_record_id"] = "historical"
     frame["ingestion_generation"] = "captured-g1"
-    frame["artifact_sha256"] = digest
+    # A historical acceptance bound to different bytes cannot resolve the
+    # official artifact. Notification correction is not a binding mismatch.
+    frame["artifact_sha256"] = "0" * 64
     db.upsert_transactions(frame, source="house_pdf")
     db.upsert_parse_run(doc_id="historical", year=2021, parser_version=recipe,
                         engines_attempted="pdftotext", status="success", raw_row_count=1,
@@ -951,7 +999,7 @@ def test_historical_unresolved_acceptance_gets_separate_idempotent_review_receip
     original_path = Path(workers._publish(bundle, str(tmp_path / "pipeline")))
     receipt = dict(task_id=claimed.task_id, attempt_id=claimed.attempt_id,
                    result_id=db.work.register_result(bundle, str(original_path)))
-    db.work.finish(receipt, "accepted")  # Reproduce the previously inconsistent admission.
+    db.work.finish(receipt, "accepted")  # Reproduce an accepted-but-unresolved binding.
     original_bytes = original_path.read_bytes()
     original_verdict = db.conn.execute("SELECT state, finished_at FROM extraction_results WHERE result_id=?", [receipt["result_id"]]).fetchone()
     raw_rows = db.conn.execute("SELECT * FROM transactions").fetchall()

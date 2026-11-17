@@ -1,6 +1,5 @@
-"""Per-PDF parser cascade: tries multiple PDF engines until transactions are found."""
+"""Per-PDF deterministic text extraction with explicit completeness failures."""
 
-import os
 import re
 import logging
 import time
@@ -9,8 +8,6 @@ from pathlib import Path
 import camelot
 
 from analyzer.parsing import (
-    extract_tables_with_docling,
-    extract_tables_with_ocr,
     extract_tables_with_pdfplumber,
     extract_tables_with_pdftotext,
     parse_pdf_table,
@@ -37,7 +34,7 @@ class ParserCascadeError(RuntimeError):
     """No rows were recovered and at least one backend failed."""
 
 
-# ── Per-PDF worker: cascades 5 PDF engines until transactions are found ─
+# ── Per-PDF worker: compare deterministic text engines ─
 
 
 def is_valid_pdf(path: Path) -> bool:
@@ -432,7 +429,7 @@ def _run_text_engines(
     # carry artifacts the dropped rows once exposed. Trust a superset only
     # when every row beyond the other engines' multiplicities is genuine
     # (corroborated, or coordinate-distinct identical lots); otherwise the
-    # document escalates to the OCR rung (fail closed).
+    # document remains unresolved for an explicit vision-lane run.
     trust_attempts = [
         (
             pdfplumber_subset,
@@ -473,56 +470,26 @@ def _run_text_engines(
 
 
 def _parse_text_only_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
-    """Return only text-proven results; defer uncertain documents to OCR."""
-    result, *_ = _run_text_engines(pdf_path)
-    if result is not None:
-        return result
-    raise ParserCascadeError(f"{pdf_path}: text engines did not prove complete coverage")
+    """Compatibility entrypoint for explicit text-only rebuild callers."""
+    return parse_pdf_worker(pdf_path)
 
 
 def parse_pdf_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
-    """Compare text engines; require complete Tesseract coverage when uncertain."""
-    skip_docling = os.environ.get("PTR_SKIP_DOCLING") == "1"
+    """Return complete deterministic text results, never guess via local OCR."""
     (
         trusted_result,
-        text_candidates,
-        reconciled_text,
+        _text_candidates,
+        _reconciled_text,
         engines_attempted,
         errors,
     ) = _run_text_engines(pdf_path)
     if trusted_result is not None:
         return trusted_result
 
-    ocr_candidates = []
-    if not skip_docling:
-        candidate = _run_candidate(
-            _try_docling, "docling", pdf_path, engines_attempted, errors
-        )
-        if candidate:
-            ocr_candidates.append(candidate)
-    tesseract_candidate = _run_candidate(
-        _try_tesseract, "ocr", pdf_path, engines_attempted, errors
+    detail = "; ".join(errors + engines_attempted)
+    raise ParserCascadeError(
+        f"{pdf_path}: text engines did not prove complete coverage: {detail}"
     )
-    if tesseract_candidate:
-        ocr_candidates.append(tesseract_candidate)
-
-    if tesseract_candidate:
-        prior_candidates = list(text_candidates) + [
-            candidate for candidate in ocr_candidates if candidate[0] != "ocr"
-        ]
-        if _candidate_covers_all(tesseract_candidate[1], prior_candidates):
-            all_candidates = list(text_candidates) + ocr_candidates
-            reconciled = _reconcile_candidates(all_candidates, engines_attempted)
-            engines_attempted.append("won:reconciled_complete_ocr")
-            return pdf_path, reconciled, engines_attempted
-        engines_attempted.append("ocr_incomplete_for_observed_rows")
-
-    if reconciled_text or ocr_candidates or errors:
-        detail = "; ".join(errors) or "unconfirmed complementary/parser rows"
-        raise ParserCascadeError(
-            f"{pdf_path}: unresolved parser completeness: {detail}"
-        )
-    raise ParserCascadeError(f"{pdf_path}: no parser established complete row coverage")
 
 
 def _try_pdfplumber(pdf_path: Path) -> list[dict]:
@@ -589,28 +556,3 @@ def _try_pdftotext(pdf_path: Path) -> list[dict]:
     for table in pdftext_tables:
         transactions.extend(parse_pdf_table(table))
     return transactions
-
-
-def _try_docling(pdf_path: Path) -> list[dict]:
-    """Extract every Docling table from a scanned PDF.
-
-    Docling is expensive (roughly 13-300s and about 2 GB per process), so bulk
-    runs may set ``PTR_SKIP_DOCLING=1`` and handle stragglers separately.
-    """
-    docling_tables = _call_parser_backend(
-        "docling", extract_tables_with_docling, pdf_path
-    )
-    transactions: list[dict] = []
-    for table in docling_tables:
-        transactions.extend(parse_pdf_table(table))
-    return transactions
-
-
-def _try_tesseract(pdf_path: Path) -> list[dict]:
-    """Last-resort OCR. Kept for backward compatibility when docling/uvx
-    is unavailable."""
-    ocr_tables = _call_parser_backend("ocr", extract_tables_with_ocr, pdf_path)
-    txs: list[dict] = []
-    for table in ocr_tables:
-        txs.extend(parse_pdf_table(table))
-    return txs

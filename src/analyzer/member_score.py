@@ -461,6 +461,32 @@ def score_as_of(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict, dict]:
     return table, hyper, diagnostics
 
 
+def raw_fallback(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
+    """Degenerate member table for when hyperparameters cannot be estimated.
+
+    Same winsorised units and posterior machinery as ``score_as_of`` with
+    tau^2 fixed at 0 (members cannot be told apart) and mu at the winsorised
+    grand mean. ``recommend`` prints the ranked list anyway and says why next
+    to it; this lives here so the score math stays in one module.
+    """
+    t = pd.Timestamp(t)
+    units = matured_units(episodes, t)
+    if units.empty:
+        raise ValueError(f"no matured units before {t.date()}")
+    limits = winsor_limits(units)
+    units = winsorise(units, limits)
+    hyper = {
+        "mu": float(units["y"].mean()),
+        "tau2": 0.0,
+        "sigma2": float(units["y"].var(ddof=1)) if len(units) > 1 else 0.0,
+        "between_member_variance_detected": False,
+        "winsor_low": limits[0],
+        "winsor_high": limits[1],
+    }
+    table = member_posteriors(units, hyper)
+    return table, hyper
+
+
 def active_purchases(episodes: pd.DataFrame, as_of) -> pd.DataFrame:
     """Episodes disclosed by ``as_of`` and not more than 90 days before it.
 

@@ -154,9 +154,9 @@ def request_max_tokens(page_count: int, model: str) -> int:
 
 
 def request_timeout(page_count: int, configured: float | None) -> float:
-    """Read timeout: ``VISION_B_TIMEOUT`` when set, else 120s + 60s per page, at most 600s."""
+    """Read timeout: ``VISION_B_TIMEOUT`` when set (clamped to the cap), else 120s + 60s per page, at most 600s."""
     if configured is not None:
-        return float(configured)
+        return min(float(configured), TIMEOUT_MAX_SECONDS)
     return min(TIMEOUT_BASE_SECONDS + TIMEOUT_PER_PAGE_SECONDS * max(page_count, 1), TIMEOUT_MAX_SECONDS)
 
 

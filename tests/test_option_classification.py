@@ -7,9 +7,10 @@ and the R15 boundary vectors), not from the implementation's behavior.
 import pandas as pd
 import pytest
 
+from analyzer.models import TransactionType
+
 from analyzer.trade_eligibility import (
     classify_option,
-    equity_rejection_reason,
     extract_underlying_symbol,
     prepare_trades,
 )
@@ -65,7 +66,8 @@ def _classify(description, instrument=None, raw_asset_class=None):
             None,
             "none",
         ),
-        ("Exercised 500 call options", None, None, "none"),
+        ("Exercised 500 call options", None, None, "exercise"),
+        ("Apple (AAPL) [OP] Exercised 10 call options", None, None, "exercise"),
         ("JNL/FAMCO Flex Core Covered Call", None, None, "none"),
         ("TLT MAY 10 124.5 CALL", None, None, "call"),
         ("Call (SPX) New S&P 500 JUN 21 24 $4700", None, None, "call"),
@@ -89,7 +91,7 @@ def test_t1_soybean_call_is_call_but_not_an_equity_row():
     # (no ticker column, no CALL/{SYM} token -> no_ticker).
     assert _classify("CALL SEP 23 CBT SOYBEANS") == "call"
     row = _frame(["Soybeans"], ["CALL SEP 23 CBT SOYBEANS"], [None])
-    prepared = prepare_trades(row, keep_excluded=True, options=True)
+    prepared = prepare_trades(row, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["no_ticker"]
     assert prepared["_is_option"].tolist() == [True]
 
@@ -149,9 +151,9 @@ def test_direction_is_not_guessed_or_hidden_by_word_guards(description, instrume
     assert _classify(description, instrument) == expected
 
 
-def test_marked_put_with_guard_never_reaches_eligible_frame():
+def test_marked_put_with_guard_is_still_a_put_not_a_stock_purchase():
     rows = _frame(["Buyer"], ["Apple [OP] put options (see note)"], ["AAPL"])
-    assert prepare_trades(rows, options=True).empty
+    assert prepare_trades(rows)["_direction"].tolist() == [-1]
 
 
 def test_structured_option_type_is_read_through_flattened_fields():
@@ -192,7 +194,6 @@ def test_matched_row_with_unresolvable_direction_is_unclassifiable_never_call():
         "Government securities [GS] call",
         "HN holding [HN] call",
         "ACME partial call redemption",
-        "Exercised 500 call options",
     ],
 )
 def test_guard_tokens_suppress_the_word_rule(description):
@@ -222,22 +223,23 @@ def test_mixed_direction_live_rows_are_unclassifiable(member, description, instr
     # R4: neither mixed direction nor a currency leg establishes bullish equity.
     rows = _frame([member], [description], [None], instruments=[instrument])
     assert _classify(description, instrument) == "unclassifiable"
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["option_unclassifiable"]
     assert prepared["_is_option"].tolist() == [False]
-    assert prepare_trades(rows, options=True).empty
+    assert prepare_trades(rows).empty
 
 
-def test_explicit_put_with_incidental_note_is_excluded():
-    # R2/R7: guards suppress discovery, not direction in established option context.
+def test_explicit_put_with_incidental_note_is_a_purchased_put():
+    # Guards suppress discovery, not direction in established option context.
     rows = _frame(
         ["Put Buyer"], ["Apple [OP] put option (see note)"], ["AAPL"],
         instruments=["option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
-    assert prepared["_exclusion_reason"].tolist() == ["put_option"]
-    assert prepared["_is_option"].tolist() == [False]
-    assert prepare_trades(rows, options=True).empty
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].isna().tolist() == [True]
+    assert prepared["_is_option"].tolist() == [True]
+    assert prepared["_direction"].tolist() == [-1]
+    assert len(prepare_trades(rows)) == 1
 
 
 def test_lowercase_markers_and_precedence():
@@ -315,19 +317,53 @@ def _frame(members, descriptions, tickers, instruments=None, raw_asset_classes=N
     )
 
 
-def test_puts_are_excluded_put_option_before_asset_checks():
-    # R2: a put-classified row is excluded put_option even when the structured
-    # "Stock Option" asset class would also match unsupported_asset — direction
-    # first, no unrelated reason hiding it.
+def test_purchased_put_is_short_and_sold_put_is_excluded_before_asset_checks():
+    # Direction first: the structured "Stock Option" asset class would also match
+    # unsupported_asset, which must not hide the put rule.
     rows = _frame(
         ["Put Buyer"],
         ["Common StockOption Type: PutStrike price:$45.00Expires:09/20/2024"],
         ["AMD"],
         raw_asset_classes=["Stock Option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
-    assert prepared["_exclusion_reason"].tolist() == ["put_option"]
-    assert prepared["_is_option"].tolist() == [False]
+    bought = prepare_trades(rows, keep_excluded=True)
+    assert bought["_exclusion_reason"].isna().tolist() == [True]
+    assert bought["_direction"].tolist() == [-1]
+    assert bought["_is_option"].tolist() == [True]
+    sold = prepare_trades(
+        rows.assign(transaction_type="Sale"),
+        keep_excluded=True,
+        transaction_type=TransactionType.SALE,
+    )
+    assert sold["_exclusion_reason"].tolist() == ["put_sale"]
+
+
+def test_sold_call_is_a_sale_of_the_underlying_and_an_exercise_is_excluded():
+    rows = _frame(
+        ["Call Seller", "Exerciser"],
+        ["Apple (AAPL) [OP] call options", "Apple (AAPL) [OP] Exercised 10 call options"],
+        ["AAPL", "AAPL"],
+    )
+    sold = prepare_trades(
+        rows.assign(transaction_type="Sale"),
+        keep_excluded=True,
+        transaction_type=TransactionType.SALE,
+    )
+    assert sold["_exclusion_reason"].isna().tolist() == [True, False]
+    assert sold["_exclusion_reason"].iloc[1] == "option_exercise"
+    assert sold["_direction"].tolist() == [1, 1]
+
+
+def test_underlying_is_read_from_month_day_and_parenthesised_descriptions():
+    from analyzer.trade_eligibility import extract_underlying_symbol
+
+    assert extract_underlying_symbol("Not separately reported GLD OCT 6 124 PUT") == "GLD"
+    assert extract_underlying_symbol("PUT (NVDA) NVIDIA CORP SEP 18 26 $170") == "NVDA"
+    assert extract_underlying_symbol("S&P 500 JUL 15 1900 PUT") is None
+    rows = _frame(["Etf Put"], ["Not separately reported GLD OCT 6 124 PUT"], [None])
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_resolved_symbol"].tolist() == ["GLD"]
+    assert prepared["_direction"].tolist() == [-1]
 
 
 def test_structured_call_rows_are_admitted_not_unsupported_asset():
@@ -340,21 +376,21 @@ def test_structured_call_rows_are_admitted_not_unsupported_asset():
         ["MSFT"],
         raw_asset_classes=["Stock Option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].isna().tolist() == [True]
     assert prepared["_is_option"].tolist() == [True]
     assert prepared["_resolved_symbol"].tolist() == ["MSFT"]
 
 
-def test_structured_put_row_reason_is_put_option_not_unsupported_asset():
+def test_structured_put_row_without_underlying_is_no_ticker_not_unsupported_asset():
     rows = _frame(
         ["Structured Put"],
         ["Common StockOption Type: PutStrike price:$45.00Expires:09/20/2024"],
         [None],
         raw_asset_classes=["Stock Option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
-    assert prepared["_exclusion_reason"].tolist() == ["put_option"]
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].tolist() == ["no_ticker"]
 
 
 def test_short_sale_type_is_excluded_with_named_reason():
@@ -365,7 +401,7 @@ def test_short_sale_type_is_excluded_with_named_reason():
         ["XYZ"],
         raw_asset_classes=["Stock Option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["option_short_sale_type"]
     assert prepared["_is_option"].tolist() == [False]
 
@@ -377,7 +413,7 @@ def test_unclassifiable_direction_is_excluded_with_named_reason():
         [None],
         raw_asset_classes=["Stock Option"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["option_unclassifiable"]
     assert prepared["_is_option"].tolist() == [False]
 
@@ -390,7 +426,7 @@ def test_call_without_ticker_recovers_underlying_from_description():
         ["CALL/MSFT FLEX EURO PM 460 EXP 09/04/2026"],
         [None],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].isna().tolist() == [True]
     assert prepared["_is_option"].tolist() == [True]
     assert prepared["_resolved_symbol"].tolist() == ["MSFT"]
@@ -410,20 +446,19 @@ def test_index_underlying_is_excluded_before_resolution():
         [None],
     )
     for rows in (from_column, from_token):
-        prepared = prepare_trades(rows, keep_excluded=True, options=True)
+        prepared = prepare_trades(rows, keep_excluded=True)
         assert prepared["_exclusion_reason"].tolist() == ["option_no_underlying_series"]
         assert prepared["_is_option"].tolist() == [True]
 
 
-def test_xsp_put_is_excluded_put_option_not_index():
-    # R2 precedence: direction first, so a put on an index is a put exclusion.
+def test_xsp_put_is_excluded_as_index():
     rows = _frame(
         ["XSP Put"],
         ["PUT/XSP @ 730 EXP 11/20/2026"],
         [None],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
-    assert prepared["_exclusion_reason"].tolist() == ["put_option"]
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].tolist() == ["option_no_underlying_series"]
 
 
 def test_guarded_bond_call_keeps_unsupported_asset_exclusion():
@@ -434,7 +469,7 @@ def test_guarded_bond_call_keeps_unsupported_asset_exclusion():
         ["ACME"],
         instruments=["stock"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["unsupported_asset"]
     assert prepared["_is_option"].tolist() == [False]
 
@@ -445,7 +480,7 @@ def test_ot_fund_row_without_option_word_stays_unsupported():
         ["Oaktree Strategic Credit Fund Class S [OT]"],
         ["OAKS"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].tolist() == ["unsupported_asset"]
 
 
@@ -455,7 +490,7 @@ def test_exercise_rows_stay_stock_rows():
         ["Exercised 500 call options [ST]"],
         ["AAPL"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].isna().tolist() == [True]
     assert prepared["_is_option"].tolist() == [False]
 
@@ -463,7 +498,7 @@ def test_exercise_rows_stay_stock_rows():
 def test_etf_call_underlying_is_admitted():
     # T1: "TLT MAY 10 124.5 CALL" -> call (ETF underlying, priced series).
     rows = _frame(["ETF Caller"], ["TLT MAY 10 124.5 CALL"], ["TLT"])
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].isna().tolist() == [True]
     assert prepared["_is_option"].tolist() == [True]
     assert prepared["_resolved_symbol"].tolist() == ["TLT"]
@@ -485,18 +520,18 @@ def test_funnel_reasons_are_exhaustive_one_per_row():
         ["AAPL", "AMD", "XYZ", "SPX", None, "ACME"],
         instruments=[None, None, None, None, None, "stock"],
     )
-    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    prepared = prepare_trades(rows, keep_excluded=True)
     assert len(prepared) == 6
     named = prepared["_exclusion_reason"]
     assert named.notna().sum() + named.isna().sum() == 6
     assert named.dropna().tolist() == [
-        "put_option",
         "option_short_sale_type",
         "option_no_underlying_series",
         "unsupported_asset",
     ]
-    assert named.isna().sum() == 2  # stock row + recovered MSFT call
-    assert prepared.loc[named.isna(), "_is_option"].tolist() == [False, True]
+    assert named.isna().sum() == 3  # stock row, purchased AMD put, recovered MSFT call
+    assert prepared.loc[named.isna(), "_is_option"].tolist() == [False, True, True]
+    assert prepared.loc[named.isna(), "_direction"].tolist() == [1, -1, 1]
 
 
 def test_empty_frame_is_returned_empty_without_crash():
@@ -511,45 +546,5 @@ def test_empty_frame_is_returned_empty_without_crash():
             "asset_description",
         ]
     )
-    prepared = prepare_trades(empty, keep_excluded=True, options=True)
+    prepared = prepare_trades(empty, keep_excluded=True)
     assert prepared.empty
-
-
-def test_options_false_keeps_legacy_option_exclusions():
-    # Without the options lane, option rows stay excluded exactly as before.
-    rows = _frame(
-        ["A", "B"],
-        ["Apple (AAPL) [OP]", "Apple Inc Common Stock"],
-        ["AAPL", "AAPL"],
-    )
-    prepared = prepare_trades(rows, keep_excluded=True)
-    reasons = prepared["_exclusion_reason"]
-    assert reasons.iloc[0] == "option"
-    assert reasons.iloc[1] is None or pd.isna(reasons.iloc[1])
-
-
-def test_public_rejection_reason_matches_prepared_reasons():
-    assert (
-        equity_rejection_reason(
-            None,
-            "house_pdf",
-            "Stock Option",
-            "Common StockOption Type: PutStrike price:$45.00Expires:09/20/2024",
-            None,
-            None,
-            options=True,
-        )
-        == "put_option"
-    )
-    assert (
-        equity_rejection_reason(
-            None,
-            "house_pdf",
-            "Stock Option",
-            "Common StockOption Type: CallStrike price:$20.00Expires:11/15/2024",
-            None,
-            None,
-            options=True,
-        )
-        is None
-    )

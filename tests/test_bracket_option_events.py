@@ -1,20 +1,21 @@
-"""Bracket option markers must not enter equity event scoring."""
+"""Bracket markers: option and non-equity rows are not equity trades."""
 
 import pandas as pd
 import pytest
 
-from analyzer.trade_eligibility import equity_rejection_reason
+from analyzer.trade_eligibility import prepare_trades
 
 
 def _equity_transaction_row(row):
-    return equity_rejection_reason(
-        row.get("ticker_origin"),
-        row.get("source"),
-        row.get("raw_asset_class"),
-        row.get("asset_description"),
-        row.get("raw_asset_description"),
-        row.get("instrument_type"),
-    ) is None
+    """True when the row is a usable equity trade (not an option, nothing excluded)."""
+    frame = pd.DataFrame([dict(row)]).assign(
+        transaction_type="Purchase",
+        transaction_date=pd.Timestamp("2025-01-14"),
+        disclosure_date=pd.Timestamp("2025-01-17"),
+        member=row.get("member", "Nancy Pelosi"),
+    )
+    prepared = prepare_trades(frame, keep_excluded=True)
+    return bool(prepared["_exclusion_reason"].isna().iloc[0] and not prepared["_is_option"].iloc[0])
 
 
 def _row(description, instrument=None, ticker="VST"):

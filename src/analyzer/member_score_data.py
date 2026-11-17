@@ -21,7 +21,7 @@ from analyzer.excess_return import (
     return_window,
 )
 from analyzer.member_names import MemberResolver
-from analyzer.trade_eligibility import classify_option, prepare_trades
+from analyzer.trade_eligibility import OptionClass, option_classes, prepare_trades
 from analyzer.member_score import (
     MEMBER_SOURCES,
     add_returns,
@@ -279,24 +279,13 @@ def option_funnel(rows: pd.DataFrame, outcomes: pd.Series) -> dict[str, dict[str
     output); the class is the one option grammar's, so each option row is in
     exactly one class and one outcome. Rows that are not options are not listed.
     """
-    classes = pd.Series(
-        [
-            classify_option(instrument, asset_class, description, raw_description).value
-            for instrument, asset_class, description, raw_description in zip(
-                rows["instrument_type"],
-                rows["raw_asset_class"],
-                rows["asset_description"],
-                rows["raw_asset_description"],
-            )
-        ],
-        index=rows.index,
-    )
-    options = classes.ne("none")
-    counts = outcomes.loc[options].groupby(classes.loc[options]).value_counts()
-    return {
-        option_class: {outcome: int(n) for outcome, n in counts.loc[option_class].items()}
-        for option_class in counts.index.get_level_values(0).unique()
-    }
+    classes = option_classes(rows).map(lambda option_class: option_class.value)
+    options = classes.ne(OptionClass.NONE.value)
+    result: dict[str, dict[str, int]] = {}
+    for option_class, outcome in zip(classes.loc[options], outcomes.loc[options]):
+        by_outcome = result.setdefault(option_class, {})
+        by_outcome[outcome] = by_outcome.get(outcome, 0) + 1
+    return result
 
 
 def load_priced_episodes(

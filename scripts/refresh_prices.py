@@ -64,6 +64,7 @@ from analyzer.price_source import (
     upsert_dividends,
 )
 from analyzer.settings import DataSettings, Settings
+from analyzer.sectors import SECTOR_ETFS
 from analyzer.ticker_resolver import TickerResolver
 
 logger = logging.getLogger(__name__)
@@ -211,14 +212,20 @@ def _stale_tickers(matrix: pd.DataFrame, end: date, max_staleness_days: int) -> 
 
 
 def _source_tickers(source_db: Path) -> list[str]:
+    """Every ticker a trade can be scored under, plus the sector benchmarks.
+
+    Canonical rows carry overlay-filled tickers; the raw table does not, so a
+    ticker known only through a fill was never fetched.
+    """
     db = Database(source_db, read_only=True)
     try:
         rows = db.conn.execute(
-            "SELECT DISTINCT ticker FROM transactions WHERE ticker IS NOT NULL"
+            "SELECT DISTINCT ticker FROM transactions WHERE ticker IS NOT NULL "
+            "UNION SELECT DISTINCT ticker FROM canonical_transactions WHERE ticker IS NOT NULL"
         ).fetchall()
     finally:
         db.close()
-    return [str(row[0]) for row in rows]
+    return sorted({str(row[0]) for row in rows} | set(SECTOR_ETFS))
 
 
 def refresh_prices(

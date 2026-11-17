@@ -38,7 +38,7 @@ CORESITE_ISSUER = "legacy:coresite"
 CLASSES = {"BRK-A": "A", "BRK-B": "B", "GOOGL": "A", "GOOG": "C",
            "CMCSA": "A", "CMCSK": "A SPECIAL", "FOXA": "A", "FOX": "B"}
 EPOCH = date(1970, 1, 1)
-_CLASS_PHRASE = re.compile(r"\bCLASS\s+([^\s,;()\[\]]+(?:\s+SPECIAL)?)", re.IGNORECASE)
+_CLASS_PHRASE = re.compile(r"\bCL(?:ASS)?\.?\s+([^\s,;()\[\]]+(?:\s+SPECIAL)?)", re.IGNORECASE)
 UNSUPPORTED_CLASS = "<unsupported>"
 
 
@@ -51,7 +51,7 @@ def description_class(description):
     text = _without_account_metadata(description)
     matches = _CLASS_PHRASE.findall(text)
     if not matches:
-        return UNSUPPORTED_CLASS if re.search(r"\bCLASS\b", text, re.IGNORECASE) else None
+        return UNSUPPORTED_CLASS if re.search(r"\bCL(?:ASS)?\b", text, re.IGNORECASE) else None
     if len(matches) != 1:
         return UNSUPPORTED_CLASS
     label = " ".join(matches[0].upper().rstrip(".").split())
@@ -178,7 +178,8 @@ class IssuerNameResolver:
 
     Named class: use only that class. Unnamed class: among issuer classes with
     usable dated prices choose the longest series (most positive finite closes
-    in the fixed price snapshot), with lexical symbol as a deterministic tie.
+    in the fixed price snapshot); on a tie the class filings state more often,
+    then the lexical symbol.
     Explicit-class mappings outside the small fixed registry come from train
     descriptions only; an unseen or ambiguous class is left unresolved.
     """
@@ -189,6 +190,7 @@ class IssuerNameResolver:
         self.classes = defaultdict(set)
         self.symbol_classes = defaultdict(set)
         self.equity_symbols = set(CLASSES)
+        self.filed = Counter()  # how often filings state each symbol
         for pair in pairs:
             description, symbol = pair[:2]
             day = _normalize_trade_date(pair[2]) if len(pair) > 2 else None
@@ -206,6 +208,7 @@ class IssuerNameResolver:
             if price_symbol is not None and ordinary_share_evidence(description, instrument, symbol):
                 self.equity_symbols.add(price_symbol)
             self.names[key][issuer] += 1
+            self.filed[price_symbol] += 1
             if label and symbol not in CLASSES and price_symbol is not None:
                 self.classes[issuer, label].add(price_symbol)
                 self.symbol_classes[price_symbol].add(label)
@@ -244,7 +247,9 @@ class IssuerNameResolver:
             reason = "class_unavailable" if requested else "class_inventory_incomplete" if all_candidates else "no_usable_class"
             return AssetResolution(None, reason, support)
         def history_order(symbol):
-            return -len(self.catalog.days[self.catalog.price_symbol(symbol, day)]), symbol
+            # Equal histories (BRK-A, BRK-B): the class filings state more often.
+            price_symbol = self.catalog.price_symbol(symbol, day)
+            return -len(self.catalog.days[price_symbol]), -self.filed[price_symbol], symbol
         chosen = min(candidates, key=history_order)
         # SEC CIK membership does not establish ordinary-share type. An unseen
         # sibling may be an ordinary class, preferred, note, warrant or ETF.

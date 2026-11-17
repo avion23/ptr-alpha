@@ -1,0 +1,24 @@
+{
+ "csv_sha256": "37450e239a017621760fd7598d53c41ce55133d5eaa4078dd37696e956d57e1e",
+ "dolt_commit": "a920rg5v62oo9g91m78c57vvgp149k4u",
+ "dolt_commit_date": "2026-11-17 05:30:38.233",
+ "kinds": {
+  "adr": 568,
+  "common": 10229,
+  "etf": 7525,
+  "fund": 442,
+  "note": 75,
+  "preferred": 1593,
+  "right": 442,
+  "unit": 1076,
+  "warrant": 2510
+ },
+ "range_gap_days": 45,
+ "source": "https://www.dolthub.com/repositories/post-no-preference/stocks",
+ "symbols": 24460,
+ "symbols_with_closes": 21927,
+ "tables": [
+  "symbol",
+  "ohlcv"
+ ]
+}

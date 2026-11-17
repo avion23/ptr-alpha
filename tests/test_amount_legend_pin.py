@@ -26,7 +26,6 @@ from uuid import uuid4
 
 import pytest
 
-from analyzer.ocr.common import AMOUNT_MIDPOINTS
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, ResultBundle, WorkEnvelope, task_key
 from analyzer.ocr.normalization import normalize_amount, raw_cell_consistency_findings
 
@@ -82,7 +81,10 @@ def test_a_band_letter_is_what_the_letter_finding_keeps_out_of_canonical():
     band amount built from the memorized table, not from the source."""
     fabricated = normalize_amount("B")
     assert fabricated["amount_kind"] == "band"
-    assert fabricated["amount_midpoint"] == AMOUNT_MIDPOINTS["B"] == 32500
+    # The letter is read through the printed legend: the stored amount is the
+    # range text, with the same midpoint rule as a printed range.
+    assert fabricated["amount_raw"] == "$15,001 - $50,000"
+    assert fabricated["amount_midpoint"] == normalize_amount("$15,001 - $50,000")["amount_midpoint"] == 32500.5
 
 
 # (b) The legend is captured and the typed amount is its printed bounds:
@@ -115,7 +117,6 @@ def test_band_bounded_range_is_a_range_of_its_own_bounds_with_no_letter_finding(
     assert parsed["amount_kind"] == "range"
     assert parsed["amount_lower"] == "1001" and parsed["amount_upper"] == "15000"
     assert parsed["amount_midpoint"] == 8000.5
-    assert parsed["amount_midpoint"] != AMOUNT_MIDPOINTS["A"]
     assert _reasons("$1,001 - $15,000", {"A ($1,001 - $15,000)": "x"}) == []
     assert _reasons("$1,001 - $15,000", {"Amount": "A ($1,001 - $15,000)"}) == []
 
@@ -214,3 +215,15 @@ def test_missing_amount_claims_still_refuse(columns):
 ])
 def test_stacked_printed_bounds_require_exactly_two_ordered_dollar_figures(source, expected):
     assert _reasons("$1,001-$15,000", {"Amount": source}) == expected
+
+
+def test_one_midpoint_rule_for_letters_ranges_and_open_bands():
+    # Letter and printed range of the same band agree; open bands use their lower bound.
+    assert normalize_amount("A")["amount_midpoint"] == normalize_amount("$1,001-$15,000")["amount_midpoint"]
+    for text, lower in [("Over $50,000,000", 50000000.0), ("Over $1,000,000", 1000000.0),
+                        ("Spouse/DC Over $1,000,000", 1000000.0), ("J", 50000000.0), ("K", 1000000.0)]:
+        parsed = normalize_amount(text)
+        assert parsed["amount_midpoint"] == lower, text
+        assert len(parsed["amount_raw"]) > 1, text  # never a bare letter
+    assert normalize_amount("K")["amount_raw"] == "Spouse/DC Over $1,000,000"
+    assert normalize_amount("$15,001 -")["amount_midpoint"] is None

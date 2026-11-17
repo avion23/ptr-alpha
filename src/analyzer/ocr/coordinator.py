@@ -211,6 +211,14 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
     return receipt, predecessor
 
 
+def _has_canonical_rows(db: Database, doc_id: str, canonical_docs: set[str] | None) -> bool:
+    # The canonical view is costly per document; a run passes the set it computed once.
+    if canonical_docs is not None:
+        return doc_id in canonical_docs
+    return db.conn.execute("""SELECT 1 FROM canonical_transactions
+        WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone() is not None
+
+
 def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None,
                            *, allow_legacy: bool = True) -> str | None:
     """Why no stored API result may change this document's rows, whichever task produced it.
@@ -219,11 +227,7 @@ def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] |
     the document: a later read is judged on its own rows. Only fresh intake may
     use the legacy-row exception; automatic replay sets ``allow_legacy=False``.
     """
-    # The canonical view is costly per document; a run passes the set it computed once.
-    canonical = (doc_id in canonical_docs if canonical_docs is not None else
-                 db.conn.execute("""SELECT 1 FROM canonical_transactions
-                    WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
-    if canonical:
+    if _has_canonical_rows(db, doc_id, canonical_docs):
         # First-generation reads carry no ingestion generation and no chamber.
         # Explicit fresh intake retains its historical repair exception.
         legacy_only = db.conn.execute("""SELECT COUNT(*) = COUNT(*) FILTER (
@@ -415,6 +419,10 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             return refuse("needs_review", blocked)
     if status == "verified_empty":
         # An empty read must not hide trades another read saw; no extra read is spent.
+        if _has_canonical_rows(db, work.doc_id, canonical_docs):
+            # An empty read deletes the filing's OCR rows on admission; it must
+            # never do that to rows a reader already produced (legacy intake included).
+            return refuse("needs_review", "empty read conflicts with existing canonical rows")
         reported = _stored_row_reads(db, work)
         if reported:
             return refuse("needs_review",

@@ -2,7 +2,7 @@
 showed was measured nowhere (writers exited 0 while canonical starved)."""
 
 import duckdb
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 from unittest import TestCase
@@ -12,6 +12,7 @@ from analyzer.freshness import (
     dividends_populated,
     monitoring_checks,
     price_freshness,
+    house_ingestion_freshness,
 )
 from analyzer.persistence.price_repository import previous_nyse_session
 
@@ -30,6 +31,13 @@ def _conn_with_prices(max_date) -> duckdb.DuckDBPyConnection:
 
 
 class PriceFreshnessTest(TestCase):
+    def test_future_prices_do_not_pass_as_fresh(self):
+        con = _conn_with_prices(date(2027, 1, 4))
+        try:
+            self.assertFalse(price_freshness(con, date(2026, 11, 17)).ok)
+        finally:
+            con.close()
+
     def test_good_friday_does_not_consume_session_allowance(self):
         con = _conn_with_prices(date(2024, 3, 28))
         try:
@@ -106,6 +114,18 @@ class DividendsPopulatedTest(TestCase):
 
 
 class EndToEndChecksTest(TestCase):
+    def test_house_timestamp_normalizes_to_date_and_future_fails(self):
+        class Connection:
+            newest = datetime(2026, 11, 16)
+
+            def execute(self, _query):
+                return SimpleNamespace(fetchone=lambda: (self.newest,))
+
+        conn = Connection()
+        self.assertTrue(house_ingestion_freshness(conn, date(2026, 11, 17)).ok)
+        conn.newest = datetime(2026, 11, 18)
+        self.assertFalse(house_ingestion_freshness(conn, date(2026, 11, 17)).ok)
+
     def test_never_raises_on_unexpected_schema(self):
         con = duckdb.connect(":memory:")  # no tables at all
         checks = end_to_end_checks(con, date.today())

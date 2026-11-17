@@ -214,10 +214,14 @@ class SenateEFDError(Exception):
 
 
 class SenateRowValidationError(SenateEFDError):
-    def __init__(self, raw_count: int, accepted_count: int, rejected_count: int):
+    def __init__(
+        self, raw_count: int, accepted_count: int, rejected_count: int,
+        findings: dict[str, int] | None = None,
+    ):
         self.raw_count = raw_count
         self.accepted_count = accepted_count
         self.rejected_count = rejected_count
+        self.findings = findings or {}
         super().__init__(
             "Malformed Senate report rows: "
             f"raw={raw_count}, accepted={accepted_count}, rejected={rejected_count}"
@@ -816,7 +820,7 @@ class SenateEFDSource:
                     for transaction in result.transactions
                 ]
                 try:
-                    normalized_report = self._normalize(report_rows)
+                    normalized_report = self._normalize(report_rows, as_of_date=end_date)
                 except SenateRowValidationError as exc:
                     accepted_row_count = exc.accepted_count
                     rejected_row_count = exc.rejected_count
@@ -916,13 +920,18 @@ class SenateEFDSource:
         official_filing_date: pd.Timestamp | None,
         available_date: pd.Timestamp | None,
         notification_date: pd.Timestamp | None,
+        *,
+        as_of_date: date | None = None,
     ) -> bool:
         required = (transaction_date, official_filing_date, available_date)
         if any(value is None or not pd.notna(value) for value in required):
             return False
         minimum = pd.Timestamp("1900-01-01")
-        maximum = pd.Timestamp(date.today() + timedelta(days=1))
-        if any(value < minimum or value > maximum for value in required):
+        if any(value < minimum for value in required):
+            return False
+        if as_of_date is not None and any(
+            value > pd.Timestamp(as_of_date + timedelta(days=1)) for value in required
+        ):
             return False
         if transaction_date > available_date:
             return False
@@ -934,13 +943,16 @@ class SenateEFDSource:
             return False
         return transaction_date <= notification_date <= official_filing_date
 
-    def _normalize(self, trades: list[dict]) -> pd.DataFrame:
+    def _normalize(
+        self, trades: list[dict], *, as_of_date: date | None = None
+    ) -> pd.DataFrame:
         columns = list(_NORMALIZED_TRANSACTION_COLUMNS)
         if not trades:
             return pd.DataFrame(columns=columns)
 
         rows = []
         rejected = 0
+        findings: dict[str, int] = {}
         for transaction in trades:
             amount_raw, midpoint = extract_amount_midpoint(
                 transaction.get("amount_range")
@@ -992,17 +1004,24 @@ class SenateEFDSource:
                 "ingestion_generation": transaction.get("ingestion_generation"),
                 "artifact_sha256": transaction.get("artifact_sha256"),
             }
+            valid_dates = self._dates_are_valid(
+                row["transaction_date"],
+                row["official_filing_date"],
+                row["available_date"],
+                row["notification_date"],
+                as_of_date=as_of_date,
+            ) and not (
+                self._provenance_text(transaction.get("notification_date")) is not None
+                and row["notification_date"] is None
+            )
+            if not valid_dates:
+                findings["invalid_chronology"] = findings.get("invalid_chronology", 0) + 1
             if (
                 not row["doc_id"]
                 or not str(row["source_record_id"] or "").strip()
                 or not row["member"]
                 or not str(row["source_row_id"] or "").strip()
-                or not self._dates_are_valid(
-                    row["transaction_date"],
-                    row["official_filing_date"],
-                    row["available_date"],
-                    row["notification_date"],
-                )
+                or not valid_dates
                 or row["transaction_type"] not in {"Purchase", "Sale", "Exchange"}
                 or not row["raw_transaction_subtype"]
                 or not row["amount_raw"]
@@ -1032,9 +1051,11 @@ class SenateEFDSource:
                 raw_count=len(trades),
                 accepted_count=0,
                 rejected_count=rejected,
+                findings=findings,
             )
         # Admission is per row: a rejected row never hides its valid siblings.
         frame.attrs["rejected_row_count"] = rejected
+        frame.attrs["findings"] = findings
         return frame
 
     @staticmethod
@@ -1183,6 +1204,7 @@ class SenateEFDSource:
             raise SenateEFDError(f"Unsupported Senate ticker_origin: {origin.value}")
 
     def save_to_db(self, df: pd.DataFrame) -> int:
+        as_of_date = date.today()  # Sample once at this persistence ingress.
         persist_refresh = getattr(self.db, "persist_source_refresh", None)
         if not callable(persist_refresh):
             raise SenateEFDError(
@@ -1278,6 +1300,7 @@ class SenateEFDSource:
                 self._parse_date(row.official_filing_date),
                 self._parse_date(row.available_date),
                 self._parse_date(row.notification_date),
+                as_of_date=as_of_date,
             ):
                 raise SenateEFDError(
                     "Senate transaction dates are incomplete or invalid"
@@ -1354,7 +1377,9 @@ class SenateEFDSource:
                     f"{source_record_id}"
                 )
             filing_date = self._parse_date(report["official_filing_date"])
-            if not self._dates_are_valid(filing_date, filing_date, filing_date, None):
+            if not self._dates_are_valid(
+                filing_date, filing_date, filing_date, None, as_of_date=as_of_date
+            ):
                 raise SenateEFDError(
                     f"Senate report filing date is invalid: {source_record_id}"
                 )
@@ -1400,8 +1425,6 @@ class SenateEFDSource:
             if outcome is ReportOutcome.PARSED:
                 if (
                     accepted_count == 0
-                    or rejected_count != 0
-                    or raw_count != accepted_count
                     or transaction_count != accepted_count
                 ):
                     raise SenateEFDError(

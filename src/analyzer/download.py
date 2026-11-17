@@ -65,8 +65,12 @@ def _invalid_consolidated_house_docs(df: pd.DataFrame) -> dict[str, list[str]]:
     add(tx_date.notna() & disclosure.notna() & (tx_date > disclosure), "transaction after disclosure")
     if "notification_date" in df.columns:
         notification = pd.to_datetime(df["notification_date"], errors="coerce")
+        add(df["notification_date"].notna() & notification.isna(),
+            "invalid notification date")
         add(notification.notna() & tx_date.notna() & (notification < tx_date),
             "notification before transaction")
+        add(notification.notna() & disclosure.notna() & (notification > disclosure),
+            "notification after disclosure")
     source_row = df["source_row_id"]
     add(
         source_row.isna() | source_row.map(lambda value: not str(value).strip() if pd.notna(value) else True),
@@ -95,6 +99,12 @@ def prepare_house_parse_batch(
     for path, rows in pdf_transactions.items():
         if counts.get(path.stem, 0) < len(rows):
             invalid_docs.setdefault(path.stem, []).append("rows lost during consolidation")
+        if any(
+            row.get("notification_date") is not None
+            and pd.isna(pd.to_datetime(row["notification_date"], errors="coerce"))
+            for row in rows
+        ):
+            invalid_docs.setdefault(path.stem, []).append("invalid notification date")
     if invalid_docs and not df.empty:
         df = df[~df["doc_id"].astype(str).isin(invalid_docs)].copy()
     if not df.empty:
@@ -329,7 +339,7 @@ class HouseTransactionSource:
         Re-promoting an identical archive rewrites every metadata row for no
         reason; on multi-year refresh runs that churn trips a DuckDB index
         maintenance failure. Skip the promote when the authoritative doc set
-        matches the stored PTR scope, the semantic metadata is unchanged, no
+        matches the stored PTR scope, all semantic metadata is unchanged, no
         PDFs were orphaned, and every staged PDF is byte-identical to the
         recorded canonical artifact. Compares semantic rows rather than the
         upstream metadata SHA: the Clerk re-serves byte-different metadata for
@@ -376,11 +386,11 @@ class HouseTransactionSource:
                 return rows
 
             incoming = semantic_rows(
-                incoming_ptrs,
+                metadata_df,
                 ["doc_id", "first_name", "last_name", "filing_date", "filing_type"],
             )
             previous = semantic_rows(
-                stored_ptrs,
+                stored,
                 ["DocID", "First", "Last", "FilingDate", "FilingType"],
             )
             if incoming != previous:

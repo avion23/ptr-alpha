@@ -211,24 +211,25 @@ def _register_receipt(db: Database, result, path: Path) -> tuple[dict, dict | No
     return receipt, predecessor
 
 
-def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None) -> str | None:
+def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] | None = None,
+                           *, allow_legacy: bool = True) -> str | None:
     """Why no stored API result may change this document's rows, whichever task produced it.
 
     An earlier needs_review/blocked admission decision is history, not a verdict on
-    the document: a later read is judged on its own rows.
+    the document: a later read is judged on its own rows. Only fresh intake may
+    use the legacy-row exception; automatic replay sets ``allow_legacy=False``.
     """
     # The canonical view is costly per document; a run passes the set it computed once.
     canonical = (doc_id in canonical_docs if canonical_docs is not None else
                  db.conn.execute("""SELECT 1 FROM canonical_transactions
                     WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
     if canonical:
-        # The first-generation reads carry no ingestion generation and no chamber;
-        # a fresh audited read may land additively beside them (they stay invisible
-        # to house queries). Any real generation-bound row keeps the refusal.
+        # First-generation reads carry no ingestion generation and no chamber.
+        # Explicit fresh intake retains its historical repair exception.
         legacy_only = db.conn.execute("""SELECT COUNT(*) = COUNT(*) FILTER (
                 WHERE ingestion_generation IS NULL AND chamber IS NULL)
             FROM canonical_transactions WHERE doc_id = ?""", [doc_id]).fetchone()[0]
-        if legacy_only:
+        if allow_legacy and legacy_only:
             return None
         return "document already has canonical rows; stored results never replace them"
     return None
@@ -289,6 +290,18 @@ def _engine_model_for(result) -> str:
 MAX_RETRY_ATTEMPTS_PER_RUN = 3  # per document; also consecutive failures that stop a lane for the run
 
 
+def _failure_streak(lane: ExtractionLane, outcome: ExtractionOutcome, previous: int) -> int:
+    """Count failed reads, independently of their retry policy or provider code."""
+    if lane is ExtractionLane.LOCAL and outcome is ExtractionOutcome.NEEDS_REVIEW:
+        return 0  # No local text is the expected escalation path for scanned PDFs.
+    match outcome:
+        case ExtractionOutcome.CANDIDATE | ExtractionOutcome.VERIFIED_EMPTY:
+            return 0
+        case ExtractionOutcome.RETRY_WAIT | ExtractionOutcome.NEEDS_REVIEW | ExtractionOutcome.BLOCKED:
+            return previous + 1
+    raise AssertionError(f"unhandled extraction outcome: {outcome!r}")
+
+
 def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
     """Largest row count any stored read of this filing reported (any lane, any generation)."""
     from analyzer.ocr.workers import load_result
@@ -303,11 +316,12 @@ def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
 
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
                        data_dir: Path, source, canonical_docs: set[str] | None = None,
-                       retry_exhausted: bool = False) -> str:
+                       retry_exhausted: bool = False, replaying: bool = False) -> str:
     """Ingest the registered delivery: validated rows are admitted, without document review.
 
     ``retry_exhausted`` ends a retry_wait result as requeueable needs_review:
     the document used its retry attempts of this run.
+    ``replaying`` protects even legacy canonical rows from stored deliveries.
     """
     from analyzer.ocr.ingestion import (
         final_ocr_projection, glm_staging_record_path, insert_transactions_outcome,
@@ -396,7 +410,7 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         return refuse("blocked" if permanent else "needs_review",
                       gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
     if work.lane != ExtractionLane.LOCAL:
-        blocked = _stored_result_blocker(db, work.doc_id, canonical_docs)
+        blocked = _stored_result_blocker(db, work.doc_id, canonical_docs, allow_legacy=not replaying)
         if blocked:
             return refuse("needs_review", blocked)
     if status == "verified_empty":
@@ -552,7 +566,7 @@ def run_pipeline(
                                    lane=lane, extraction_recipe=recipe)
                     db.work.register(work, priority=priority)
 
-            def receive(path, retry_exhausted=False):
+            def receive(path, retry_exhausted=False, register_only=False):
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
@@ -562,9 +576,11 @@ def run_pipeline(
                 if replay_only and key[2] not in replay_docs:
                     return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
+                if register_only:
+                    return
                 prior = predecessor["state"] if predecessor is not None else "extracted"
                 state = _ingest_registered(db, result, raw_receipt, predecessor, base, source,
-                                           canonical_docs, retry_exhausted)
+                                           canonical_docs, retry_exhausted, replaying=replaying)
                 if state == "accepted":
                     canonical_docs.add(key[2])
                 generation = (result.work.archive_year, result.work.generation_id)
@@ -624,7 +640,12 @@ def run_pipeline(
                         "snapshot": publication}
             # Import durable responses before recovering leases or dispatching
             # replacements. A completed response must not trigger another bill.
-            for path in sorted((spool / "results").glob("*.json")):
+            deliveries = sorted((spool / "results").glob("*.json"))
+            # Empty admission must see every durable row report, including a
+            # delivery whose hash sorts after the empty response's filename.
+            for path in deliveries:
+                receive(path, register_only=True)
+            for path in deliveries:
                 receive(path)
             # Receipts can reference a durable bundle outside the default spool.
             for receipt in db.work.pending_results(limit=2147483647):
@@ -907,14 +928,9 @@ def run_pipeline(
                     retrying = result.outcome == ExtractionOutcome.RETRY_WAIT
                     if retrying:
                         retry_attempts[binding(work)] = retry_attempts.get(binding(work), 0) + 1
-                        # Z.AI 1302 is a request-rate limit: the lane halves its
-                        # concurrency below instead of stopping.
-                        if code != "1302":
-                            lane_failures[work.lane] += 1
-                            if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
-                                unavailable.add(work.lane)
-                    else:
-                        lane_failures[work.lane] = 0
+                    lane_failures[work.lane] = _failure_streak(work.lane, result.outcome, lane_failures[work.lane])
+                    if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
+                        unavailable.add(work.lane)
                     receive(path, retrying and retry_attempts[binding(work)] >= MAX_RETRY_ATTEMPTS_PER_RUN)
                     if work.lane == ExtractionLane.GLM and code == "1308":
                         quota_exhausted.add(work.lane)

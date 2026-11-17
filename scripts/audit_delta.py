@@ -50,8 +50,9 @@ import requests
 
 # The scripts/ package lives at the repo root; ``analyzer`` under src/.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "src"))
+for _entry in (_REPO_ROOT, _REPO_ROOT / "src"):
+    if str(_entry) not in sys.path:
+        sys.path.insert(0, str(_entry))
 
 from scripts import audit_house_coverage  # noqa: E402
 

@@ -94,6 +94,7 @@ def test_write_inventory_jsonl_roundtrip(tmp_path):
 def test_write_transactions_jsonl_roundtrip(tmp_path):
     source = object.__new__(SenateEFDSource)
     source.ingestion_generation = GENERATION
+    source._today = date(2026, 11, 17)
     frame = source._normalize([_raw_trade()])
     assert len(frame) == 1
 
@@ -151,6 +152,7 @@ def test_write_transactions_jsonl_roundtrip(tmp_path):
 def test_rebuild_normalized_transactions_uses_accepted_normalization():
     source = object.__new__(SenateEFDSource)
     source.ingestion_generation = GENERATION
+    source._today = date(2026, 11, 17)
     source.staged_results = {
         KATIE_REPORT_PATH: SenateReportFetchResult(
             outcome=ReportOutcome.PARSED,
@@ -171,6 +173,7 @@ def test_rebuild_normalized_transactions_uses_accepted_normalization():
 def test_rebuild_normalized_transactions_skips_non_parsed_reports():
     source = object.__new__(SenateEFDSource)
     source.ingestion_generation = GENERATION
+    source._today = date(2026, 11, 17)
     source.staged_results = {}
     inventory = [
         _inventory_row(outcome=ReportOutcome.UNAVAILABLE.value, accepted_row_count=0),
@@ -444,6 +447,7 @@ def _install_fake_sweep_source(monkeypatch, *, ticker="JPM", canaries_pass=True)
         def fetch_all_trades(self, *_args):
             accepted = object.__new__(SenateEFDSource)
             accepted.ingestion_generation = self.ingestion_generation
+            accepted._today = date(2026, 11, 17)
             trades = [make_raw_trade(self.ingestion_generation, ticker=ticker)]
             scott_count = 12 if canaries_pass else 11
             trades.extend(

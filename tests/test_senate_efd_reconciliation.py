@@ -31,6 +31,7 @@ def _source() -> SenateEFDSource:
     source.ingestion_generation = "generation-2026-08-09"
     source.report_inventory = []
     source.last_refresh_summary = None
+    source._today = date(2026, 11, 17)
     return source
 
 
@@ -694,6 +695,51 @@ def test_senate_normalization_replays_against_explicit_time():
     first = source._normalize([row], as_of_date=date(2026, 11, 17))
     second = source._normalize([row], as_of_date=date(2026, 11, 17))
     pd.testing.assert_frame_equal(first, second)
+
+
+def test_senate_fixed_today_bounds_normalization_independent_of_wall_clock(
+    tmp_path, monkeypatch
+):
+    from analyzer import senate_efd
+
+    class Database:
+        @staticmethod
+        def persist_source_refresh(**kwargs):
+            return len(kwargs["transactions"])
+
+    source = SenateEFDSource(
+        data_dir=tmp_path,
+        db=Database(),
+        ingestion_generation="generation-2026-08-09",
+        today=date(2026, 11, 17),
+    )
+    source.last_refresh_summary = SenateRefreshSummary(
+        found=1, parsed=1, paper_only=0, unavailable=0, failed=0
+    )
+    source.report_inventory = [
+        _report_inventory_row(official_filing_date=pd.Timestamp("2026-11-30"))
+    ]
+
+    class LaterWallClock:
+        @staticmethod
+        def today():
+            return date(2026, 12, 31)
+
+    monkeypatch.setattr(senate_efd, "date", LaterWallClock)
+    future_trade = _raw_trade(
+        transaction_date="11/29/2026",
+        official_filing_date=pd.Timestamp("2026-11-30"),
+        available_date=pd.Timestamp("2026-11-30"),
+        notification_date="11/30/2026",
+    )
+    try:
+        with pytest.raises(SenateRowValidationError):
+            source._normalize([future_trade])
+        frame = source._normalize([future_trade], as_of_date=date(2026, 12, 31))
+        with pytest.raises(SenateEFDError, match="transaction dates are incomplete or invalid"):
+            source.save_to_db(frame)
+    finally:
+        source.close()
 
 
 def test_partial_senate_report_can_persist_its_admitted_sibling():

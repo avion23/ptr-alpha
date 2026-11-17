@@ -21,7 +21,7 @@ from analyzer.excess_return import (
     return_window,
 )
 from analyzer.member_names import MemberResolver
-from analyzer.trade_eligibility import prepare_trades
+from analyzer.trade_eligibility import classify_option, prepare_trades
 from analyzer.member_score import (
     MEMBER_SOURCES,
     add_returns,
@@ -272,6 +272,33 @@ def purchase_funnel(
     }
 
 
+def option_funnel(rows: pd.DataFrame, outcomes: pd.Series) -> dict[str, dict[str, int]]:
+    """Option rows by class (call, put, exercise, ...) and funnel outcome.
+
+    ``rows`` is the frame ``outcomes`` was computed for (``purchase_funnel_outcomes``
+    output); the class is the one option grammar's, so each option row is in
+    exactly one class and one outcome. Rows that are not options are not listed.
+    """
+    classes = pd.Series(
+        [
+            classify_option(instrument, asset_class, description, raw_description).value
+            for instrument, asset_class, description, raw_description in zip(
+                rows["instrument_type"],
+                rows["raw_asset_class"],
+                rows["asset_description"],
+                rows["raw_asset_description"],
+            )
+        ],
+        index=rows.index,
+    )
+    options = classes.ne("none")
+    counts = outcomes.loc[options].groupby(classes.loc[options]).value_counts()
+    return {
+        option_class: {outcome: int(n) for outcome, n in counts.loc[option_class].items()}
+        for option_class in counts.index.get_level_values(0).unique()
+    }
+
+
 def load_priced_episodes(
     db,
     people: list[dict],
@@ -291,9 +318,7 @@ def load_priced_episodes(
     with db.canonical_as_of(canonical_date):
         trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
         purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
-        prepared = prepare_trades(
-            trades, include_below_floor=True, keep_excluded=True, options=True
-        )
+        prepared = prepare_trades(trades, include_below_floor=True, keep_excluded=True)
         outcomes = purchase_funnel_outcomes(purchases, prepared)
         eligible = prepared.loc[outcomes.loc[prepared.index].eq("admitted")]
 
@@ -304,6 +329,7 @@ def load_priced_episodes(
             for person in people
         }
         funnel = purchase_funnel(outcomes, no_person, len(episodes))
+        funnel["option_rows"] = option_funnel(purchases, outcomes)
         funnel["episodes_scanned"] = int(episodes["scanned"].sum())
 
         priced = price_episodes(db, episodes, horizon_days)
@@ -318,7 +344,7 @@ def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON
     """
     follower = price_episodes(
         db,
-        episodes[["person_id", "ticker", "transaction_date"]].assign(
+        episodes[["person_id", "ticker", "transaction_date", "side"]].assign(
             transaction_date=episodes["disclosure_date"]
         ),
         horizon_days,
@@ -330,13 +356,13 @@ def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON
 def load_sale_episodes(db, people: list[dict], canonical_date: date):
     """Return (sale episodes, funnel) from a read-only db; sales are never priced.
 
-    Same rows, person resolution and equity/call-option rules as the purchases
-    (puts excluded); sale episodes only feed the stock signal.
+    Same rows, person resolution and equity/option rules as the purchases (a
+    sold put is excluded as ``put_sale``); sale episodes only feed the stock signal.
     """
     with db.canonical_as_of(canonical_date):
         trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
         prepared = prepare_trades(
-            trades, keep_excluded=True, options=True, transaction_type=TransactionType.SALE
+            trades, keep_excluded=True, transaction_type=TransactionType.SALE
         )
         unusable = prepared["_exclusion_reason"].notna()
         episodes, no_person = build_episodes(prepared.loc[~unusable], MemberResolver(people))

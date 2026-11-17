@@ -99,7 +99,7 @@ _ST_CRYPTO_VEHICLE_RE = re.compile(
     re.IGNORECASE,
 )
 # Option classification markers live in the grammar block below; [ST] is
-# authoritative stock and wins there (docs/option-scoring-spec.md R7).
+# authoritative stock and wins there.
 
 
 
@@ -130,19 +130,22 @@ def prepare_trades(
     *,
     include_below_floor: bool = False,
     keep_excluded: bool = False,
-    options: bool = False,
     transaction_type: TransactionType = TransactionType.PURCHASE,
 ) -> pd.DataFrame:
     """Return valid rows of ``transaction_type`` with resolver and member identities attached.
 
-    With ``options`` rows are classified by the one option grammar
-    (``classify_option``): call-classified rows are kept and flagged
-    ``_is_option`` as exposure to their underlying; puts are excluded as
-    ``put_option``, short-sale-typed rows as ``option_short_sale_type``,
+    Option rows are classified by the one option grammar (``classify_option``)
+    and carry ``_option_class``. A call is exposure to its underlying, long
+    (``_direction`` +1). A purchased put is a short bet on its underlying
+    (``_direction`` -1); a sold put is excluded as ``put_sale`` because it is
+    either a written put (bullish) or the close of a bought one. Exercises are
+    excluded as ``option_exercise`` (the bet was made when the option was
+    bought), short-sale-typed rows as ``option_short_sale_type``,
     matched-but-unresolvable rows as ``option_unclassifiable`` and index
-    underlyings as ``option_no_underlying_series``. A call-classified row with
-    an empty ticker column has its underlying read from the description
-    (``extract_underlying_symbol``) before resolution.
+    underlyings as ``option_no_underlying_series``. An option row with an empty
+    ticker column has its underlying read from the description
+    (``extract_underlying_symbol``) before resolution. Every other row has
+    ``_direction`` +1.
 
     With ``keep_excluded`` rows without a usable equity ticker or member are
     returned too, with the cause in ``_exclusion_reason`` (None when usable).
@@ -184,7 +187,7 @@ def prepare_trades(
     resolved_symbols = []
     exclusion_reasons = []
     canonical_members = []
-    option_flags: list[bool] = []
+    option_classes: list[OptionClass] = []
     # Column-major extraction: same per-row checks as before, without the
     # Series construction cost of iterrows. Missing columns read as None,
     # matching Series.get's default.
@@ -218,12 +221,8 @@ def prepare_trades(
         _column("transaction_date"),
         _column("disclosure_date"),
     ):
-        option_class = (
-            classify_option(
-                instrument_type, raw_asset_class, asset_description, raw_asset_description
-            )
-            if options
-            else OptionClass.NONE
+        option_class = classify_option(
+            instrument_type, raw_asset_class, asset_description, raw_asset_description
         )
         reason = _equity_rejection_reason(
             ticker_origin,
@@ -233,30 +232,27 @@ def prepare_trades(
             raw_asset_description,
             instrument_type,
             option_class,
-            options=options,
+            transaction_type,
         )
-        if options:
-            option_flags.append(option_class == OptionClass.CALL)
+        option_classes.append(option_class)
         if reason is not None:
             resolved_symbols.append(None)
             exclusion_reasons.append(reason)
         else:
             ticker = _normalize_ticker_text(ticker_value)
-            if ticker is None and option_class == OptionClass.CALL:
-                # R5: the underlying stated in the description (CALL/{SYM},
-                # PUT/{SYM}, OCC root) feeds the existing resolver when the
-                # ticker column is empty; resolution failure stays no_ticker.
+            is_option = option_class in _ADMITTED_OPTION_CLASSES
+            if ticker is None and is_option:
+                # The underlying stated in the description (CALL/{SYM},
+                # PUT/{SYM}, OCC root, "SYM MON DD STRIKE CALL") feeds the
+                # existing resolver when the ticker column is empty;
+                # resolution failure stays no_ticker.
                 ticker = extract_underlying_symbol(
                     _joined_option_text(
                         raw_asset_class, asset_description, raw_asset_description
                     )
                 )
-            if (
-                ticker is not None
-                and option_class == OptionClass.CALL
-                and ticker in _OPTION_INDEX_UNDERLYINGS
-            ):
-                # R6: an option on an index/aggregate underlying has no share
+            if ticker is not None and is_option and ticker in _OPTION_INDEX_UNDERLYINGS:
+                # An option on an index/aggregate underlying has no share
                 # series; excluded by name before resolution.
                 resolved_symbols.append(None)
                 exclusion_reasons.append("option_no_underlying_series")
@@ -275,7 +271,11 @@ def prepare_trades(
         canonical_members.append(_canonical_member_or_blank(member))
 
     purchases["_resolved_symbol"] = resolved_symbols
-    purchases["_is_option"] = option_flags if options else [False] * len(purchases)
+    purchases["_option_class"] = option_classes
+    purchases["_is_option"] = [c in _ADMITTED_OPTION_CLASSES for c in option_classes]
+    purchases["_direction"] = [
+        -1 if c is OptionClass.PUT else 1 for c in option_classes
+    ]
     purchases["_exclusion_reason"] = [
         reason if reason is not None else (None if member else "blank_member")
         for reason, member in zip(exclusion_reasons, canonical_members)
@@ -339,18 +339,20 @@ def _transaction_date(value):
     return pd.Timestamp(parsed).date()
 
 
-# One option classification grammar (docs/option-scoring-spec.md R1, section 7).
+# One option classification grammar.
 # Order inside classify_option is normative: [ST] wins, then guard suppression of
 # the word rule, then marker matching, then direction resolution. Every terminal
 # state is a named outcome; nothing defaults silently.
 class OptionClass(StrEnum):
     CALL = "call"
     PUT = "put"
+    EXERCISE = "exercise"
     SHORT_SALE_AMBIGUOUS = "short_sale_ambiguous"
     UNCLASSIFIABLE = "unclassifiable"
     NONE = "none"
 
 
+_ADMITTED_OPTION_CLASSES = frozenset({OptionClass.CALL, OptionClass.PUT})
 _OPTION_INSTRUMENT_TYPES = frozenset(
     {
         "call",
@@ -366,7 +368,7 @@ _OPTION_INSTRUMENT_TYPES = frozenset(
     }
 )
 # Index/aggregate underlyings: an option on these has no share series to price
-# (docs/option-scoring-spec.md R6).
+#
 _OPTION_INDEX_UNDERLYINGS = frozenset(
     {
         "SPX",
@@ -387,7 +389,7 @@ _CALL_WORD_RE = re.compile(r"\bcalls?\b", re.IGNORECASE)
 _PUT_WORD_RE = re.compile(r"\bputs?\b", re.IGNORECASE)
 # Guard tokens suppress only the free-text word rule; an explicit [OP]/[OT]
 # option word, instrument token, structured Option Type field or OCC symbol
-# still classifies (docs/option-scoring-spec.md section 7 step 2).
+# still classifies.
 _OPTION_GUARD_RE = re.compile(
     r"\bmake\s+whole\b|\brev\.?\s*call\b|\bcapital\s+call\b|\bcovered\s+call\b|"
     r"\boptions?\s+fund\b|\bnotes?\b|\bbonds?\b|\bmtn\b|\bdebenture\b|"
@@ -413,6 +415,15 @@ _OPTION_SLASH_NON_EQUITY_SYMBOLS = frozenset(
      "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK", "DKK",
      "INR", "KRW", "BRL", "MXN", "ZAR"}
 )
+_EXERCISE_RE = re.compile(r"\bexercis", re.IGNORECASE)
+# "GLD OCT 6 124 PUT": underlying, expiry month and day, strike, direction.
+_OPTION_MONTH_DAY_SYMBOL_RE = re.compile(
+    r"\b([A-Z]{1,5})\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+\d{1,2}\s+"
+    r"\$?\d+(?:\.\d+)?\s+(?:CALL|PUT)\b",
+    re.IGNORECASE,
+)
+# "PUT (NVDA)" / "CALL (MSFT)".
+_OPTION_PAREN_SYMBOL_RE = re.compile(r"\b(?:calls?|puts?)\s*\(([A-Z]{1,5})\)", re.IGNORECASE)
 _OPTION_BRACKET_RE = re.compile(r"\[op\]", re.IGNORECASE)
 _STOCK_BRACKET_RE = re.compile(r"\[st\]", re.IGNORECASE)
 _OTHER_BRACKET_RE = re.compile(r"\[ot\]", re.IGNORECASE)
@@ -448,9 +459,9 @@ def _structured_option_type(description: str) -> OptionClass | None:
 def classify_option(
     instrument_type, raw_asset_class, asset_description, raw_asset_description
 ) -> OptionClass:
-    """Classify one disclosed row as an option trade (docs/option-scoring-spec.md R1).
+    """Classify one disclosed row as an option trade.
 
-    Returns one of: ``call``, ``put``, ``short_sale_ambiguous``,
+    Returns one of: ``call``, ``put``, ``exercise``, ``short_sale_ambiguous``,
     ``unclassifiable`` (matched as an option but with no resolvable direction —
     never defaulted), or ``none`` (not an option row). Pure function of the four
     row-text fields; no I/O, no clock.
@@ -458,8 +469,7 @@ def classify_option(
     description = _joined_option_text(
         raw_asset_class, asset_description, raw_asset_description
     )
-    # Step 1: [ST] is authoritative stock; exercises stay stock even when the
-    # text mentions options.
+    # Step 1: [ST] is authoritative stock, even when the text mentions options.
     if _STOCK_BRACKET_RE.search(description):
         return OptionClass.NONE
     instrument = _normalized_option_instrument(instrument_type)
@@ -478,6 +488,10 @@ def classify_option(
         or structured is not None
         or (not guarded and (call_word or put_word))
     )
+    # An exercise buys or sells the underlying at the strike; the bet was made
+    # when the option was bought.
+    if _EXERCISE_RE.search(description) and (matched or option_word):
+        return OptionClass.EXERCISE
     if not matched:
         return OptionClass.NONE
     # Step 4: direction resolution, first hit wins, exhaustive.
@@ -508,7 +522,7 @@ def classify_option(
 
 
 def extract_underlying_symbol(description) -> str | None:
-    """The underlying stated in an option description, else None (R5).
+    """The underlying stated in an option description, else None.
 
     Reads the ``CALL/{SYM}`` / ``PUT/{SYM}`` token and the OCC-symbol root.
     Output is uppercase and feeds the existing TickerResolver; it is not a
@@ -527,51 +541,37 @@ def extract_underlying_symbol(description) -> str | None:
     occ = _OCC_SYMBOL_RE.search(description)
     if occ is not None:
         return occ.group(1).upper()
+    for pattern in (_OPTION_PAREN_SYMBOL_RE, _OPTION_MONTH_DAY_SYMBOL_RE):
+        match = pattern.search(description)
+        if match is not None:
+            return match.group(1).upper()
     return None
-
-
-def equity_rejection_reason(
-    ticker_origin, source, raw_asset_class, asset_description,
-    raw_asset_description, instrument_type, *, options: bool = False,
-) -> str | None:
-    """Why a row is not an equity purchase (same checks, same order), else None.
-
-    With ``options`` the row is classified by the one option grammar
-    (``classify_option``) first: puts are rejected as ``put_option``, short-
-    sale-typed rows as ``option_short_sale_type`` and matched-but-unresolvable
-    rows as ``option_unclassifiable`` — all before ticker and asset checks,
-    with only [ST] outranking them (R2, R4, R7). A call-classified row is
-    accepted as exposure to its underlying and overrides the ``stock option`` /
-    ``option type`` asset-class tokens (R3).
-    """
-    option_class = (
-        classify_option(instrument_type, raw_asset_class, asset_description, raw_asset_description)
-        if options
-        else OptionClass.NONE
-    )
-    return _equity_rejection_reason(
-        ticker_origin, source, raw_asset_class, asset_description,
-        raw_asset_description, instrument_type, option_class, options=options,
-    )
 
 
 def _equity_rejection_reason(
     ticker_origin, source, raw_asset_class, asset_description,
-    raw_asset_description, instrument_type, option_class, *,
-    options: bool = False,
+    raw_asset_description, instrument_type, option_class, transaction_type,
 ) -> str | None:
+    """Why a row is not a usable equity or option trade (named reason), else None.
+
+    Option direction is decided first: a sold put, an exercise and an
+    unresolvable direction never reach the ticker and asset checks, so no
+    unrelated reason can hide them.
+    """
     options_ok = False
-    if options:
-        # Direction first: puts and unresolvable directions never reach the
-        # ticker/asset checks, so no unrelated reason can hide them (R2, R4).
-        if option_class == OptionClass.PUT:
-            return "put_option"
-        if option_class == OptionClass.SHORT_SALE_AMBIGUOUS:
+    match option_class:
+        case OptionClass.PUT if transaction_type == TransactionType.SALE:
+            return "put_sale"
+        case OptionClass.EXERCISE:
+            return "option_exercise"
+        case OptionClass.SHORT_SALE_AMBIGUOUS:
             return "option_short_sale_type"
-        if option_class == OptionClass.UNCLASSIFIABLE:
+        case OptionClass.UNCLASSIFIABLE:
             return "option_unclassifiable"
-        if option_class == OptionClass.CALL:
+        case OptionClass.CALL | OptionClass.PUT:
             options_ok = True
+        case OptionClass.NONE:
+            pass
     origin = _normalize_ticker_text(ticker_origin)
     if origin is not None and origin.lower() in _REJECTED_TICKER_ORIGINS:
         return "rejected_ticker_origin"
@@ -590,7 +590,7 @@ def _equity_rejection_reason(
         and _ST_CRYPTO_VEHICLE_RE.search(description)
     ):
         return "crypto_vehicle"
-    # R3: a call-classified option row is not excluded for the ``stock
+    # A call- or put-classified option row is not excluded for the ``stock
     # option``/``option type`` asset-class tokens; non-option bond/fund assets
     # keep today's exclusion unchanged.
     if _UNSUPPORTED_ASSET_RE.search(description) and not options_ok:
@@ -603,10 +603,6 @@ def _equity_rejection_reason(
             return "unsupported_asset"
     if extract_instrument_type(description) == "private":
         return "private_asset"
-    if not options_ok and _OPTION_BRACKET_RE.search(
-        description
-    ) and not _STOCK_BRACKET_RE.search(description):
-        return "option"
 
     instrument = _normalize_ticker_text(instrument_type)
     if (

@@ -576,7 +576,8 @@ def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
         f"{funnel['no_person_id_by_reason']}, eligible {funnel['eligible_rows']} -> "
         f"{funnel['episodes']} episodes ({funnel['episodes_scanned']} only in scanned House filings)"
     )
-    print(f"rows excluded as not a usable equity purchase, by reason: {funnel['excluded_by_reason']}")
+    print(f"rows excluded as not a usable equity or option purchase, by reason: {funnel['excluded_by_reason']}")
+    print(f"option purchase rows by class and outcome: {funnel['option_rows']}")
 
 
 def _print_model(hyper: dict, horizon_days: int) -> None:
@@ -652,10 +653,12 @@ def recommend(
 
     Purchases and sales are active from disclosure through disclosure
     date + 90 days; a member counts once per stock; a sale counts against the
-    stock. Call-option purchases count as purchases of the underlying, shown as
-    (call). Puts are excluded. entry_ref is the buyers' mean entry close (first
-    close on or after the transaction date); below_entry is current <= entry_ref.
-    Ranking is by edge, then by number of buyers.
+    stock. Call purchases count as purchases of the underlying, shown as (call);
+    put purchases count against it with the member's edge (put_buyers). Sold
+    puts are excluded, sold calls count as sales. entry_ref is the long buyers'
+    mean entry close of the underlying (first close on or after the transaction
+    date); below_entry is current <= entry_ref. Ranking is by edge, then by
+    number of buyers.
     """
     from analyzer.member_score import (
         ACTIVE_DAYS,
@@ -706,8 +709,8 @@ def recommend(
         f"{len(set(active['person_id']) - set(table.index if table is not None else []))}"
     )
     print(
-        f"of the active purchases {int(active['option'].sum())} are call options; "
-        f"put purchases excluded: {funnel['excluded_by_reason'].get('put_option', 0)} rows; "
+        f"of the active purchases {int((active['option'] & (active['side'] > 0)).sum())} are call options "
+        f"and {int((active['side'] < 0).sum())} are put options (counted against the stock); "
         f"active sales {len(active_sales)} of {len(sale_episodes)} sale episodes "
         f"(sale rows excluded: {sale_funnel['excluded_by_reason']})"
     )
@@ -720,7 +723,7 @@ def recommend(
         )
     bought = signal["n_buyers"] > 0
     print(
-        f"{int((~bought).sum())} stocks with only active sellers are not listed (nothing to buy; "
+        f"{int((~bought).sum())} stocks with only active sellers or put buyers are not listed (nothing to buy; "
         "their edge is still computed in stock_signal)"
     )
     signal = signal.loc[bought]
@@ -731,28 +734,29 @@ def recommend(
         for current, entry in zip(signal["current"], signal["entry_ref"])
     ]
 
-    def members_text(entries) -> str:
+    def members_text(entries, option_mark: str = '(call)') -> str:
         return " ".join(
-            f"{(names.get(person) or person).split(',')[0][:24]}{'(call)' if option else ''}"
+            f"{(names.get(person) or person).split(',')[0][:24]}{option_mark if option else ''}"
             f"{'(scan)' if scanned else ''}({delta:+.2f})"
             for person, delta, option, scanned in entries
         )
 
     signal["buyers"] = [members_text(entries) for entries in signal["buyers"]]
     signal["sellers"] = [members_text(entries) for entries in signal["sellers"]]
-    signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
+    signal["put_buyers"] = [members_text(entries, "(put)") for entries in signal["put_buyers"]]
+    signal["members_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
-        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
+        shown[["ticker", "edge", "edge_sd", "p_above_mu", "members_scored/unscored", "n_put_buyers", "n_sellers",
                "entry_ref", "current", "ratio", "below_entry",
-               "buyers", "sellers"]].to_string(
+               "buyers", "put_buyers", "sellers"]].to_string(
             index=False, float_format=lambda x: f"{x:.3f}"
         )
     )
     print(
         f"edge, edge_sd: pp over mu per {horizon_days} days; p_above_mu: P(stock excess return > mu); "
         "buyers and sellers show (m - mu), each member once per stock; a seller's (m - mu) counts "
-        "against the stock; below_entry: current <= entry_ref (no_current / no_entry when a price is missing). "
+        "against the stock, as does a put buyer's (put_buyers); below_entry: current <= entry_ref (no_current / no_entry when a price is missing). "
         "Validity of the score: run member-score-eval"
     )
     # Receipt failures remain visible, but never withhold the ranked list.
@@ -777,7 +781,8 @@ def recommend(
             "roster_label": roster_label,
             "episodes": len(episodes),
             "active_purchases": len(active),
-            "active_call_options": int(active["option"].sum()),
+            "active_call_options": int((active["option"] & (active["side"] > 0)).sum()),
+            "active_put_options": int((active["side"] < 0).sum()),
             "active_sales": len(active_sales),
             "stocks_with_signal": len(signal),
             "shown_rows": len(shown),

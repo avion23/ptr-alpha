@@ -66,7 +66,7 @@ from analyzer.price_index import historical_price_exclusion
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
 ACTIVE_DAYS = 90
-_EPISODE_KEY = ["person_id", "ticker", "transaction_date"]
+_EPISODE_KEY = ["person_id", "ticker", "transaction_date", "side"]
 
 
 class SourceSet(StrEnum):
@@ -99,9 +99,10 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
     MEMBER_SOURCES (resolved ticker in ``_resolved_symbol``). Rows without a
     person id are excluded and counted by the resolver's reason. Returns
     (episodes, exclusion counts); episodes have person_id, ticker,
-    transaction_date, disclosure_date (earliest), ``option`` (True when every
-    merged row is a call option on the ticker) and ``scanned`` (True when every
-    merged row comes from a scanned House filing).
+    transaction_date, ``side`` (+1 long the ticker; -1 for a purchased put,
+    which is a bet against it), disclosure_date (earliest), ``option`` (True
+    when every merged row is a call or put on the ticker) and ``scanned`` (True
+    when every merged row comes from a scanned House filing).
     """
     day_cache: dict[tuple, tuple[str | None, str]] = {}
     person_ids, reasons = [], []
@@ -128,6 +129,7 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
             "ticker": purchases["_resolved_symbol"].to_numpy(),
             "transaction_date": pd.to_datetime(purchases["transaction_date"]).to_numpy(),
             "disclosure_date": pd.to_datetime(purchases["disclosure_date"]).to_numpy(),
+            "side": purchases["_direction"].to_numpy(dtype=int),
             "option": purchases["_is_option"].to_numpy(dtype=bool),
             "scanned": [
                 is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"], doc_ids)
@@ -179,7 +181,9 @@ def add_returns(
 ) -> pd.DataFrame:
     """Add the outcome (``q1``) and selected-window metadata to each episode.
 
-    The window opens at ``transaction_date`` under ``rule`` and closes
+    ``q1`` is the excess return of the ticker times the episode's ``side``: a
+    purchased put gains when the underlying falls (delta-one; no premium or
+    leverage, docs/option-scoring-spec.md). The window opens at ``transaction_date`` under ``rule`` and closes
     ``horizon_days`` calendar days later.
 
     ``selections`` is loader-owned metadata keyed by episode index. It may select
@@ -214,7 +218,7 @@ def add_returns(
         )
         exclusion_reasons.append(exclusion)
 
-    out["q1"] = [value for value, _ in results]
+    out["q1"] = [value * side for (value, _), side in zip(results, out["side"])]
     out["q1_status"] = [status.value for _, status in results]
     out["q1_entry_date"] = entries
     out["q1_exit"] = exits
@@ -479,28 +483,40 @@ def stock_signal(
     hyper: dict | None,
     sales: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Stock edge from buyers' and sellers' member posteriors (model in the module docstring).
+    """Stock edge from buyers', put buyers' and sellers' member posteriors (model in the module docstring).
 
-    ``purchases`` are active episodes (person_id, ticker, option, scanned, q1_entry_close);
-    ``sales`` are active sale episodes (person_id, ticker; no price needed);
-    ``table`` and ``hyper`` are ``score_as_of`` output for the decision time, or
-    None when no score could be estimated (every edge is then 0). A member counts
-    once per stock. Returns one row per ticker with any active buyer or seller,
-    ordered by edge, then number of buyers: edge, edge_sd, expected_excess,
-    p_above_baseline (probability that alpha_k exceeds mu), n_scored, n_unscored
-    (buyers), n_buyers, n_sellers, buyers and sellers (lists of (person id, m - mu,
-    option, scanned): option marks a buyer whose active purchases of the stock
-    are all call options, scanned one whose purchases all come from scanned
-    filings) and entry_ref (mean over buyers of their mean entry close).
+    ``purchases`` are active episodes (person_id, ticker, side, option, scanned,
+    q1_entry_close); ``sales`` are active sale episodes (person_id, ticker; no
+    price needed); ``table`` and ``hyper`` are ``score_as_of`` output for the
+    decision time, or None when no score could be estimated (every edge is then
+    0). A member counts once per stock: long if the net ``side`` of the member's
+    active purchases is positive, a put buyer if it is negative, nothing if
+    stock and puts cancel. Returns one row per ticker with any active buyer, put
+    buyer or seller, ordered by edge, then number of buyers: edge, edge_sd,
+    expected_excess, p_above_baseline (probability that alpha_k exceeds mu),
+    n_scored, n_unscored (long and put buyers with and without a posterior),
+    n_buyers (long), n_put_buyers, n_sellers, buyers,
+    put_buyers and sellers (lists of (person id, m - mu, option, scanned):
+    option marks a buyer whose active purchases of the stock are all options,
+    scanned one whose purchases all come from scanned filings) and entry_ref
+    (mean over long buyers of their mean entry close).
     """
     sales = purchases.iloc[0:0] if sales is None else sales
-    buy_pairs = purchases.groupby(["person_id", "ticker"], as_index=False).agg(
-        option=("option", "all"), scanned=("scanned", "all")
+    pairs = purchases.groupby(["person_id", "ticker"], as_index=False).agg(
+        side=("side", "sum"), option=("option", "all"), scanned=("scanned", "all")
     )
+    buy_pairs = pairs.loc[pairs["side"] > 0]
+    put_pairs = pairs.loc[pairs["side"] < 0]
     sell_pairs = sales.drop_duplicates(["person_id", "ticker"])
-    stocks = pd.Index(sorted(set(buy_pairs["ticker"]) | set(sell_pairs["ticker"])), name="ticker")
-    members = pd.Index(sorted(set(buy_pairs["person_id"]) | set(sell_pairs["person_id"])))
+    stocks = pd.Index(
+        sorted(set(buy_pairs["ticker"]) | set(put_pairs["ticker"]) | set(sell_pairs["ticker"])),
+        name="ticker",
+    )
+    members = pd.Index(
+        sorted(set(buy_pairs["person_id"]) | set(put_pairs["person_id"]) | set(sell_pairs["person_id"]))
+    )
     buy = _pair_matrix(buy_pairs, stocks, members)
+    put = _pair_matrix(put_pairs, stocks, members)
     sell = _pair_matrix(sell_pairs, stocks, members)
     if table is None or hyper is None:
         scored = np.zeros(len(members), dtype=bool)
@@ -515,18 +531,18 @@ def stock_signal(
         variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
     # A sale is evidence against the stock only when the seller is better than
     # average; a below-average member's sale carries no positive information.
+    # A bought put is a deliberate bet against the stock and counts in full.
     sell_delta = np.maximum(delta, 0.0)
-    edge = buy @ delta - sell @ sell_delta
-    edge_var = buy @ variance + sell @ np.where(sell_delta > 0, variance, 0.0)
-    n_scored = buy @ scored.astype(float)
+    edge = buy @ delta - put @ delta - sell @ sell_delta
+    edge_var = (buy + put) @ variance + sell @ np.where(sell_delta > 0, variance, 0.0)
+    n_scored = (buy + put) @ scored.astype(float)
+    long_episodes = purchases.loc[purchases["side"] > 0]
     entry = (
-        purchases.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()
+        long_episodes.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()
     )
     marks = {
         (p, t): (bool(o), bool(s))
-        for p, t, o, s in zip(
-            buy_pairs["person_id"], buy_pairs["ticker"], buy_pairs["option"], buy_pairs["scanned"]
-        )
+        for p, t, o, s in zip(pairs["person_id"], pairs["ticker"], pairs["option"], pairs["scanned"])
     }
 
     def listing(matrix: np.ndarray, i: int, pairs: dict) -> list[tuple[str, float, bool, bool]]:
@@ -542,10 +558,12 @@ def stock_signal(
             "expected_excess": mu + edge,
             "p_above_baseline": norm.cdf(edge / np.sqrt(outcome_var + edge_var)),
             "n_scored": n_scored.astype(int),
-            "n_unscored": (buy.sum(axis=1) - n_scored).astype(int),
+            "n_unscored": ((buy + put).sum(axis=1) - n_scored).astype(int),
             "n_buyers": buy.sum(axis=1).astype(int),
+            "n_put_buyers": put.sum(axis=1).astype(int),
             "n_sellers": sell.sum(axis=1).astype(int),
             "buyers": [listing(buy, i, marks) for i in range(len(stocks))],
+            "put_buyers": [listing(put, i, marks) for i in range(len(stocks))],
             "sellers": [listing(sell, i, {}) for i in range(len(stocks))],
             "entry_ref": entry.reindex(stocks).to_numpy(),
         },

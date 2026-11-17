@@ -478,18 +478,35 @@ def parse_pdf_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
     """Return complete deterministic text results, never guess via local OCR."""
     (
         trusted_result,
-        _text_candidates,
-        _reconciled_text,
+        text_candidates,
+        reconciled_text,
         engines_attempted,
         errors,
     ) = _run_text_engines(pdf_path)
     if trusted_result is not None:
         return trusted_result
 
-    detail = "; ".join(errors + engines_attempted)
-    raise ParserCascadeError(
-        f"{pdf_path}: text engines did not prove complete coverage: {detail}"
-    )
+    # Two-tier failure detail, restoring the pre-change (04d90409^) contract
+    # that the real-PDF canary pins: when engines FAILED, the raised detail is
+    # the failure messages only -- the engines_attempted diagnostics describe
+    # what the surviving engines did see and never belonged in that message,
+    # and one engine's permission-bit refusal must not bury the candidates
+    # other engines produced (those candidates stay trusted-eligible above).
+    # When no engine failed but text agreement could not prove completeness,
+    # the diagnostic tags (text_page_coverage_unconfirmed,
+    # text_row_disagreement_unresolved, ...) are the evidence, so they are
+    # the detail.
+    if text_candidates or reconciled_text or errors:
+        if errors:
+            detail = "; ".join(errors)
+        elif engines_attempted:
+            detail = "; ".join(engines_attempted)
+        else:
+            detail = "unconfirmed complementary/parser rows"
+        raise ParserCascadeError(
+            f"{pdf_path}: unresolved parser completeness: {detail}"
+        )
+    raise ParserCascadeError(f"{pdf_path}: no parser established complete row coverage")
 
 
 def _try_pdfplumber(pdf_path: Path) -> list[dict]:

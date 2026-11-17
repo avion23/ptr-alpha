@@ -6,6 +6,7 @@ most eight pages for the Z.AI low-effort model. Settings come from the environme
 * ``VISION_B_BASE_URL``, ``VISION_B_MODEL`` (required)
 * ``VISION_B_API_KEY`` (optional bearer token)
 * ``VISION_B_TIMEOUT`` (optional read-timeout seconds; default 120s + 60s per page, capped at 600s)
+* ``VISION_B_DPI`` (optional render resolution; default 150), ``VISION_B_PAGES_PER_REQUEST`` (default 8)
 
 Nothing here retries or sleeps: a failed read is classified and returned, and
 the coordinator's queue decides whether the document is read again.
@@ -21,6 +22,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -49,6 +53,9 @@ VISION_B_BASE_URL_ENV = "VISION_B_BASE_URL"
 VISION_B_MODEL_ENV = "VISION_B_MODEL"
 VISION_B_API_KEY_ENV = "VISION_B_API_KEY"
 VISION_B_TIMEOUT_ENV = "VISION_B_TIMEOUT"
+VISION_B_DPI_ENV = "VISION_B_DPI"
+VISION_B_PAGES_ENV = "VISION_B_PAGES_PER_REQUEST"
+VISION_B_LEAN_ENV = "VISION_B_LEAN"
 SNIPPET_LIMIT = 300  # bounded non-200/partial body retained in error messages
 
 # Output budget (docs.z.ai chat-completion: max_tokens 1..131072). Reasoning
@@ -64,6 +71,15 @@ LOW_EFFORT_MODEL = "glm-5.3-flash"
 # on this endpoint: measured 2026-11-14/15, <=8-page reads complete while
 # 9+-page uploads die on the connection or the read timeout every retry.
 MAX_PAGES_PER_REQUEST = 8
+
+# The Z.AI account serves about four requests at once (measured 2026-11-17: 16 of 16 requests
+# succeed at concurrency 4; at 5 and 6, a quarter get HTTP 429 code 1302). Every request of every
+# filing in this process takes one of these slots, so our own concurrency never causes a 1302.
+# A 1302 that still arrives (other users of the account) waits and retries the same request
+# without using a filing attempt.
+REQUEST_SLOTS = 4
+RATE_LIMIT_WAITS = (10, 20, 40, 60, 60, 60, 60, 60)  # seconds before each retry of a 1302
+_request_slots = threading.BoundedSemaphore(REQUEST_SLOTS)
 
 # requests' read timeout is an idle timeout; long reasoning precedes the body.
 # The cap bounds how long one hung connection can hold a worker.
@@ -108,7 +124,8 @@ _PAGE_BINDING = (
 # The raw_cells transport tail is shared verbatim by the whole-document and
 # chunk bindings.
 _RAW_CELLS_TRANSPORT = _PAGE_BINDING[_PAGE_BINDING.index("\nCompact raw_cells transport"):]
-_CHUNK_BINDING = (
+_LEAN_BINDING_TAIL = ""
+_CHUNK_BINDING_HEAD = (
     "\nInput binding: this request supplies {chunk} page images: physical PDF pages {first} "
     "through {last} of a {total}-page document, in physical PDF order. Output PAGES: {total} "
     "in the header. Output exactly PAGE: {first} through PAGE: {last}, each once, using those "
@@ -116,7 +133,15 @@ _CHUNK_BINDING = (
     "Use image positions, not printed page numbers; copied sheets still have distinct physical positions. "
     "Every ROW must be one complete valid JSON object on one line. Escape quotes and newlines "
     "inside strings; no trailing commas, Markdown, or prose outside the required format."
-) + _RAW_CELLS_TRANSPORT
+)
+
+
+def lean_prompt(prompt: str) -> str:
+    """The prompt without the raw_cells transport: typed fields only (far fewer output tokens)."""
+    cells_line = next(line for line in prompt.splitlines() if line.startswith("- raw_cells:"))
+    lean = prompt.replace(cells_line + "\n", "").replace(" Copy every source column in raw_cells.", "")
+    assert "raw_cells" not in lean
+    return lean
 
 
 class ReadErrorKind(str, Enum):
@@ -168,8 +193,13 @@ class VisionBConfig:
     model: str
     api_key: str | None = None
     timeout: float | None = None
+    dpi: int = RENDER_DPI
+    pages_per_request: int = MAX_PAGES_PER_REQUEST
+    lean: bool = False
 
     def __post_init__(self) -> None:
+        if self.pages_per_request < 1 or self.dpi < 1:
+            raise VisionReadError(ReadErrorKind.CONFIG, "dpi and pages_per_request must be positive")
         if self.timeout is not None and (
             not math.isfinite(self.timeout) or self.timeout <= 0
         ):
@@ -193,7 +223,14 @@ class VisionBConfig:
             except ValueError:
                 timeout = 0.0
         api_key = str(source.get(VISION_B_API_KEY_ENV) or "").strip() or None
-        return cls(base_url=base_url, model=model, api_key=api_key, timeout=timeout)
+        try:
+            dpi = int(source.get(VISION_B_DPI_ENV) or RENDER_DPI)
+            pages = int(source.get(VISION_B_PAGES_ENV) or MAX_PAGES_PER_REQUEST)
+        except ValueError:
+            dpi = pages = 0
+        return cls(base_url=base_url, model=model, api_key=api_key, timeout=timeout,
+                   dpi=dpi, pages_per_request=pages,
+                   lean=str(source.get(VISION_B_LEAN_ENV) or "") == "1")
 
 
 def read_pages(
@@ -204,10 +241,9 @@ def read_pages(
 ) -> str:
     """Send page images in order, prompt last; return the raw completion.
 
-    Low-effort reads longer than ``MAX_PAGES_PER_REQUEST`` pages are split
-    into consecutive chunk requests with absolute page numbering; the chunk
-    outputs are merged into one document-shaped completion. Other models keep
-    the single-request transport.
+    Reads longer than ``config.pages_per_request`` pages are split into
+    consecutive chunk requests with absolute page numbering; the chunk outputs
+    are merged into one document-shaped completion.
 
     Only a complete ``finish_reason`` of ``stop`` (or none) is a reading. Every
     failure raises ``VisionReadError`` with its kind. ``response_sink`` receives
@@ -215,19 +251,23 @@ def read_pages(
     """
     if not page_data_urls:
         raise VisionReadError(ReadErrorKind.PERMANENT, "visionb requires at least one page image")
-    low_effort = config.model.lower() == LOW_EFFORT_MODEL
     total = len(page_data_urls)
-    if not low_effort or total <= MAX_PAGES_PER_REQUEST:
-        prompt = PROMPT + (_PAGE_BINDING.format(pages=total) if low_effort else "")
+    base = lean_prompt(PROMPT) if config.lean else PROMPT
+    tail = _LEAN_BINDING_TAIL if config.lean else _RAW_CELLS_TRANSPORT
+    if total <= config.pages_per_request:
+        prompt = base + _PAGE_BINDING[:_PAGE_BINDING.index("\nCompact raw_cells transport")].format(pages=total) + tail
         return _read_one_request(page_data_urls, prompt, config, response_sink)
-    texts: list[str] = []
-    for start in range(0, total, MAX_PAGES_PER_REQUEST):
-        chunk = page_data_urls[start:start + MAX_PAGES_PER_REQUEST]
-        prompt = PROMPT + _CHUNK_BINDING.format(
-            chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total)
-        text = _read_one_request(chunk, prompt, config, response_sink)
-        texts.append(_absolute_page_numbers(text, start, len(chunk)))
-    return _merge_chunk_outputs(texts)
+    starts = list(range(0, total, config.pages_per_request))
+
+    def read_chunk(start: int) -> str:
+        chunk = page_data_urls[start:start + config.pages_per_request]
+        prompt = base + _CHUNK_BINDING_HEAD.format(
+            chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total) + tail
+        return _absolute_page_numbers(
+            _read_one_request(chunk, prompt, config, response_sink), start, len(chunk))
+
+    with ThreadPoolExecutor(min(len(starts), REQUEST_SLOTS)) as pool:
+        return _merge_chunk_outputs(list(pool.map(read_chunk, starts)))
 
 
 def _read_one_request(
@@ -254,18 +294,24 @@ def _read_one_request(
     headers = {"Content-Type": "application/json"}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
-    try:
-        response = requests.post(
-            f"{config.base_url}/chat/completions", json=payload, headers=headers,
-            timeout=(CONNECT_TIMEOUT_SECONDS, request_timeout(len(page_data_urls), config.timeout)),
-        )
-        raw_body = response.text
-    except requests.RequestException as exc:
-        raise VisionReadError(ReadErrorKind.TRANSIENT, f"visionb transport failure: {exc}") from exc
-    if response_sink is not None:
-        response_sink(raw_body)
-    if response.status_code != 200:
-        raise classify_http_error(response.status_code, _snippet(raw_body))
+    for wait in (*RATE_LIMIT_WAITS, None):
+        try:
+            with _request_slots:
+                response = requests.post(
+                    f"{config.base_url}/chat/completions", json=payload, headers=headers,
+                    timeout=(CONNECT_TIMEOUT_SECONDS, request_timeout(len(page_data_urls), config.timeout)),
+                )
+            raw_body = response.text
+        except requests.RequestException as exc:
+            raise VisionReadError(ReadErrorKind.TRANSIENT, f"visionb transport failure: {exc}") from exc
+        if response_sink is not None:
+            response_sink(raw_body)
+        if response.status_code == 200:
+            break
+        error = classify_http_error(response.status_code, _snippet(raw_body))
+        if error.kind is not ReadErrorKind.QUOTA or wait is None or "1302" not in raw_body:
+            raise error
+        time.sleep(wait)
     try:
         choice = response.json()["choices"][0]
         text = choice["message"]["content"]
@@ -430,8 +476,9 @@ def read_to_staging_record(
     try:
         config = VisionBConfig.from_env(env)
         record["model"] = config.model
+        record["render_dpi"] = config.dpi
         record["raw_output"] = read_pages(
-            rasterize_page_data_urls(pdf_path), config, response_sink=response_sink)
+            rasterize_page_data_urls(pdf_path, config.dpi), config, response_sink=response_sink)
         parsed = parse_gemini_output(record["raw_output"], expected_page_count=work.page_count)
     except VisionReadError as exc:
         record.update(error=str(exc), error_kind=exc.kind.value)

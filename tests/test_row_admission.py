@@ -80,7 +80,8 @@ def test_only_an_unusable_read_rejects_every_row(env):
     assert candidate["status"] == "needs_review" and candidate["document_findings"]
 
 
-def test_a_row_without_source_cells_drops_only_itself(env):
+def test_a_row_without_source_cells_is_admitted_like_any_other(env):
+    """The lean transport carries typed fields only; raw cells are optional evidence."""
     db, root = env
     work = register(db, root, "d1")
     unchecked = {key: value for key, value in row().items() if key != "raw_cells"}
@@ -88,8 +89,8 @@ def test_a_row_without_source_cells_drops_only_itself(env):
     result = ResultBundle(work, result.outcome, [*result.rows, unchecked], result.raw_response, result.evidence)
     candidate = normalize_candidate(work, result)
     assert candidate["status"] == "candidate" and candidate["document_findings"] == {}
-    assert [r["source_occurrence"] for r in candidate["rows"]] == [1]
-    assert candidate["findings"] == {"missing_raw_cells": [{"source_occurrence": 2}]}
+    assert [r["source_occurrence"] for r in candidate["rows"]] == [1, 2]
+    assert candidate["findings"] == {}
 
 
 def test_a_row_that_cannot_be_projected_drops_only_itself(env, monkeypatch):

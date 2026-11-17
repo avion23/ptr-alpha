@@ -473,7 +473,7 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
         # a row without them cannot be checked and is not admitted.
         checked = []
         for row in rows:
-            if isinstance(raw_rows[row["source_occurrence"] - 1].get("raw_cells"), dict):
+            if "raw_cells" not in raw_rows[row["source_occurrence"] - 1] or isinstance(raw_rows[row["source_occurrence"] - 1].get("raw_cells"), dict):
                 checked.append(row)
             else:
                 findings.setdefault("missing_raw_cells", []).append(

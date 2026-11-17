@@ -116,16 +116,53 @@ def test_request_sends_pages_in_order_prompt_last_with_low_effort_budget(post):
     assert "exactly 3 page images" in content[-1]["text"]
 
 
-def test_other_models_get_the_shared_prompt_and_a_page_sized_budget(post):
+def test_other_models_get_no_reasoning_effort_and_a_page_sized_budget(post):
     calls = post(_Response())
-    glm.read_pages([DATA_URL] * 20, VisionBConfig("http://visionb.invalid", "stub", timeout=0.5))
+    glm.read_pages([DATA_URL] * 3, VisionBConfig("http://visionb.invalid", "stub", timeout=0.5))
     payload = calls[0]["payload"]
     assert "reasoning_effort" not in payload
-    assert payload["messages"][0]["content"][-1]["text"] == common.PROMPT
-    assert payload["max_tokens"] == 4096 + 1500 * 20 and calls[0]["timeout"] == (10.0, 0.5)
+    assert payload["messages"][0]["content"][-1]["text"].startswith(common.PROMPT)
+    assert payload["max_tokens"] == 16384 and calls[0]["timeout"] == (10.0, 0.5)
     assert glm.request_max_tokens(1, "stub") == 16384
     assert glm.request_max_tokens(10_000, "stub") == 131072
     assert glm.request_timeout(40, None) == 600  # one hung connection holds a worker ten minutes at most
+
+
+def test_a_rate_limited_request_waits_and_is_sent_again_without_failing_the_read(post, monkeypatch):
+    waits = []
+    monkeypatch.setattr(glm.time, "sleep", waits.append)
+    limited = _Response(429, text='{"error":{"code":"1302","message":"Rate limit reached for requests"}}')
+    calls = post([limited, limited, _Response()])
+    assert glm.read_pages([DATA_URL], VisionBConfig("http://visionb.invalid", "stub")) == NO_TXS
+    assert len(calls) == 3 and waits == [10, 20]
+
+
+def test_chunks_of_one_read_run_concurrently_but_never_exceed_the_request_slots(monkeypatch):
+    import threading
+    import time as real_time
+
+    active, peak, lock = 0, 0, threading.Lock()
+
+    def slow_post(url, *, json=None, headers=None, timeout=None):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        real_time.sleep(0.05)
+        with lock:
+            active -= 1
+        text = json["messages"][0]["content"][-1]["text"]
+        first = int(text.split("physical PDF pages ")[1].split()[0])
+        count = len(json["messages"][0]["content"]) - 1
+        body = "SCHEMA: 4\nMEMBER: J\nPAGES: 12\n" + "".join(
+            f"PAGE: {n}\nNO_TRANSACTIONS\n" for n in range(first, first + count))
+        return _Response(content=body)
+
+    monkeypatch.setattr(glm.requests, "post", slow_post)
+    config = VisionBConfig("http://visionb.invalid", "stub", pages_per_request=1)
+    text = glm.read_pages([DATA_URL] * 12, config)
+    assert [line for line in text.splitlines() if line.startswith("PAGE: ")] == [f"PAGE: {n}" for n in range(1, 13)]
+    assert 1 < peak <= glm.REQUEST_SLOTS
 
 
 @pytest.mark.parametrize(("env", "message"), [
@@ -152,7 +189,8 @@ def test_missing_or_invalid_settings_are_config_errors(env, message):
     (403, '{"error":{"code":"1220","message":"You do not have permission to access this API"}}', "auth"),
     (400, '{"error":{"code":"1261","message":"Prompt too long"}}', "permanent"),
 ])
-def test_documented_http_failures_classify_and_keep_a_bounded_body(post, status, body, kind):
+def test_documented_http_failures_classify_and_keep_a_bounded_body(post, monkeypatch, status, body, kind):
+    monkeypatch.setattr(glm, "RATE_LIMIT_WAITS", ())  # a 1302 is retried in production; here it is classified
     post(_Response(status=status, text=body + " " + "x" * 600))
     sink = []
     with pytest.raises(VisionReadError) as error:
@@ -301,7 +339,8 @@ def _chunk_response(pages, member="Jane Doe", total=None):
     return _Response(content="\n".join(body) + "\n")
 
 
-def test_long_low_effort_reads_are_chunked_and_merged(post):
+def test_long_low_effort_reads_are_chunked_and_merged(post, monkeypatch):
+    monkeypatch.setattr(glm, "REQUEST_SLOTS", 1)  # one chunk at a time, so the stub answers in order
     calls = post([_chunk_response(range(1, 9), total=20), _chunk_response(range(9, 17), total=20),
                   _chunk_response(range(17, 21), total=20)])
     sink: list[str] = []
@@ -327,7 +366,8 @@ def test_long_low_effort_reads_are_chunked_and_merged(post):
     assert parsed.covered_pages == frozenset(range(1, 21))
 
 
-def test_chunk_answering_with_one_based_pages_is_renumbered(post):
+def test_chunk_answering_with_one_based_pages_is_renumbered(post, monkeypatch):
+    monkeypatch.setattr(glm, "REQUEST_SLOTS", 1)
     calls = post([_chunk_response(range(1, 9), total=20),
                   _chunk_response(range(1, 9), total=20),  # model ignores the binding
                   _chunk_response(range(1, 5), total=20)])

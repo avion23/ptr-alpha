@@ -9,6 +9,8 @@ class DataSettings(BaseSettings):
     parallel_workers: int = 0
 
     def get_workers(self):
+        if self.parallel_workers < 0:
+            raise ValueError("parallel_workers must be >= 0")
         return self.parallel_workers or max(1, cpu_count() - 1)
 
 

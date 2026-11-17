@@ -355,10 +355,9 @@ def fetch_senate_efd(
     else:
         start_date = _parse_cli_date(start or None, date_error)
         if start_date is None:
-            try:
-                start_date = end_date.replace(year=end_date.year - 1)
-            except ValueError:
-                _cli_exit(1, date_error)
+            from analyzer.senate_efd import SenateEFDSource
+
+            start_date = SenateEFDSource._one_year_before(end_date)
 
     if start_date > end_date:
         _cli_exit(1, "Error: --start must be on or before --end")

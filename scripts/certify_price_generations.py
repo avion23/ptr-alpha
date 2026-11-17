@@ -24,7 +24,7 @@ if __name__ == "__main__":
 import duckdb
 import pandas as pd
 
-from analyzer.persistence.ownership import database_owner, resolve_read_path
+from analyzer.persistence.ownership import resolve_read_path
 
 from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
 from analyzer.price_source import (
@@ -115,16 +115,21 @@ def _table_counts(connection):
 
 
 def _apply(database: Path, change_log: Path):
-    with database_owner(database, purpose="price certification maintenance"):
+    from analyzer.persistence.database import Database
+
+    # The Database wrapper owns the writer lock, checkpoints, and publication;
+    # a raw connection here used to commit certification state that readers
+    # never saw (the published pointer kept the stale comparability state).
+    with Database(database) as db:
         backup = database.parent / "backups" / (
             f"congress-pre-cert-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.duckdb"
         )
         backup.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", "--reflink=auto", str(database), str(backup)], check=True)
-        with duckdb.connect(str(database)) as connection:
-            results = _read_certifications(connection)
-            changes = _apply_owned(database, results, backup, change_log, connection)
-        return results, changes
+        results = _read_certifications(db.conn)
+        changes = _apply_owned(database, results, backup, change_log, db.conn)
+        db.publish_snapshot()
+    return results, changes
 
 
 def _apply_owned(database, results, backup, change_log, connection):

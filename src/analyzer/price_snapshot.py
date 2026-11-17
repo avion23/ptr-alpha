@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import date, datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from analyzer.persistence.price_repository import PriceRepository, nyse_sessions
@@ -154,6 +155,10 @@ def create_snapshot(
         (prices.index >= pd.Timestamp(start)) & (prices.index <= pd.Timestamp(end)),
         wanted,
     ].copy()
+    prices = prices.apply(pd.to_numeric, errors="raise")
+    observed = prices.to_numpy(dtype="float64")
+    if (np.isinf(observed) | (observed <= 0)).any():
+        raise ValueError("Snapshot prices must be finite and positive or missing")
     prices = prices.dropna(axis=0, how="all")
 
     if prices.empty:

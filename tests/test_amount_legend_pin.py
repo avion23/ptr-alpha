@@ -154,3 +154,63 @@ def test_the_letter_finding_drops_the_row_and_requires_review(tmp_path):
     }]
     assert normalized["rows"] == []
     assert result.to_dict() == before
+
+
+@pytest.mark.parametrize("header", ["$1,001-$15,000", "$1,001\n$15,000"])
+def test_blank_optional_amount_column_does_not_cancel_selected_bounds(tmp_path, header):
+    from analyzer.ocr.normalization import normalize_candidate
+
+    cells = {"Amount of Transaction": {
+        "A": {header: "X"},
+        "K": {"Spouse/DC income over $1,000,000": ""},
+    }}
+    row = {**_row("$1,001-$15,000", cells), "page_number": 1}
+    work = _bound_work(tmp_path)
+    candidate = normalize_candidate(work, _result(work, [row]))
+    assert candidate["findings"] == {}
+    assert len(candidate["rows"]) == 1
+
+
+def test_nonblank_unknown_amount_column_drops_only_its_row(tmp_path):
+    from analyzer.ocr.normalization import normalize_candidate
+
+    def row(mark):
+        cells = {"Amount of Transaction": {
+            "A": {"$1,001-$15,000": "X"},
+            "K": {"Spouse/DC income over $1,000,000": mark},
+        }}
+        return {**_row("$1,001-$15,000", cells), "page_number": 1}
+
+    work = _bound_work(tmp_path)
+    candidate = normalize_candidate(work, _result(work, [row("X"), row("")]))
+    assert [r["source_occurrence"] for r in candidate["rows"]] == [2]
+    assert [r["reason"] for r in candidate["findings"]["raw_cell_consistency"]] == [
+        "source_unreadable_or_ambiguous",
+    ]
+
+
+def test_blank_recognized_amount_columns_still_refuse_typed_amount():
+    assert _reasons("$1,001-$15,000", {"Amount of Transaction": {
+        "A": {"$1,001-$15,000": ""},
+        "K": {"Spouse/DC income over $1,000,000": ""},
+    }}) == ["source_blank_typed_populated"]
+
+
+@pytest.mark.parametrize("columns", [
+    {}, {"A": {}}, {"A": []}, {"K": {"Spouse/DC income over $1,000,000": ""}},
+])
+def test_missing_amount_claims_still_refuse(columns):
+    assert _reasons("$1,001-$15,000", {"Amount of Transaction": columns}) == [
+        "source_unreadable_or_ambiguous",
+    ]
+
+
+@pytest.mark.parametrize("source, expected", [
+    ("$1,001\n$15,000", []),
+    ("$1,001\r\n$15,000", []),
+    ("$1,001 $15,000", ["source_unreadable_or_ambiguous"]),
+    ("$1,001\n$15,000\n$50,000", ["source_unreadable_or_ambiguous"]),
+    ("$15,000\n$1,001", ["source_unreadable_or_ambiguous"]),
+])
+def test_stacked_printed_bounds_require_exactly_two_ordered_dollar_figures(source, expected):
+    assert _reasons("$1,001-$15,000", {"Amount": source}) == expected

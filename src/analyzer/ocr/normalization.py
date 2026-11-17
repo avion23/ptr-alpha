@@ -9,7 +9,7 @@ from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelo
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v8"
+NORMALIZATION_RECIPE = "house-ocr-normalization-v9"
 
 
 def typed_instrument_fields(row):
@@ -88,12 +88,19 @@ def annotated_amount(value):
     """normalize_amount, also reading one dollar range wrapped in a band letter or X mark.
 
     "B ($15,001-$50,000)", "A ($1,001-$15,000) X", "X under $100,001-$250,000".
+    Two dollar bounds stacked on separate header lines also name a range.
     Several ranges or other words stay unknown. Printed bounds are authoritative;
     their group letter never supplies or overrides an amount.
     """
     amount = normalize_amount(value)
     if amount["amount_kind"] != "unknown" or not isinstance(value, str):
         return amount
+    stacked = re.fullmatch(
+        r"\s*(\$\d[\d,]*(?:\.\d{1,2})?)[ \t]*[\r\n]+"
+        r"[ \t]*(\$\d[\d,]*(?:\.\d{1,2})?)\s*", value
+    )
+    if stacked:
+        return normalize_amount(f"{stacked[1]}-{stacked[2]}")
     text = value.replace("–", "-").replace("—", "-")
     tokens = _AMOUNT_TOKEN.findall(text)
     if len(tokens) != 1:
@@ -246,20 +253,19 @@ def raw_cell_consistency_findings(row, occurrence):
         return False
 
     def amount_letter_columns(key, value, columns):
-        before = len(findings)
+        before = len(columns)
         if not isinstance(value, dict) or not value:
             report("amount_raw", key, "source_unreadable_or_ambiguous")
-            return
-        recognized = False
+            return False
         for child_key, child_value in value.items():
             child_field, claim = option(child_key) if isinstance(child_key, str) else (None, None)
             if child_field == "amount_raw":
                 columns.append((f"{key}.{child_key}", child_value, claim))
-                recognized = True
             else:
+                # An unselected optional column makes no amount claim.
+                # Nonblank unknown cells still refuse the row.
                 refuse_unknown("amount_raw", f"{key}.{child_key}", child_value)
-        if not recognized and len(findings) == before:
-            report("amount_raw", key, "source_unreadable_or_ambiguous")
+        return len(columns) > before
 
     def walk_heading(path, value, fallback=None, checkbox_columns=None, checkbox_field=None):
         normalized = "".join(_normalize_header(part) for part in path)
@@ -322,8 +328,9 @@ def raw_cell_consistency_findings(row, occurrence):
                 elif (exact_field == "amount_raw" and isinstance(child_key, str)
                       and re.fullmatch(r"[a-z]", child_normalized)):
                     if isinstance(child_value, dict):
-                        amount_letter_columns(child_source_key, child_value, checkbox_columns)
-                        handled = True
+                        handled = amount_letter_columns(
+                            child_source_key, child_value, checkbox_columns
+                        ) or handled
                     elif not blank(child_value):
                         report(exact_field, child_source_key, "source_unreadable_or_ambiguous")
                         handled = True

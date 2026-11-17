@@ -295,6 +295,10 @@ def create_canonical_view(
             body = re.sub(r"\bhouse_archive_generations\b", "asof_generations", body)
         body = body.replace("SELECT t.* FROM asof_transactions t\n        WHERE (",
                             f"SELECT t.* FROM asof_transactions t\n        WHERE t.created_at < {boundary} AND (")
+        # The cutoff above is applied by string surgery; a drift in the SQL
+        # shape must fail loudly, not silently admit post-cutoff rows.
+        if f"WHERE t.created_at < {boundary} AND (" not in body:
+            raise AssertionError("Historical row cutoff missing from canonical SQL")
         row_acceptance = f"""
           AND (t.source NOT IN ('house_pdf', 'gemini_ocr')
                OR NOT EXISTS (SELECT 1 FROM house_archive_generations g

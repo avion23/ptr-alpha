@@ -32,19 +32,9 @@ LOADERS = {
 
 # Exact exemptions, with reasons. Counts are AST sites, not source line numbers.
 EXEMPT = {
-    "scripts/audit_generation.py:_get_unresolved_house_doc_ids": 1,  # Current ingestion audit.
-    "scripts/audit_generation.py:check_canary_counts": 1,  # Current canary inventory.
-    "scripts/audit_generation.py:check_date_domain": 6,  # Validate stored date domains, not decisions.
     "scripts/audit_delta.py:read_house_db_sets": 2,  # Read-only delta audit: DB house rows vs official archives.
     "scripts/audit_delta.py:read_senate_db_docs": 2,  # Read-only delta audit: DB senate rows vs eFD window.
     "scripts/audit_delta.py:_read_ticker_tx": 2,  # Read-only delta audit: price coverage vs transaction spans.
-    "scripts/audit_generation.py:check_duplicate_policy": 1,  # Economic-duplicate audit.
-    "scripts/audit_generation.py:check_source_identity_duplicates": 2,  # Shared source-identity invariant.
-    "scripts/audit_generation.py:check_house_generation_activation": 2,  # Current activation audit.
-    "scripts/audit_generation.py:check_no_transaction_after_disclosure": 2,  # Stored-row invariant.
-    "scripts/audit_generation.py:check_parse_counts_match_persisted": 1,  # Ingestion reconciliation.
-    "scripts/audit_generation.py:check_source_report_equation": 4,  # Ingestion reconciliation.
-    "scripts/audit_generation.py:check_source_row_ids": 4,  # Stored identity audit.
     "scripts/backfill_tickers.py:_backfill_owned": 3,  # Owner-held current repair with row archival.
     "src/analyzer/ocr/ingestion.py:record_failed_ocr_attempt": 1,  # Ingestion provenance.
     "src/analyzer/ocr/ingestion.py:get_ocr_work_items": 3,  # Current OCR work queue.
@@ -60,13 +50,6 @@ EXEMPT = {
     "scripts/repair_ocr_rows_2026-11-17.py:main": 5,  # One-off data repair of stored OCR rows (archives what it removes).
     "scripts/rank_ocr_rereads_2026-11-17.py:main": 2,  # Read-only re-read ranking over stored OCR rows.
     "scripts/repair_ocr_amounts_lane_2026-11-17.py:main": 1,  # One-off data repair summary of the stored table.
-    "scripts/rebuild_staged.py:_canonical_view_diff_counts": 1,  # View-equivalence audit.
-    "scripts/rebuild_staged.py:_house_inventory_rows": 1,  # Ingestion inventory.
-    "scripts/rebuild_staged.py:finalize": 2,  # Ingestion finalization counts.
-    "scripts/rebuild_staged.py:prices": 1,  # Price-download universe, not decision selection.
-    "scripts/rebuild_staged.py:repair_audit_gaps": 9,  # Current ingestion repair.
-    "scripts/rebuild_staged.py:_verify_shared_database_audits": 2,  # Staged chronology and source identity only.
-    "scripts/rebuild_staged.py:_verify_senate_phase": 4,  # Senate generation/report reconciliation only.
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.

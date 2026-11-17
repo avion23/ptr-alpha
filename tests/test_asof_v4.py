@@ -1,6 +1,5 @@
 from datetime import date
 import json
-from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -92,32 +91,6 @@ def test_partial_ticker_repair_preserves_complete_legacy_rowset(tmp_path, monkey
         with db.canonical_as_of(date.today()):
             assert db.get_transactions(2026).sort_values("source_row_id").ticker.tolist() == ["MSFT", "JPM"]
         assert db.get_transactions(2026).sort_values("source_row_id").ticker.tolist() == ["MSFT", "JPM"]
-    finally:
-        db.close()
-
-
-def test_bulk_repair_does_not_make_repaired_doc_valid_in_the_past(tmp_path):
-    path = tmp_path / "congress.duckdb"
-    db = Database(path)
-    row = seed(db, accepted="2026-08-04")
-    row.update(source_row_id="bad-row", transaction_date="2026-08-05")
-    db.upsert_transactions(pd.DataFrame([row]), source="house_pdf")
-    db.conn.execute("UPDATE transactions SET created_at='2026-08-02'")
-    db.conn.execute("UPDATE pdf_parse_runs SET transaction_count=2")
-    with db.canonical_as_of(date(2026, 9, 21)):
-        # Per-row admission: the impossible sibling is hidden, the valid row is not.
-        assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
-    db.close()
-    (tmp_path / "manifest.json").write_text(json.dumps({"house": {}}))
-    load_script("rebuild_staged").repair_audit_gaps(SimpleNamespace(staging=str(tmp_path)))
-    db = Database(path)
-    try:
-        with db.canonical_as_of(date(2026, 9, 21)):
-            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
-        with db.canonical_as_of(date.today()):
-            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
-        assert db.conn.execute("SELECT COUNT(*) FROM transaction_versions").fetchone()[0] == 1
-        assert db.conn.execute("SELECT COUNT(*) FROM parse_run_versions").fetchone()[0] >= 1
     finally:
         db.close()
 

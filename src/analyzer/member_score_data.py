@@ -314,15 +314,15 @@ def load_sale_episodes(db, people: list[dict], canonical_date: date):
 
 
 def latest_closes(db, tickers: list[str], as_of) -> pd.Series:
-    """Latest served-generation adjusted close before ``as_of`` + 1 day, per ticker (last 14 days).
-
-    A current price is the newest close of the generation the entry reference
-    is measured on, so it needs no comparability certificate.
-    """
+    """Latest certified adjusted close on or before ``as_of`` (last 14 days)."""
     as_of = pd.Timestamp(as_of)
     rows = comparable_price_rows(
         db, tickers, (as_of - pd.Timedelta(days=14)).date(), (as_of + pd.Timedelta(days=1)).date()
     )
     close = pd.to_numeric(rows["close"], errors="coerce")
-    rows = rows.loc[np.isfinite(close) & (close > 0)].sort_values("date")
+    certified = (
+        rows["comparability_status"].eq(Comparability.COMPARABLE.value)
+        & rows["price_generation_basis"].eq(PRICE_BASIS)
+    )
+    rows = rows.loc[certified & np.isfinite(close) & (close > 0)].sort_values("date")
     return rows.groupby("ticker")["close"].last()

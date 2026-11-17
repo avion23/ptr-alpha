@@ -13,7 +13,6 @@ from analyzer.excess_return import (
     StartRule,
     endpoint_closes,
     excess_return,
-    excess_return_for_window,
     return_window,
 )
 from analyzer.member_score import add_returns, episode_counts, matured_units
@@ -357,17 +356,20 @@ def test_q2_after_disclosure_start_rule_is_unchanged():
     assert value == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)
 
 
-def test_nullable_comparability_returns_noncomparable_instead_of_raising():
-    entry = pd.Timestamp("2024-01-02")
-    exit_date = pd.Timestamp("2024-04-01")
-    closes = {
-        ("AAA", entry.value): (100.0, "g1", pd.NA, PRICE_BASIS),
-        ("AAA", exit_date.value): (110.0, "g1", "comparable", PRICE_BASIS),
-        ("SPY", entry.value): (400.0, "spy", "comparable", PRICE_BASIS),
-        ("SPY", exit_date.value): (420.0, "spy", "comparable", PRICE_BASIS),
-    }
+def test_latest_closes_requires_certified_adjusted_close_basis(monkeypatch):
+    rows = pd.DataFrame(
+        {
+            "ticker": ["AAA", "BBB"],
+            "date": pd.to_datetime(["2024-01-04", "2024-01-04"]),
+            "close": [10.0, 10.0],
+            "comparability_status": ["comparable", "comparable"],
+            "price_generation_basis": ["legacy-unverified", PRICE_BASIS],
+        }
+    )
+    monkeypatch.setattr(
+        member_score_data, "comparable_price_rows", lambda *args: rows.copy()
+    )
 
-    value, status = excess_return_for_window(closes, "AAA", entry, exit_date)
+    closes = member_score_data.latest_closes(object(), ["AAA", "BBB"], "2024-01-05")
 
-    assert status is ReturnStatus.NONCOMPARABLE
-    assert pd.isna(value)
+    assert closes.to_dict() == {"BBB": 10.0}

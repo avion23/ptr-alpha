@@ -427,3 +427,12 @@ def test_a_rate_limited_document_is_attempted_three_times_per_run_then_left_requ
     assert attempts == ["d0"] * 3
     assert db.conn.execute("SELECT status, detail FROM extraction_work").fetchall() == [
         ("needs_review", "rate_limited: provider extraction failed (quota); 3 attempts this run")]
+
+
+@pytest.mark.parametrize("lane", [ExtractionLane.GEMINI, ExtractionLane.GLM])
+def test_an_admitted_row_records_the_lane_that_read_it_and_a_range_amount(env, lane):
+    db, root = env
+    assert ingest(db, bundle(register(db, root, "lane", lane), [row(amount_raw="Over $1,000,000")]), root) == "accepted"
+    assert db.conn.execute(
+        "SELECT source, read_lane, amount_raw, amount_midpoint FROM transactions WHERE doc_id = 'lane'"
+    ).fetchall() == [("gemini_ocr", lane.value, "Over $1,000,000", 1000000.0)]

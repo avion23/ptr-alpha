@@ -241,6 +241,7 @@ class SenateEFDSource:
         read_only: bool = False,
         db: Database | None = None,
         ingestion_generation: str | None = None,
+        today: date | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -255,6 +256,8 @@ class SenateEFDSource:
         self.ingestion_generation = ingestion_generation
         self.report_inventory: list[dict] = []
         self.last_refresh_summary: SenateRefreshSummary | None = None
+        # Sample validation time once at this ingress boundary.
+        self._today = today if today is not None else date.today()
 
     def close(self) -> None:
         if self._session is not None:
@@ -914,8 +917,8 @@ class SenateEFDSource:
         except ValueError:
             return d.replace(year=d.year - 1, day=28)
 
-    @staticmethod
     def _dates_are_valid(
+        self,
         transaction_date: pd.Timestamp | None,
         official_filing_date: pd.Timestamp | None,
         available_date: pd.Timestamp | None,
@@ -929,8 +932,10 @@ class SenateEFDSource:
         minimum = pd.Timestamp("1900-01-01")
         if any(value < minimum for value in required):
             return False
-        if as_of_date is not None and any(
-            value > pd.Timestamp(as_of_date + timedelta(days=1)) for value in required
+        validation_date = as_of_date if as_of_date is not None else self._today
+        if any(
+            value > pd.Timestamp(validation_date + timedelta(days=1))
+            for value in required
         ):
             return False
         if transaction_date > available_date:
@@ -1204,7 +1209,7 @@ class SenateEFDSource:
             raise SenateEFDError(f"Unsupported Senate ticker_origin: {origin.value}")
 
     def save_to_db(self, df: pd.DataFrame) -> int:
-        as_of_date = date.today()  # Sample once at this persistence ingress.
+        as_of_date = self._today
         persist_refresh = getattr(self.db, "persist_source_refresh", None)
         if not callable(persist_refresh):
             raise SenateEFDError(

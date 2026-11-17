@@ -35,6 +35,7 @@ from analyzer.ocr.common import (
     validate_transactions,
 )
 
+from analyzer.ocr.contracts import ExtractionLane
 from analyzer.ocr.paths import DATA_DIR
 from analyzer.ocr.normalization import (
     CACHE_ROW_COLUMNS, canonical_row_projection, normalize_rows,
@@ -66,6 +67,7 @@ REQUIRED_OCR_SCHEMA_COLUMNS = {
     "raw_asset_description",
     "ingestion_generation",
     "artifact_sha256",
+    "read_lane",
 }
 
 OCR_INSERT_COLUMNS = [
@@ -103,6 +105,7 @@ OCR_INSERT_COLUMNS = [
     "source_report_path",
     "member_key",
     "chamber_member_key",
+    "read_lane",
 ]
 
 
@@ -394,6 +397,7 @@ def get_ocr_work_items(
         expected_persistence, projection_errors = _normalize_ocr_rows(
             doc_id, cached.parsed.member, normalized, bound_metadata[0],
             artifact_sha256=cached.pdf_sha256, ingestion_generation=ingestion_generation,
+            read_lane=ExtractionLane.GEMINI.value,
         )
         expected_rows = [canonical_row_projection(row) for row in expected_persistence]
         matching_rows = [canonical_row_projection(dict(zip(CACHE_ROW_COLUMNS, row))) for row in matching_rows]
@@ -1847,6 +1851,7 @@ def _insert_transactions(
 
 def _normalize_ocr_rows(
     doc_id, member, transactions, filing_date, *, artifact_sha256, ingestion_generation,
+    read_lane,
 ) -> tuple[list[dict], list[str]]:
     """Build persistence rows without making acceptance or database decisions."""
     errors = []
@@ -1891,6 +1896,7 @@ def _normalize_ocr_rows(
                 "owner_code": tx.get("owner_code"),
                 "asset_description": tx["asset"][:500],
                 "source": "gemini_ocr",
+                "read_lane": read_lane,
                 **typed_instrument_fields(tx),
                 "expiry_date": tx.get("expiry_date"),
             }
@@ -1968,6 +1974,7 @@ def final_ocr_projection(work, normalized_rows) -> tuple[list[dict], list[dict],
         rows, errors = _normalize_ocr_rows(
             work.doc_id, work.member, [tx], work.filing_date,
             artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,
+            read_lane=work.lane.value,
         )
         if not errors:
             try:

@@ -40,9 +40,8 @@ def extraction_recipe(lane: ExtractionLane) -> str:
         paths.extend(sorted((root / "parsing").glob("*.py")))
         paths.append(root / "models.py")
         paths.append(root / "download.py")  # tolerant worker/watchdog policy is extraction code
-        options["skip_docling"] = os.environ.get("PTR_SKIP_DOCLING") == "1"
         versions = {}
-        for package in ("pdfplumber", "camelot-py", "pdf2image", "pytesseract", "docling"):
+        for package in ("pdfplumber", "camelot-py"):
             try:
                 versions[package] = version(package)
             except PackageNotFoundError:

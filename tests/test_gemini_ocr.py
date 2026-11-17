@@ -118,7 +118,7 @@ def _projection(doc_id, transactions, *, member="Jane Doe", filing="2024-01-20",
     typed, findings = normalize_rows(doc_id, member, transactions, filing, member, sha)
     assert not findings
     rows, errors = _normalize_ocr_rows(doc_id, member, typed, date.fromisoformat(filing),
-                                     artifact_sha256=sha, ingestion_generation="test-house-generation")
+                                     artifact_sha256=sha, ingestion_generation="test-house-generation", read_lane="gemini")
     assert not errors
     return rows
 
@@ -276,7 +276,7 @@ def test_verified_8220049_corrections_survive_raw_and_validated_projection(tmp_p
         assert findings == {}  # The lot is kept; its post-filing notification claim is cleared.
         projected, errors = _normalize_ocr_rows(
             '8220049', parsed.member, typed, date(2023, 11, 17),
-            artifact_sha256=sha, ingestion_generation='test-house-generation',
+            artifact_sha256=sha, ingestion_generation='test-house-generation', read_lane='gemini',
         )
         assert not errors
         rows = [(row['source_row_id'], row['transaction_type'], row['notification_date']) for row in projected]

@@ -222,14 +222,6 @@ def _stored_result_blocker(db: Database, doc_id: str, canonical_docs: set[str] |
                  db.conn.execute("""SELECT 1 FROM canonical_transactions
                     WHERE doc_id = ? AND source IN ('house_pdf', 'gemini_ocr') LIMIT 1""", [doc_id]).fetchone())
     if canonical:
-        # The first-generation reads carry no ingestion generation and no chamber;
-        # a fresh audited read may land additively beside them (they stay invisible
-        # to house queries). Any real generation-bound row keeps the refusal.
-        legacy_only = db.conn.execute("""SELECT COUNT(*) = COUNT(*) FILTER (
-                WHERE ingestion_generation IS NULL AND chamber IS NULL)
-            FROM canonical_transactions WHERE doc_id = ?""", [doc_id]).fetchone()[0]
-        if legacy_only:
-            return None
         return "document already has canonical rows; stored results never replace them"
     return None
 
@@ -390,9 +382,9 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
 
     if not gate["allowed"] or status not in {"candidate", "verified_empty"}:
         # Permanent only when no later decision on this task can differ: the
-        # worker found a broken binding, or the result lacks its binding proof.
+        # worker found a broken binding. Missing proof stays reviewable.
         permanent = result.outcome is ExtractionOutcome.BLOCKED or gate["reason"] in {
-            "extraction recipe changed", "artifact verification evidence missing"}
+            "extraction recipe changed"}
         return refuse("blocked" if permanent else "needs_review",
                       gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
     if work.lane != ExtractionLane.LOCAL:
@@ -552,7 +544,7 @@ def run_pipeline(
                                    lane=lane, extraction_recipe=recipe)
                     db.work.register(work, priority=priority)
 
-            def receive(path, retry_exhausted=False):
+            def receive(path, retry_exhausted=False, *, register_only=False):
                 result = load_result(path)
                 key = (result.work.archive_year, result.work.generation_id, result.work.doc_id)
                 if key not in scoped:
@@ -562,6 +554,8 @@ def run_pipeline(
                 if replay_only and key[2] not in replay_docs:
                     return
                 raw_receipt, predecessor = _register_receipt(db, result, Path(path))
+                if register_only:
+                    return
                 prior = predecessor["state"] if predecessor is not None else "extracted"
                 state = _ingest_registered(db, result, raw_receipt, predecessor, base, source,
                                            canonical_docs, retry_exhausted)
@@ -624,7 +618,12 @@ def run_pipeline(
                         "snapshot": publication}
             # Import durable responses before recovering leases or dispatching
             # replacements. A completed response must not trigger another bill.
-            for path in sorted((spool / "results").glob("*.json")):
+            stored_paths = sorted((spool / "results").glob("*.json"))
+            # Register the complete durable batch first: an empty reading must
+            # see conflicting row readings even if its content hash sorts first.
+            for path in stored_paths:
+                receive(path, register_only=True)
+            for path in stored_paths:
                 receive(path)
             # Receipts can reference a durable bundle outside the default spool.
             for receipt in db.work.pending_results(limit=2147483647):
@@ -907,14 +906,12 @@ def run_pipeline(
                     retrying = result.outcome == ExtractionOutcome.RETRY_WAIT
                     if retrying:
                         retry_attempts[binding(work)] = retry_attempts.get(binding(work), 0) + 1
-                        # Z.AI 1302 is a request-rate limit: the lane halves its
-                        # concurrency below instead of stopping.
-                        if code != "1302":
-                            lane_failures[work.lane] += 1
-                            if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
-                                unavailable.add(work.lane)
-                    else:
+                    if result.outcome in {ExtractionOutcome.CANDIDATE, ExtractionOutcome.VERIFIED_EMPTY}:
                         lane_failures[work.lane] = 0
+                    else:
+                        lane_failures[work.lane] += 1
+                        if lane_failures[work.lane] >= MAX_RETRY_ATTEMPTS_PER_RUN:
+                            unavailable.add(work.lane)
                     receive(path, retrying and retry_attempts[binding(work)] >= MAX_RETRY_ATTEMPTS_PER_RUN)
                     if work.lane == ExtractionLane.GLM and code == "1308":
                         quota_exhausted.add(work.lane)

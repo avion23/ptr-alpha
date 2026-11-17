@@ -134,10 +134,17 @@ def _model_pages(work, parsed):
 class _Failed(Exception):
     """A classified attempt failure raised inside ``extract_document``."""
 
-    def __init__(self, kind: FailureKind, message: str, raw: str | None = None):
+    def __init__(
+        self,
+        kind: FailureKind,
+        message: str,
+        raw: str | None = None,
+        origin: str | None = None,
+    ):
         super().__init__(message)
         self.kind = kind
         self.raw = raw  # transcript received before the failure, if any
+        self.origin = origin
 
 
 def _read_failure(kind) -> FailureKind:
@@ -170,7 +177,11 @@ def _extract(work: WorkEnvelope, spool_dir: str, evidence: dict) -> tuple[list[d
         evidence["artifact_verified"] = True
         match work.lane:
             case ExtractionLane.LOCAL:
-                from analyzer.download import engine_error_detail, tolerant_parse_pdf_worker
+                from analyzer.download import (
+                    engine_error_detail,
+                    parse_failure_origin,
+                    tolerant_parse_pdf_worker,
+                )
                 from analyzer.parsing.cascade import parse_pdf_worker
 
                 source = subprocess.run(
@@ -180,10 +191,15 @@ def _extract(work: WorkEnvelope, spool_dir: str, evidence: dict) -> tuple[list[d
                 evidence["text_source"] = {"stdout": source.stdout, "stderr": source.stderr, "returncode": source.returncode}
                 _, rows, engines = tolerant_parse_pdf_worker(snapshot.path, parse_worker=parse_pdf_worker)
                 # Preserve the exact parser row objects (including raw extras).
-                evidence["engines"] = engines
+                # A str subclass's origin is in-memory metadata, not JSON evidence.
+                evidence["engines"] = [str(entry) for entry in engines]
                 failure = engine_error_detail(engines)
                 if failure is not None:
-                    raise _Failed(FailureKind.PARSE_ERROR, failure)
+                    raise _Failed(
+                        FailureKind.PARSE_ERROR,
+                        failure,
+                        origin=parse_failure_origin(engines),
+                    )
                 if not rows:
                     raise _Failed(FailureKind.PARSE_ERROR, "local parser found no rows")
                 evidence["page_outcomes"] = _pages(work, "local_parser_coverage_unattributed")
@@ -262,10 +278,19 @@ def extract_document(work: WorkEnvelope, spool_dir: str) -> str:
         else:
             kind = FailureKind.UNEXPECTED
             detail = f"{kind.value}: {type(exc).__name__}; see result evidence"
-        evidence["failure"] = {"type": type(exc).__name__, "message": str(exc)}
+        evidence["failure"] = {
+            "type": getattr(exc, "origin", None) or type(exc).__name__,
+            "message": str(exc),
+        }
         evidence["failure_kind"] = kind.value
         outcome = failure_outcome(kind)
         retry_after = RETRY_SECONDS if outcome is ExtractionOutcome.RETRY_WAIT else None
+    if raw is None:
+        # A failed local read still binds its artifact's text, under the same
+        # non-blank guard as the success path; an image-only PDF has none.
+        stdout = (evidence.get("text_source") or {}).get("stdout")
+        if isinstance(stdout, str) and stdout.strip("\f\n\r\t "):
+            raw = stdout
     if raw is None and evidence["provider_responses"]:
         raw = evidence["provider_responses"][-1]
     try:

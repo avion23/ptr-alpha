@@ -25,6 +25,11 @@ def parse_run_source(parser_version: str | None, engines_attempted: str | None) 
     column and never re-derives it.
     """
     parser = (parser_version or "").lower()
+    # A manual transcript is a vision transcription regardless of which model
+    # the operator read with ("bound-extraction-v1:manual:<model>:<hash>"):
+    # the recipe prefix is explicit, so model-name substrings must not run.
+    if "bound-extraction-v1:manual:" in parser or parser.startswith("manual"):
+        return ParseSource.GEMINI_OCR
     engines = (engines_attempted or "").lower()
     if any(marker in parser for marker in _VISION_PARSER_MARKERS) or engines.startswith(
         _VISION_ENGINE_PREFIXES

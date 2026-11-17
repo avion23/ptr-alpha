@@ -13,37 +13,38 @@ def terminal_run_exists(artifact: str, acceptance_filter: str = "") -> str:
     """SQL predicate: the artifact has a terminal parse run that matches its rows.
 
     ``artifact`` is the alias of a ``house_pdf_artifacts`` row. A run is
-    terminal when it is ``no_txs`` with no rows, ``invalid`` with no rows of any
-    source, or ``success`` with exactly its own source's stored row count.
+    terminal when it is ``no_txs`` with no stored row of its source, ``invalid``
+    with no rows of any source, or ``success`` with at least one stored row of
+    its source. The rule reads the rows themselves, never the run's stored
+    ``transaction_count``: that number is a write-time receipt, and a repair
+    that removed rows without re-counting used to hide the whole filing.
     """
     def rowset(row: str) -> str:
         return f"""{row}.doc_id = {artifact}.doc_id
                   AND {row}.artifact_sha256 = {artifact}.artifact_sha256
                   AND {row}.ingestion_generation = {artifact}.generation_id"""
 
+    own_rows = f"""EXISTS (
+                      SELECT 1
+                      FROM transactions tx_own
+                      WHERE {rowset("tx_own")}
+                        AND tx_own.source = parse_run.source
+                  )"""
     return f"""EXISTS (
                 SELECT 1
                 FROM pdf_parse_runs parse_run
                 WHERE {rowset("parse_run")}
                   AND parse_run.status IN ('success', 'no_txs', 'invalid')
                   {acceptance_filter}
-                  AND COALESCE(parse_run.transaction_count, 0) = (
-                      SELECT COUNT(*)
-                      FROM transactions tx_count
-                      WHERE {rowset("tx_count")}
-                        AND tx_count.source = parse_run.source
-                  )
                   AND (
-                      (parse_run.status = 'no_txs'
-                       AND COALESCE(parse_run.transaction_count, 0) = 0)
+                      (parse_run.status = 'no_txs' AND NOT {own_rows})
                       OR (parse_run.status = 'invalid'
                           AND NOT EXISTS (
                               SELECT 1
                               FROM transactions tx_any
                               WHERE {rowset("tx_any")}
                           ))
-                      OR (parse_run.status = 'success'
-                          AND COALESCE(parse_run.transaction_count, 0) > 0)
+                      OR (parse_run.status = 'success' AND {own_rows})
                   )
             )"""
 
@@ -125,11 +126,18 @@ def create_canonical_view(
                 FROM legacy_original_rows GROUP BY ALL), """
         watermark = (f"COALESCE(parse_run.rowset_created_at, {legacy_watermark})"
                      if "rowset_created_at" in run_columns else legacy_watermark)
-        tx_versions = (" UNION ALL SELECT * EXCLUDE (retired_at) FROM transaction_versions "
+        tx_versions = (" UNION ALL SELECT * FROM transaction_versions "
                        f"WHERE retired_at >= {boundary}" if "transaction_versions" in tables else "")
         run_versions = (" UNION ALL SELECT * EXCLUDE (retired_at) FROM parse_run_versions "
                         f"WHERE retired_at >= {boundary}" if "parse_run_versions" in tables else "")
-        prefix = (f"asof_transactions AS (SELECT * FROM (SELECT * FROM transactions {tx_versions}) versions WHERE created_at < {boundary}), "
+        # A row version is valid over [created_at, retired_at). Of the versions
+        # of one id that qualify, the earliest retired is the one valid at the
+        # boundary: an in-place repair that archived the old version without
+        # re-stamping created_at must not show both.
+        prefix = ("asof_transactions AS (SELECT * EXCLUDE (retired_at) FROM ("
+                  f"SELECT *, TIMESTAMPTZ 'infinity' AS retired_at FROM transactions {tx_versions}) versions "
+                  f"WHERE created_at < {boundary} "
+                  "QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY retired_at) = 1), "
                   f"asof_parse_runs AS (SELECT * FROM pdf_parse_runs {run_versions}), {legacy_rowsets}")
         if "house_generation_versions" in tables:
             prefix += f"""asof_generations AS (
@@ -212,9 +220,8 @@ def create_canonical_view(
                     -- one source's parse run does not bless every House/OCR
                     -- row for that artifact. Each admitted row must belong
                     -- to an accepted (source, artifact, generation,
-                    -- parse_run) rowset identity: an accepted parse run of
-                    -- the row's own source family whose transaction_count
-                    -- matches exactly the family's live rowset; each row is
+                    -- parse_run) rowset identity: a successful parse run of
+                    -- the row's own source family; each row is
                     -- then judged on its own dates. Rows from unaccepted or superseded
                     -- runs stay in transactions/transaction_versions and
                     -- the parse-run records (audit surfaces) but are never
@@ -230,16 +237,6 @@ def create_canonical_view(
                               IS NOT DISTINCT FROM t.artifact_sha256
                           AND parse_run.status = 'success'
                           AND t.source = parse_run.source
-                          AND COALESCE(parse_run.transaction_count, 0) = (
-                                SELECT COUNT(*)
-                                FROM transactions tx_count
-                                WHERE tx_count.doc_id = t.doc_id
-                                  AND tx_count.artifact_sha256
-                                      IS NOT DISTINCT FROM t.artifact_sha256
-                                  AND tx_count.ingestion_generation
-                                      = t.ingestion_generation
-                                  AND tx_count.source = t.source
-                          )
                     )
                     -- Row admission is per row: a sibling with an impossible
                     -- date never hides this row (owner rule, per-row admission).
@@ -309,12 +306,6 @@ def create_canonical_view(
                             AND parse_run.artifact_sha256 = t.artifact_sha256
                             AND parse_run.status = 'success'
                             AND t.source = parse_run.source
-                            AND parse_run.transaction_count = (
-                                SELECT COUNT(*) FROM asof_transactions tx_count
-                                WHERE tx_count.doc_id = t.doc_id
-                                  AND tx_count.ingestion_generation = t.ingestion_generation
-                                  AND tx_count.artifact_sha256 = t.artifact_sha256
-                                  AND tx_count.source = t.source)
                             AND {watermark} >= t.created_at
                             AND parse_run.parsed_at < {boundary}
                             AND NOT EXISTS (

@@ -1,7 +1,7 @@
 """Regression tests for finding 2 of the 2026-10-18 OCR pipeline review.
 
 Canonical admission must be bound to the ACCEPTED parse run's rowset:
-exactly the rows of an accepted (source, artifact, ingestion_generation,
+the stored rows of an accepted (source, artifact, ingestion_generation,
 parse_run) identity. An unaccepted OCR run's rows for an accepted artifact
 must never enter canonical_transactions -- live or as-of -- regardless of
 their engines_attempted family, while a legitimately accepted dual run
@@ -207,58 +207,39 @@ def test_unaccepted_ocr_rows_never_enter_canonical(
         db.close()
 
 
-def test_unaccepted_ocr_run_with_count_mismatch_excluded(tmp_path):
-    """Even a *successful* OCR run does not admit its rows unless its counted
-    rowset matches the live family rowset: the artifact acceptance rule is
-    applied per source family, not per artifact."""
+def test_removing_one_row_of_an_accepted_rowset_hides_only_that_row(tmp_path):
+    """A repair that removes a row without re-counting the parse run must not
+    hide the filing's other rows (2026-11-17: 13,090 canonical rows vanished
+    that way). Admission reads the stored rows, not the run's stored count."""
     db = Database(tmp_path / "db.duckdb")
     try:
         seed_accepted_deterministic(db)
-        insert_rogue_ocr_row(db, ticker="MSFT")
-        db.upsert_transactions(
-            pd.DataFrame(
-                [
-                    {
-                        "doc_id": "20034202",
-                        "member": "Jane Doe",
-                        "ticker": "GOOG",
-                        "transaction_date": date(2026, 3, 6),
-                        "disclosure_date": date(2026, 3, 18),
-                        "transaction_type": "Sale",
-                        "source_record_id": "20034202",
-                        "source_row_id": "ocr-row-2",
-                        "chamber": "house",
-                        "official_filing_date": date(2026, 3, 18),
-                        "ingestion_generation": "g1",
-                        "artifact_sha256": "sha",
-                    }
-                ]
-            ),
-            source="gemini_ocr",
-        )
-        db.conn.execute(
-            "UPDATE transactions SET created_at = '2026-08-02' "
-            "WHERE source = 'gemini_ocr' AND source_row_id = 'ocr-row-2'"
-        )
-        # The run claims one row; two OCR rows are persisted. Not acceptable.
-        db.parse_runs.upsert(
-            doc_id="20034202",
-            year=2026,
-            parser_version="gemini-v1",
-            status="success",
-            engines_attempted="gemini/v1",
-            raw_row_count=1,
-            transaction_count=1,
-            artifact_sha256="sha",
-            ingestion_generation="g1",
-        )
-        db.conn.execute(
-            "UPDATE pdf_parse_runs SET parsed_at = '2026-08-05' "
-            "WHERE parser_version = 'gemini-v1'"
-        )
-        assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+        insert_gemini_interpretation(db, row_count=3)
+        assert sorted(db.get_transactions(2026).ticker) == ["G1", "G2", "G3"]
+        db.conn.execute("DELETE FROM transactions WHERE ticker = 'G2'")
+        assert db.conn.execute(
+            "SELECT transaction_count FROM pdf_parse_runs WHERE parser_version = 'gemini-v1'"
+        ).fetchone()[0] == 3
+        assert sorted(db.get_transactions(2026).ticker) == ["G1", "G3"]
         with db.canonical_as_of(date(2026, 10, 15)):
-            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+            assert sorted(db.get_transactions(2026).ticker) == ["G1", "G3"]
+        assert db.get_unresolved_house_doc_ids(2026, "g1") == []
+    finally:
+        db.close()
+
+
+def test_success_run_without_rows_of_its_source_does_not_resolve_the_filing(tmp_path):
+    """A success run whose rows are all gone is not terminal: the filing is
+    unresolved again and the other source's accepted rows stay canonical."""
+    db = Database(tmp_path / "db.duckdb")
+    try:
+        seed_accepted_deterministic(db)
+        insert_gemini_interpretation(db, row_count=2)
+        db.conn.execute("DELETE FROM transactions WHERE source = 'gemini_ocr'")
+        assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+        db.conn.execute("DELETE FROM transactions")
+        assert db.get_transactions(2026).empty
+        assert db.get_unresolved_house_doc_ids(2026, "g1") == ["20034202"]
     finally:
         db.close()
 
@@ -646,5 +627,24 @@ def test_asof_house_run_cannot_authorize_same_count_replacement(tmp_path):
             assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
         with db.canonical_as_of(date(2026, 8, 6)):
             assert db.get_transactions(2026).empty
+    finally:
+        db.close()
+
+
+def test_asof_shows_one_version_of_a_row_repaired_in_place(tmp_path):
+    """A repair that archived the old version but did not re-stamp created_at
+    leaves two qualifying versions of one id; as-of shows the one valid then."""
+    db = Database(tmp_path / "db.duckdb")
+    try:
+        seed_accepted_deterministic(db)
+        db.conn.execute(
+            "INSERT INTO transaction_versions "
+            "SELECT *, TIMESTAMPTZ '2026-09-10 00:00:00+00' FROM transactions"
+        )
+        db.conn.execute("UPDATE transactions SET ticker = 'XOM'")
+        with db.canonical_as_of(date(2026, 9, 1)):
+            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+        with db.canonical_as_of(date(2026, 9, 20)):
+            assert db.get_transactions(2026).ticker.tolist() == ["XOM"]
     finally:
         db.close()

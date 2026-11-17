@@ -61,7 +61,7 @@ EXEMPT = {
     "src/analyzer/persistence/database.py:Database.get_transactions": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_by_date_range": 1,  # Caller-owned repository forwarding.
     "src/analyzer/persistence/database.py:Database.get_transactions_for_doc": 1,  # Current document inspection.
-    "src/analyzer/persistence/canonical_view.py:terminal_run_exists": 1,  # Shared acceptance predicate of the view and the readiness check.
+    "src/analyzer/persistence/canonical_view.py:terminal_run_exists": 2,  # Shared acceptance predicate of the view and the readiness check.
     "src/analyzer/persistence/ticker_overlay_repository.py:TickerOverlayRepository.apply_ticker_fills": 2,  # Caller-owned scope: Database.apply_ticker_fills binds the date.
     "src/analyzer/persistence/database.py:Database.mark_house_generation_parse_complete": 2,  # Ingestion reconciliation.
     "src/analyzer/persistence/database.py:Database.promote_house_archive": 3,  # Current generation promotion.

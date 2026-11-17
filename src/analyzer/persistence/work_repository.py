@@ -51,7 +51,7 @@ class WorkRepository:
         """
         self.conn.execute("""UPDATE extraction_work SET status = 'pending', lease_until = NULL,
             retry_at = NULL, detail = NULL, updated_at = CURRENT_TIMESTAMP
-            WHERE task_id = ? AND (status IN ('needs_review', 'failed')
+            WHERE task_id = ? AND (status IN ('needs_review', 'failed', 'retry_wait')
                 OR (status = 'blocked' AND detail = 'extraction recipe changed'))""", [task_id])
 
     def register_blocked(self, task_id: str, detail: str, *, scope: dict, priority=0):

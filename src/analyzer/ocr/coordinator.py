@@ -320,12 +320,16 @@ def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
 
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
                        data_dir: Path, source, canonical_docs: set[str] | None = None,
-                       retry_exhausted: bool = False, replaying: bool = False) -> str:
+                       retry_exhausted: bool = False, replaying: bool = False,
+                       replace: bool = False) -> str:
     """Ingest the registered delivery: validated rows are admitted, without document review.
 
     ``retry_exhausted`` ends a retry_wait result as requeueable needs_review:
     the document used its retry attempts of this run.
     ``replaying`` protects even legacy canonical rows from stored deliveries.
+    ``replace`` is set only by ``ocr.reread``: the fresh read's admitted rows replace the
+    filing's canonical rows (the old ones are archived), where otherwise a stored
+    result never changes a document that has canonical rows.
     """
     from analyzer.ocr.ingestion import (
         final_ocr_projection, glm_staging_record_path, insert_transactions_outcome,
@@ -413,7 +417,7 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             "extraction recipe changed", "artifact verification evidence missing"}
         return refuse("blocked" if permanent else "needs_review",
                       gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
-    if work.lane != ExtractionLane.LOCAL:
+    if work.lane != ExtractionLane.LOCAL and not replace:
         blocked = _stored_result_blocker(db, work.doc_id, canonical_docs, allow_legacy=not replaying)
         if blocked:
             return refuse("needs_review", blocked)

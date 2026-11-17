@@ -80,6 +80,9 @@ No markdown, no tables, no explanations."""
 PROMPT_SHA256 = hashlib.sha256(PROMPT.encode()).hexdigest()
 
 
+_QUOTE_BARE_UNKNOWN = re.compile(r"([:\[,]\s*)unknown(?=\s*[,}\]])")
+
+
 class GeminiOutputError(ValueError):
     """The model response does not conform to the extraction schema."""
 
@@ -349,15 +352,20 @@ def parse_gemini_output(
                 raise GeminiOutputError(f"line {line_number}: transaction before PAGE")
             from analyzer.ocr.contracts import _json_value
             try:
-                row = json.loads(line[4:].strip())
+                try:
+                    row = json.loads(line[4:].strip())
+                except ValueError:
+                    # The prompt says "use unknown"; the model sometimes writes it unquoted
+                    # (measured: 9111826). Quote that bare token, nothing else.
+                    row = json.loads(_QUOTE_BARE_UNKNOWN.sub(r'\1"unknown"', line[4:].strip()))
                 _json_value(row)
             except ValueError as exc:
                 raise GeminiOutputError(f"line {line_number}: invalid ROW JSON") from exc
-            required = {"asset", "type", "date", "notif_date", "amount_raw", "account", "instrument_type", "raw_cells"}
+            required = {"asset", "type", "date", "notif_date", "amount_raw", "account", "instrument_type"}
             if not isinstance(row, dict) or not required <= row.keys():
                 raise GeminiOutputError(f"line {line_number}: incomplete ROW")
             row.setdefault("owner", None)
-            cells = row["raw_cells"]
+            cells = row.get("raw_cells", {})  # absent in the lean transport
             if isinstance(cells, list):
                 if schema_version != 4 or raw_cell_columns is None:
                     raise GeminiOutputError(f"line {line_number}: raw_cells array requires COLUMNS")
@@ -373,6 +381,7 @@ def parse_gemini_output(
             elif not isinstance(cells, dict):
                 raise GeminiOutputError(f"line {line_number}: incomplete ROW")
             if _is_example(str(row["asset"])):
+                page_has_rows.add(current_page)  # the page was read: its only row was a placeholder
                 continue
             row["page_number"] = current_page
             transactions.append(row)

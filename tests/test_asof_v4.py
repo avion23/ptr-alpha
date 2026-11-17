@@ -1,5 +1,4 @@
 from datetime import date
-import json
 
 import pandas as pd
 import pytest

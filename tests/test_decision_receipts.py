@@ -88,7 +88,7 @@ def test_zero_progress_ledger_write_raises(tmp_path, monkeypatch):
     import analyzer.decision_receipts as receipts
 
     monkeypatch.setattr(receipts.os, "write", lambda fd, buffer: 0)
-    with pytest.raises(OSError, match="no progress"):
+    with pytest.raises(LedgerError, match="wrote no bytes"):
         record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
 
 

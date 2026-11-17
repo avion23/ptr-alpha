@@ -104,9 +104,8 @@ def endpoint_closes(
         eligible["_generation_basis"] = None
 
     # Hash join on the consulted pairs instead of a per-row Python scan.
-    ticker_codes, unique_tickers = pd.factorize(eligible["ticker"], sort=False)
-    ticker_keys = np.array(
-        [str(ticker).strip().upper() for ticker in unique_tickers], dtype=object
+    ticker_codes, ticker_keys = pd.factorize(
+        eligible["ticker"].astype(str).str.strip().str.upper(), sort=False
     )
     code_of = {ticker: code for code, ticker in enumerate(ticker_keys)}
     day_ints = (

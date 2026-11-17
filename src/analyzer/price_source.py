@@ -523,7 +523,10 @@ def _generation_break(
     dates = frame.index
     close = frame["close"].to_numpy(dtype="float64")
     factors = frame["adjustment_factor"].to_numpy(dtype="float64")
-    raw = close / factors
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        raw = close / factors
+    if not np.isfinite(raw).all() or (raw <= 0).any():
+        return f"{generation}: invalid reconstructed raw closes", 0.0
     in_range = actions.loc[
         actions["ex_date"].between(dates[0], dates[-1], inclusive="both")
     ].sort_values("ex_date")
@@ -551,13 +554,16 @@ def _generation_break(
     # date compare factor[d]/factor[prev] with 1/(1-D/raw_prev); on any other
     # date the factor must not move.
     max_dividend_error = 0.0
-    factor_changes = factors[1:] / factors[:-1]
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        factor_changes = factors[1:] / factors[:-1]
+    if not np.isfinite(factor_changes).all() or (factor_changes <= 0).any():
+        return f"{generation}: invalid adjustment-factor transitions", 0.0
     for offset, observed_factor_change in enumerate(factor_changes):
         transition = offset + 1
         local_error = abs(
             float(observed_factor_change / expected_dividend_step[transition]) - 1.0
         )
-        if local_error > _PRICE_CERTIFICATION_REL_TOL:
+        if not math.isfinite(local_error) or local_error > _PRICE_CERTIFICATION_REL_TOL:
             return (
                 f"{generation}: unexplained adjustment-factor step on "
                 f"{dates[transition].date()}",
@@ -610,8 +616,17 @@ def certify_adjusted_price_generations(
     actions = dividends.copy()
     if not {"ex_date", "cash_amount"}.issubset(actions.columns):
         return refuse("dividend evidence is missing ex_date/cash_amount")
-    actions["ex_date"] = pd.to_datetime(actions["ex_date"], errors="coerce").dt.normalize()
+    actions["ex_date"] = (
+        pd.to_datetime(actions["ex_date"], errors="coerce")
+        .dt.tz_localize(None).dt.normalize()
+    )
     actions["cash_amount"] = pd.to_numeric(actions["cash_amount"], errors="coerce")
+    if (
+        actions["ex_date"].isna().any()
+        or not np.isfinite(actions["cash_amount"].to_numpy(dtype="float64")).all()
+        or actions["cash_amount"].le(0).any()
+    ):
+        return refuse("dividend evidence contains invalid dates or amounts")
     if actions["ex_date"].duplicated().any():
         return refuse("dividend evidence has duplicate ex-dates")
 
@@ -626,12 +641,18 @@ def certify_adjusted_price_generations(
             )
             continue
         frame = source[["date", "close", "adjustment_factor"]].copy()
-        frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.normalize()
+        frame["date"] = (
+            pd.to_datetime(frame["date"], errors="coerce")
+            .dt.tz_localize(None).dt.normalize()
+        )
         frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
         frame["adjustment_factor"] = pd.to_numeric(
             frame["adjustment_factor"], errors="coerce"
         )
-        frame = frame.dropna(subset=["date"]).set_index("date").sort_index()
+        if frame["date"].isna().any():
+            invalid[generation] = f"{generation}: invalid session dates"
+            continue
+        frame = frame.set_index("date").sort_index()
         if (
             frame.empty
             or frame.index.has_duplicates
@@ -824,7 +845,17 @@ class GenerationMerge:
 
 def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
     values = frame[["close", "adjustment_factor"]].to_numpy(dtype="float64")
-    return bool(len(values) and np.isfinite(values).all() and (values > 0).all())
+    return bool(
+        len(values)
+        and isinstance(frame.index, pd.DatetimeIndex)
+        and frame.index.tz is None
+        and not frame.index.hasnans
+        and not frame.index.has_duplicates
+        and frame.index.is_monotonic_increasing
+        and frame.index.equals(frame.index.normalize())
+        and np.isfinite(values).all()
+        and (values > 0).all()
+    )
 
 
 def merge_generation(
@@ -840,6 +871,11 @@ def merge_generation(
     rewritten, and a comparable served generation is never demoted: a fetch
     that does not verify against it is kept as the alternate generation.
     """
+    if not _valid_adjusted_frame(incoming):
+        raise ValueError(
+            "incoming generation must have unique ordered session dates "
+            "and finite positive values"
+        )
     incoming_entry = (
         ticker, incoming_generation, incoming["close"],
         incoming["adjustment_factor"], PRICE_BASIS,
@@ -889,7 +925,18 @@ def merge_generation(
             MergeAction.UNCHANGED, incoming["close"].iloc[0:0], (), None, agreement, None
         )
     # One constant puts the fetch on the served level; returns are unchanged.
-    scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
+    if not _valid_adjusted_frame(scaled):
+        reason = "served generation remains comparable; incoming scale produces invalid values"
+        return GenerationMerge(
+            MergeAction.REJECTED,
+            incoming["close"].iloc[0:0],
+            (incoming_entry,),
+            (ticker, served.generation, served.comparability, incoming_generation, reason),
+            agreement,
+            reason,
+        )
     merged = pd.concat([served.frame[["close", "adjustment_factor"]], scaled]).sort_index()
     generation = _generation_id(
         ticker, merged["close"], merged["adjustment_factor"], PRICE_BASIS

@@ -212,17 +212,11 @@ def test_validation_accepts_spouse_dc_over_1m_column_k():
     assert rejections == {}
 
 
-def test_validation_nulls_future_notification_without_filing_bound(monkeypatch):
-    class FixedDate(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 10, 15)
-
-    monkeypatch.setattr(gemini_ocr_common, "date", FixedDate)
+def test_validation_nulls_future_notification_without_filing_bound():
     tx = _tx(date="10/01/26")
     tx["notif_date"] = "10/16/26"
     valid, rejections = gemini_ocr_common.validate_transactions(
-        "future", "Jane Doe", [tx], None, "Jane Doe"
+        "future", "Jane Doe", [tx], None, "Jane Doe", as_of_date=date(2026, 10, 15)
     )
     assert rejections == {}
     assert len(valid) == 1

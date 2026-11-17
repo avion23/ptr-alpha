@@ -800,11 +800,13 @@ def member_reading_disagrees(member, expected_member) -> bool:
 
 
 def validate_transactions(doc_id, member, transactions, filing_date, expected_member, *, as_of_date=None):
-    """Validate OCR rows and return ``(valid_transactions, rejection_counts)``."""
+    """Validate rows using the supplied cutoff, or their filing date; never the clock."""
     del doc_id
     rejections = defaultdict(int)
     raw_count = len(transactions)
     filing = _strict_date(filing_date)
+    if filing is None and as_of_date is None:
+        raise ValueError("as_of_date is required without a valid filing_date")
     if not str(member or "").strip() and not str(expected_member or "").strip():
         return [], {"invalid_member": raw_count or 1}
 
@@ -869,7 +871,7 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         # notification date, so keep the row, not the impossible claim. Clear
         # aliases too so revalidation is idempotent.
         if notification_date is not None and (
-            notification_date > (as_of_date if as_of_date is not None else date.today())
+            (as_of_date is not None and notification_date > as_of_date)
             or (filing is not None and notification_date > filing)
             or notification_date < parsed_date
         ):

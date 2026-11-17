@@ -134,6 +134,13 @@ class Database:
                 os.fsync(snapshot.fileno())
             temporary.chmod(0o444)
             os.replace(temporary, target)
+            # Persist the snapshot and its directory before announcing either.
+            for parent in (directory, directory.parent):
+                descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
         finally:
             temporary.unlink(missing_ok=True)
             try:
@@ -143,6 +150,8 @@ class Database:
                                    self._parse_runs, self._source_reports,
                                    self._ticker_overlay, self._work):
                     repository.conn = self.conn
+                if self._canonical_as_of is not None:
+                    create_canonical_view(self.conn, self._canonical_as_of, temporary=True)
             except Exception:
                 self.close()
                 raise
@@ -155,12 +164,11 @@ class Database:
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(pending, pointer)
-            for parent in (directory, pointer.parent):
-                descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+            descriptor = os.open(pointer.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         finally:
             pending.unlink(missing_ok=True)
         return state

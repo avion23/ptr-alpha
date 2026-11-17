@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Remove price rows nothing reads, then publish one snapshot.
+
+1. Drops the retired ``prices`` table (the generation tables are the price store).
+2. Deletes the stored values of generations that only repeat their ticker's
+   served generation row for row; served and alternate generations are kept.
+
+Run explicitly while no other writer is active; never from cron or on database
+open. Idempotent: a second run removes nothing and publishes nothing.
+Rehearse on a reflink copy first (``cp --reflink=always``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    for _entry in (str(REPO_ROOT), str(REPO_ROOT / "src")):
+        if _entry not in sys.path:
+            sys.path.insert(0, _entry)
+
+from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import (
+    drop_legacy_prices_table,
+    drop_price_generations_repeating_served,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--no-publish", action="store_true",
+                        help="leave publication to the caller (rehearsal on a copy)")
+    args = parser.parse_args(argv)
+    db = Database(args.database, read_only=False)
+    try:
+        legacy_rows = drop_legacy_prices_table(db.conn)
+        generations, value_rows = drop_price_generations_repeating_served(db.conn)
+        print(f"legacy prices table: {'absent' if legacy_rows is None else f'dropped ({legacy_rows} rows)'}")
+        print(f"generations repeating the served one: {generations} removed ({value_rows} value rows)")
+        if legacy_rows is None and not generations:
+            return 0
+        db.conn.execute("CHECKPOINT")
+        if not args.no_publish:
+            print(f"published snapshot {db.publish_snapshot()['version']}")
+    finally:
+        db.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

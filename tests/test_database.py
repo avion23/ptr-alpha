@@ -2899,3 +2899,114 @@ class TestSourceReports(DatabaseTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _promote(db, generation, docs, promoted_at):
+    """Promote a 2026 generation whose scope is ``docs`` ({doc_id: artifact sha})."""
+    db.promote_house_archive(
+        archive_year=2026,
+        metadata_df=pd.DataFrame([{
+            "doc_id": doc, "first_name": "Jane", "last_name": "Doe",
+            "filing_date": pd.Timestamp("2026-03-18"), "filing_type": "P",
+            "fetched_at": pd.Timestamp("2026-03-19"),
+        } for doc in docs]),
+        generation_id=generation, metadata_sha256=f"meta-{generation}",
+        metadata_http_status=200, metadata_etag=None, metadata_last_modified=None,
+        artifacts=[{"doc_id": doc, "artifact_sha256": sha} for doc, sha in docs.items()],
+        quarantined_artifacts=[],
+    )
+    db.conn.execute(
+        "UPDATE house_archive_generations SET promoted_at = ? WHERE generation_id = ?",
+        [promoted_at, generation],
+    )
+
+
+def _read(db, doc, generation, tickers, *, status="success"):
+    """Store one vision read of ``doc`` under ``generation`` the way ingestion does."""
+    rows = pd.DataFrame([{
+        "doc_id": doc, "member": "Jane Doe", "ticker": ticker,
+        "transaction_date": date(2026, 3, 6), "disclosure_date": date(2026, 3, 18),
+        "transaction_type": "Purchase", "chamber": "house", "source_record_id": doc,
+        "source_row_id": f"row-{index}", "official_filing_date": date(2026, 3, 18),
+        "ingestion_generation": generation, "artifact_sha256": f"sha-{doc}",
+    } for index, ticker in enumerate(tickers)])
+    db.replace_transactions_for_docs(
+        rows, source="gemini_ocr", attempted_doc_ids=[doc],
+        replacement_doc_ids=[doc] if status in ("success", "no_txs") else [],
+        ingestion_generation=generation,
+        parse_runs=[{
+            "doc_id": doc, "year": 2026, "parser_version": "v1-glm53-vision",
+            "status": status, "engines_attempted": "visionb", "raw_row_count": len(tickers),
+            "transaction_count": len(tickers), "artifact_sha256": f"sha-{doc}",
+            "ingestion_generation": generation,
+        }],
+    )
+
+
+def test_promotion_carries_each_filing_from_the_generation_holding_its_rows(tmp_path):
+    """Contract: a new generation binds every unchanged filing's stored rows.
+
+    The source is the latest earlier generation that holds the filing's rows,
+    complete or not, and a success run is copied only with its rows. Before,
+    promotion copied from the last *complete* generation: rows re-read under a
+    later incomplete generation stayed behind while the stale success run was
+    copied without rows (2026-11-17: 70 filings, 6,084 rows).
+    """
+    docs = {"reread": "sha-reread", "empty": "sha-empty", "failed": "sha-failed"}
+    db = Database(tmp_path / "db.duckdb")
+    try:
+        _promote(db, "g1", docs, "2026-10-17")
+        _read(db, "reread", "g1", ["OLD"])
+        _read(db, "empty", "g1", [], status="no_txs")
+        _read(db, "failed", "g1", [], status="error")
+        # The last generation ever marked complete, as in production.
+        db.conn.execute(
+            "UPDATE house_archive_generations SET parse_status = 'complete' "
+            "WHERE generation_id = 'g1'"
+        )
+        _promote(db, "g2", docs, "2026-10-23")
+        # The re-read replaces the filing's rows everywhere and stores them under g2.
+        _read(db, "reread", "g2", ["NEW1", None])
+        db.conn.execute(
+            """INSERT INTO ticker_overlay (transaction_id, doc_id, source, chamber,
+                   source_record_id, source_row_id, ingestion_generation, artifact_sha256,
+                   transaction_date, asset_description, raw_asset_description,
+                   instrument_type, ticker, resolver_provenance, resolution_reason,
+                   resolution_support, applied_at)
+               SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
+                      ingestion_generation, artifact_sha256, transaction_date,
+                      asset_description, raw_asset_description, instrument_type,
+                      'NEW2', '{}', 'test', 1, TIMESTAMP '2026-10-25'
+               FROM transactions WHERE ticker IS NULL"""
+        )
+
+        _promote(db, "g3", docs, "2026-11-03")
+
+        assert db.conn.execute(
+            "SELECT ticker FROM transactions WHERE ingestion_generation = 'g3' "
+            "ORDER BY 1 NULLS LAST"
+        ).fetchall() == [("NEW1",), (None,)]
+        assert db.conn.execute(
+            "SELECT doc_id, status, transaction_count FROM pdf_parse_runs "
+            "WHERE ingestion_generation = 'g3' ORDER BY 1"
+        ).fetchall() == [("empty", "no_txs", 0), ("reread", "success", 2)]
+        # No success run in the new generation lacks rows of its source.
+        assert db.conn.execute(
+            """SELECT COUNT(*) FROM pdf_parse_runs p
+               WHERE p.ingestion_generation = 'g3' AND p.status = 'success'
+                 AND NOT EXISTS (SELECT 1 FROM transactions t
+                     WHERE t.doc_id = p.doc_id AND t.source = p.source
+                       AND t.ingestion_generation = p.ingestion_generation
+                       AND t.artifact_sha256 = p.artifact_sha256)"""
+        ).fetchone()[0] == 0
+        assert db.get_unresolved_house_doc_ids(2026, "g3") == ["failed"]
+        # The resolver's fill of the second row follows it to the new row id.
+        canonical = db.get_transactions(2026)
+        assert sorted(canonical.ticker) == ["NEW1", "NEW2"]
+        assert set(canonical.ingestion_generation) == {"g3"}
+        assert db.conn.execute(
+            "SELECT applied_at FROM ticker_overlay o JOIN transactions t "
+            "ON t.id = o.transaction_id WHERE t.ingestion_generation = 'g3'"
+        ).fetchall() == [(datetime(2026, 10, 25),)]
+    finally:
+        db.close()

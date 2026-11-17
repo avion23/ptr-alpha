@@ -51,6 +51,7 @@ AMOUNT_BAND_TEXT = {
 FILING_DATE_SLACK_DAYS = 7
 
 PROMPT = """This is a US House Periodic Transaction Report (PTR). Skip printed demonstration/example rows and unused blank lines. Extract every real transaction from every page. Never copy values or checkbox marks from a printed example into a real row.
+A shaded or italic line that only names an account, trust or partnership above the rows it owns (for example "LLM FAMILY INVESTMENTS LP (11% INTEREST)") is a header, not a transaction: it has no transaction marks, so emit no ROW for it and never move the dates, marks or amounts of the rows below it. A line such as "Please see the attached" or "See schedules attached" is a placeholder, not a transaction: emit no ROW for it. Read each row's PURCHASE/SALE/EXCHANGE and amount marks on that row's own line; many consecutive rows can share a mark, but never assume it. The transaction date and the notification date are different columns: do not copy one into the other. Read month names exactly ("06-Oct-2015" is October 6, 2015). Emit each printed line once.
 
 Output format:
 SCHEMA: 4
@@ -98,6 +99,10 @@ class ParsedGeminiOutput:
         return self.output_schema_version < 4
 
 
+_MONTHS = {name: number for number, name in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+
 def _strict_date(value: object) -> date | None:
     if isinstance(value, datetime):
         return value.date()
@@ -114,6 +119,15 @@ def _strict_date(value: object) -> date | None:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?", text):
         try:
             return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    named = re.fullmatch(r"(\d{1,2})[- ]([A-Za-z]{3,9})\.?[- ,]+(\d{4}|\d{2})", text)
+    if named is not None:
+        month = _MONTHS.get(named.group(2)[:3].casefold())
+        year = int(named.group(3))
+        year += 0 if len(named.group(3)) == 4 else 2000
+        try:
+            return date(year, month, int(named.group(1))) if month else None
         except ValueError:
             return None
     match = re.fullmatch(r"\d{1,2}([/-])\d{1,2}\1\d{2}(?:\d{2})?", text)
@@ -158,9 +172,19 @@ def _normalize_tx_type(value: object) -> str | None:
     return None
 
 
+_PLACEHOLDER_ASSET = re.compile(
+    r"(?:please\s+)?\b[js]ee\b[\s:]*(?:the\s+)?(?:attached|schedule)|\bschedule\w*\s+attached", re.I)
+
+
 def _is_example(asset: str) -> bool:
+    """Printed demonstration row, or a "please see the attached schedules" placeholder."""
     normalized = " ".join(asset.casefold().split()).rstrip(".")
-    return normalized == "example: mega corp. common stock"
+    return normalized == "example: mega corp. common stock" or bool(_PLACEHOLDER_ASSET.search(normalized))
+
+
+def _is_unreadable_asset(asset: str) -> bool:
+    """The reader could not read the asset text; the row names nothing and cannot be scored."""
+    return asset.casefold().startswith("unknown")
 
 
 def _raw_cell_columns(text: str) -> list[list[str]]:
@@ -853,6 +877,9 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         asset = str(_tx_asset(tx) or "").strip()
         if not asset or _is_example(asset):
             rejections["invalid_asset"] += 1
+            continue
+        if _is_unreadable_asset(asset):
+            rejections["unreadable_asset"] += 1
             continue
         tx_type = _normalize_tx_type(_tx_type(tx))
         if tx_type is None:

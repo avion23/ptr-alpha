@@ -13,6 +13,7 @@ from analyzer.excess_return import (
     StartRule,
     endpoint_closes,
     excess_return,
+    excess_return_for_window,
     return_window,
 )
 from analyzer.member_score import add_returns, episode_counts, matured_units
@@ -354,3 +355,19 @@ def test_q2_after_disclosure_start_rule_is_unchanged():
 
     assert status is ReturnStatus.OK
     assert value == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)
+
+
+def test_nullable_comparability_returns_noncomparable_instead_of_raising():
+    entry = pd.Timestamp("2024-01-02")
+    exit_date = pd.Timestamp("2024-04-01")
+    closes = {
+        ("AAA", entry.value): (100.0, "g1", pd.NA, PRICE_BASIS),
+        ("AAA", exit_date.value): (110.0, "g1", "comparable", PRICE_BASIS),
+        ("SPY", entry.value): (400.0, "spy", "comparable", PRICE_BASIS),
+        ("SPY", exit_date.value): (420.0, "spy", "comparable", PRICE_BASIS),
+    }
+
+    value, status = excess_return_for_window(closes, "AAA", entry, exit_date)
+
+    assert status is ReturnStatus.NONCOMPARABLE
+    assert pd.isna(value)

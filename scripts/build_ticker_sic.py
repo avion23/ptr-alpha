@@ -80,7 +80,22 @@ def main() -> None:
             if issuer["sic"]:
                 rows[ticker] = (ticker, int(issuer["cik"]), int(issuer["sic"]), "sec_ticker")
     current = {ticker for issuer in issuers for ticker in issuer["tickers"].split()}
-    matched = delisted_ciks(lookup_file, current)
+    # An old symbol of a registrant that still files (FB of Meta): its listing name is
+    # one of the registrant's current or former names.
+    registrants: dict[str, set[int]] = defaultdict(set)
+    for issuer in issuers:
+        for name in [issuer["name"]] + [item[0] for item in json.loads(issuer["former_names"] or "[]")]:
+            registrants[_joined(name)].add(int(issuer["cik"]))
+    sic_of = {int(issuer["cik"]): issuer["sic"] for issuer in issuers}
+    renamed = 0
+    for security in listed_securities().values():
+        ciks = registrants.get(_joined(security.issuer_name), ())
+        if security.symbol not in rows and security.kind in {"common", "adr"} and len(ciks) == 1:
+            cik = next(iter(ciks))
+            if sic_of[cik]:
+                rows[security.symbol] = (security.symbol, cik, int(sic_of[cik]), "registrant_name")
+                renamed += 1
+    matched = delisted_ciks(lookup_file, current | set(rows))
     submissions = fetch_submissions(sorted(set(matched.values())), args.cache / "submissions.jsonl")
     for symbol, cik in matched.items():
         sic = (submissions.get(cik) or {}).get("sic")

@@ -570,6 +570,50 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(transaction["strike_price"], 20.0)
         self.assertEqual(transaction["expiry_date"], "01/16/2026")
 
+    def _assert_real_certification_page_rows(
+        self, year, doc_id, expected_count, sha256
+    ):
+        from analyzer.parsing.cascade import (
+            ParserCascadeError,
+            _try_pdftotext,
+            parse_pdf_worker,
+        )
+
+        data_dir_value = os.environ.get("PTR_OCR_CANARY_DATA")
+        if not data_dir_value:
+            self.skipTest("set PTR_OCR_CANARY_DATA to run local corpus canaries")
+        pdf = Path(data_dir_value) / year / "pdfs" / f"{doc_id}.pdf"
+        if not pdf.is_file():
+            self.skipTest(f"corpus fixture {doc_id}.pdf is absent")
+        self.assertEqual(hashlib.sha256(pdf.read_bytes()).hexdigest(), sha256)
+
+        text_rows = _try_pdftotext(pdf)
+        self.assertEqual(len(text_rows), expected_count)
+        try:
+            _, rows, _ = parse_pdf_worker(pdf)
+        except ParserCascadeError as exc:
+            # Keep the deterministic cascade's completeness failure explicit;
+            # the text-layer candidate count above is not a trusted cascade result.
+            self.assertIn("unresolved parser completeness", str(exc))
+        else:
+            self.assertEqual(len(rows), expected_count)
+
+    def test_20006281_certification_page_does_not_demote_nine_rows(self):
+        self._assert_real_certification_page_rows(
+            "2016",
+            "20006281",
+            9,
+            "50bf8ab25af9d07e01d8002a1b386a78faaa45fe7077189c1dbc69dc618f19c5",
+        )
+
+    def test_20010607_certification_page_does_not_demote_37_rows(self):
+        self._assert_real_certification_page_rows(
+            "2018",
+            "20010607",
+            37,
+            "1883ed4fd024d7d52598fb3ac2b5cf57bbfd7f7a3cf7036d85e4ed439c4cfc74",
+        )
+
     def test_prior_option_note_cannot_change_current_stock_row(self):
         # 20026590/20034694 parser joins can put the previous note before [ST].
         table = [

@@ -71,6 +71,9 @@ def simulate(n_persons=300, tau=3.0, month_sd=4.0, noise=20.0, per_month=3, seed
                         "disclosure_date": tx + pd.Timedelta(days=30),
                         "q1": th + shock + rng.normal(0.0, noise),
                         "q1_exit": tx + pd.Timedelta(days=HORIZON_DAYS),
+                        "q1_terminal_exit": pd.NaT,
+                        "benchmark": "SPY",
+                        "benchmark_fallback": False,
                         "q1_status": ReturnStatus.OK.value,
                         "q1_entry_close": 100.0,
                         "side": 1,
@@ -87,6 +90,9 @@ def _episodes(rows):
     frame["transaction_date"] = pd.to_datetime(frame["transaction_date"])
     frame["disclosure_date"] = frame["transaction_date"] + pd.Timedelta(days=30)
     frame["q1_exit"] = frame["transaction_date"] + pd.Timedelta(days=HORIZON_DAYS)
+    frame["q1_terminal_exit"] = pd.NaT
+    frame["benchmark"] = "SPY"
+    frame["benchmark_fallback"] = False
     frame["q1_status"] = ReturnStatus.OK.value
     frame["q1_entry_close"] = 100.0
     frame["side"] = 1
@@ -433,7 +439,9 @@ def test_packaged_roster_is_hash_pinned(tmp_path):
 
 FUNNEL = {"option_rows": {}, "purchase_rows": 0, "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
           "no_person_id_by_reason": {}, "eligible_rows": 0, "episodes": 0, "episodes_scanned": 0,
-          "excluded_by_reason": {}}
+          "excluded_by_reason": {},
+          "row_quality": {part: {"rows": 0, "usable": 0, "no_person_id": 0, "no_ticker": 0, "no_price_series": 0}
+                          for part in ("all", "electronic", "scanned")}}
 
 
 class _Db:
@@ -603,3 +611,113 @@ def test_entry_ref_is_the_long_buyers_price_not_the_put_buyers():
     purchases["q1_entry_close"] = [80.0, 200.0]
     signal = stock_signal(purchases, _table(a=1.0, b=1.0), HYPER)
     assert signal.loc["AAA", "entry_ref"] == pytest.approx(80.0)
+
+
+# Benchmark, terminal exit, data-quality share and option consistency (2026-11-17).
+
+
+def test_benchmark_is_the_sector_etf_and_spy_when_the_ticker_has_no_sector():
+    from analyzer.excess_return import Benchmark
+    from analyzer.member_score import assign_benchmarks
+
+    episodes = pd.DataFrame(
+        {"ticker": ["XLE", "NO-SUCH-TICKER"], "transaction_date": pd.to_datetime(["2024-01-03"] * 2)}
+    )
+    sector = assign_benchmarks(episodes, Benchmark.SECTOR)
+    assert sector["benchmark"].tolist() == ["XLE", "SPY"]
+    assert sector["benchmark_fallback"].tolist() == [False, True]
+    spy = assign_benchmarks(episodes, Benchmark.SPY)
+    assert spy["benchmark"].tolist() == ["SPY", "SPY"] and not spy["benchmark_fallback"].any()
+
+
+def _one_episode(day, benchmark="SPY"):
+    return pd.DataFrame(
+        {"person_id": ["a"], "ticker": ["AAA"], "transaction_date": [day], "side": [1], "benchmark": [benchmark]}
+    )
+
+
+def test_q1_is_measured_against_the_episodes_own_benchmark():
+    day = pd.Timestamp("2024-01-03")
+    entry, exit_day = return_window(day, StartRule.ON_OR_AFTER)
+    closes = {
+        (ticker, session.value): (close, "g", "comparable", PRICE_BASIS)
+        for ticker, session, close in [
+            ("AAA", entry, 100.0), ("AAA", exit_day, 121.0), ("SPY", entry, 400.0), ("SPY", exit_day, 420.0),
+            ("XLK", entry, 50.0), ("XLK", exit_day, 60.0),
+        ]
+    }
+    assert add_returns(_one_episode(day, "XLK"), closes)["q1"].tolist() == pytest.approx([1.0])
+    assert add_returns(_one_episode(day), closes)["q1"].tolist() == pytest.approx([16.0])
+    # a frame without the column is measured against SPY
+    assert add_returns(_one_episode(day).drop(columns="benchmark"), closes)["q1"].tolist() == pytest.approx([16.0])
+
+
+def test_a_series_that_ends_inside_the_window_is_closed_at_its_last_close():
+    from analyzer.member_score_data import terminal_exits
+
+    day = pd.Timestamp("2024-01-03")
+    entry, exit_day = return_window(day, StartRule.ON_OR_AFTER)
+    last = pd.Timestamp("2024-03-01")
+    prices = _prices(
+        [("AAA", entry, 100.0), ("AAA", last, 130.0), ("SPY", entry, 400.0), ("SPY", last, 420.0),
+         ("SPY", exit_day, 480.0)]
+    )
+    episodes = _one_episode(day)
+    terminal = terminal_exits(episodes, prices, HORIZON_DAYS, StartRule.ON_OR_AFTER)
+    assert terminal == {0: {"terminal_exit": last}}
+    closes = endpoint_closes(prices, {(t, d) for t in ("AAA", "SPY") for d in (entry, last, exit_day)})
+    dropped = add_returns(episodes, closes)
+    assert dropped["q1_status"].tolist() == [ReturnStatus.MISSING_PRICE.value]
+    priced = add_returns(episodes, closes, terminal)
+    # stock +30%, benchmark +5% over the same two sessions; maturity stays the scheduled exit
+    assert priced["q1"].tolist() == pytest.approx([25.0])
+    assert priced["q1_exit"].tolist() == [exit_day] and priced["q1_terminal_exit"].tolist() == [last]
+    assert priced["q1_exit_close"].tolist() == pytest.approx([130.0])
+    # a series that reaches the exit, or a store that does not, is no terminal exit
+    alive = pd.concat([prices, _prices([("AAA", exit_day, 140.0)])])
+    assert terminal_exits(episodes, alive, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+    young = prices.loc[prices["date"] < exit_day]
+    assert terminal_exits(episodes, young, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+
+
+def test_row_quality_counts_rows_with_person_ticker_and_price_series():
+    from analyzer.member_score_data import purchase_row_quality
+
+    roster = [
+        {"id": "A000001", "name": {"first": "Robert", "last": "Smith"},
+         "terms": [{"type": "rep", "start": "2015-01-01", "end": "2030-01-01"}]},
+    ]
+    day = pd.Timestamp("2020-02-03")
+    purchases = pd.DataFrame(
+        {
+            "member": ["Robert Smith", "Robert Smith", "Nobody Known", "Robert Smith", "Robert Smith"],
+            "source": "house_pdf",
+            "chamber": "house",
+            "doc_id": ["20000001", "20000002", "20000003", "80000004", "20000005"],
+            "transaction_date": day,
+            "_resolved_symbol": ["AAA", None, "AAA", "GONE", "AAA"],
+        }
+    )
+    prepared = purchases.iloc[:4]  # the fifth row has an invalid date pair: prepare_trades dropped it
+    days_since_epoch = (day - pd.Timestamp("1970-01-01")).days
+    series = {"AAA": [days_since_epoch - 5, days_since_epoch + 5], "GONE": [days_since_epoch - 50, days_since_epoch - 10]}
+    quality = purchase_row_quality(purchases, prepared, MemberResolver(roster), series)
+    assert quality["all"] == {"rows": 5, "usable": 1, "no_person_id": 2, "no_ticker": 2, "no_price_series": 3}
+    assert quality["scanned"] == {"rows": 1, "usable": 0, "no_person_id": 0, "no_ticker": 0, "no_price_series": 1}
+    assert quality["electronic"]["rows"] == 4 and quality["electronic"]["usable"] == 1
+
+
+def test_cli_scoring_commands_share_sources_and_benchmark_options(monkeypatch, tmp_path):
+    episodes, _ = simulate(n_persons=30, seed=8)
+    monkeypatch.setattr("analyzer.member_score_data.add_follower_returns", lambda db, frame, horizon: frame)
+    for command in (["member-score", "--as-of", "2018-12-20"], ["recommend", "--as-of", "2018-12-20"],
+                    ["member-score-eval"]):
+        result = _cli(monkeypatch, tmp_path, episodes, [*command, "--sources", "all", "--benchmark", "spy"])
+        assert result.exit_code == 0, result.output
+        assert "sources: all" in result.output and "vs SPY" in result.output
+        assert "data quality, purchase rows with person id, resolved ticker and price series" in result.output
+        bad = _cli(monkeypatch, tmp_path, episodes, [*command, "--benchmark", "gold"])
+        assert bad.exit_code == 1 and "--benchmark must be" in bad.output
+    default = _cli(monkeypatch, tmp_path, episodes, ["member-score-eval"])
+    assert "sources: electronic" in default.output
+    assert "vs the stock's sector ETF (SPY for 0 of" in default.output

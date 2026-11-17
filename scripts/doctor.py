@@ -120,9 +120,28 @@ def _active_repo_crontab_lines(text: str, repo_prefix: str) -> list[str]:
     return sorted(lines)
 
 
+def installed_checkout(repo: Path) -> Path:
+    """The checkout the cron jobs are installed for: the main checkout of ``repo``.
+
+    In a linked git worktree ``.git`` is a file naming
+    ``<main checkout>/.git/worktrees/<name>``; cron/install.sh is run from the
+    main checkout, so the live crontab carries that path. Measured 2026-11-17:
+    the doctor run from a worktree reported all three jobs missing while the
+    live crontab held them under the main checkout's path.
+    """
+    marker = repo / ".git"
+    if not marker.is_file():
+        return repo
+    gitdir = Path(marker.read_text().split("gitdir:", 1)[1].strip())
+    if gitdir.parent.name != "worktrees":
+        return repo
+    return gitdir.parent.parent.parent
+
+
 def _crontab_contract() -> FreshnessCheck:
+    root = installed_checkout(REPO)
     expected = _active_repo_crontab_lines(
-        CRONTAB_CONTRACT.read_text().replace("@REPO@", str(REPO)), str(REPO)
+        CRONTAB_CONTRACT.read_text().replace("@REPO@", str(root)), str(root)
     ) if CRONTAB_CONTRACT.exists() else None
     if expected is None:
         return FreshnessCheck(
@@ -142,16 +161,18 @@ def _crontab_contract() -> FreshnessCheck:
             "crontab.contract",
             f"live crontab unavailable ({probe.stderr.strip()}); deployment not verified",
         )
-    live = _active_repo_crontab_lines(probe.stdout, str(REPO))
+    live = _active_repo_crontab_lines(probe.stdout, str(root))
     if live == expected:
         return FreshnessCheck(
-            "crontab.contract", f"{len(live)} repo cron lines match cron/crontab.txt", True
+            "crontab.contract",
+            f"{len(live)} cron lines of {root} match cron/crontab.txt",
+            True,
         )
     missing = [line for line in expected if line not in live]
     extra = [line for line in live if line not in expected]
     return FreshnessCheck(
         "crontab.contract",
-        f"live crontab drifted from cron/crontab.txt; missing={missing} extra={extra}",
+        f"live crontab drifted from cron/crontab.txt for {root}; missing={missing} extra={extra}",
         False,
     )
 

@@ -61,7 +61,11 @@ def test_no_eligible_sales_returns_an_empty_episode_frame(case):
 
 
 def test_no_purchase_rows_returns_an_empty_priced_frame():
+    import duckdb
+
     class Database:
+        conn = duckdb.connect(":memory:")
+
         @contextmanager
         def canonical_as_of(self, _):
             yield
@@ -73,6 +77,9 @@ def test_no_purchase_rows_returns_an_empty_priced_frame():
     assert episodes.empty
     assert {"q1", "q1_status", "q1_exit", "q1_entry_close"} <= set(episodes)
     assert funnel["purchase_rows"] == funnel["eligible_rows"] == 0
+    assert funnel["row_quality"]["all"] == {
+        "rows": 0, "usable": 0, "no_person_id": 0, "no_ticker": 0, "no_price_series": 0
+    }
 
 
 def test_endpoint_index_normalizes_tickers_before_grouping_and_keeps_last():

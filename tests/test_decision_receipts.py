@@ -209,6 +209,8 @@ def test_receipt_failure_does_not_withhold_recommendation(monkeypatch, tmp_path)
         "invalid_dates": 0, "below_ptr_floor": 0, "no_person_id": 0,
         "no_person_id_by_reason": {}, "excluded_by_reason": {}, "option_rows": {}, "episodes": len(episodes),
         "episodes_scanned": 0,
+        "row_quality": {part: {"rows": 0, "usable": 0, "no_person_id": 0, "no_ticker": 0, "no_price_series": 0}
+                          for part in ("all", "electronic", "scanned")},
     }
     db = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(

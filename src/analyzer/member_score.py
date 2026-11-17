@@ -1,9 +1,10 @@
 """Member score and the stock signal built from it (specified in docs/core-algorithm.md).
 
-Outcome (Q1): excess return vs SPY of a member's OWN purchase from the first
-session close on or after the TRANSACTION date to the last session close on or
-before transaction date + HORIZON_DAYS (180) calendar days. Sales, follower
-returns and portfolio returns do not enter the member score.
+Outcome (Q1): excess return of a member's OWN purchase over its benchmark
+(``Benchmark``: the stock's sector ETF, or SPY) from the first session close on
+or after the TRANSACTION date to the last session close on or before
+transaction date + HORIZON_DAYS (180) calendar days. Sales, follower returns
+and portfolio returns do not enter the member score.
 
 Population: Congress purchases (sources house_pdf, gemini_ocr, senate_efd);
 call-option purchases count as purchases of the underlying (episode flag
@@ -55,6 +56,7 @@ from scipy.stats import norm
 from analyzer.excess_return import (
     BENCHMARK,
     HORIZON_DAYS,
+    Benchmark,
     ReturnStatus,
     StartRule,
     excess_return_for_window,
@@ -62,6 +64,7 @@ from analyzer.excess_return import (
     session_close,
 )
 from analyzer.price_index import historical_price_exclusion
+from analyzer.sectors import sector_benchmark
 
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
@@ -150,6 +153,35 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
     return episodes, excluded.to_dict()
 
 
+def assign_benchmarks(episodes: pd.DataFrame, benchmark: Benchmark) -> pd.DataFrame:
+    """Add ``benchmark``: the ticker each episode's return is measured against.
+
+    ``Benchmark.SECTOR`` is the sector SPDR ETF of the episode's ticker on its
+    transaction date (``sector_benchmark``), and SPY for a ticker without a
+    sector (no SIC code on file, funds, shells); ``benchmark_fallback`` marks
+    those. The SIC code is EDGAR's current one, not point in time.
+    """
+    match benchmark:
+        case Benchmark.SPY:
+            return episodes.assign(benchmark=BENCHMARK, benchmark_fallback=False)
+        case Benchmark.SECTOR:
+            sectors = [
+                sector_benchmark(ticker, day.date())
+                for ticker, day in zip(episodes["ticker"], episodes["transaction_date"])
+            ]
+            return episodes.assign(
+                benchmark=[sector or BENCHMARK for sector in sectors],
+                benchmark_fallback=[sector is None for sector in sectors],
+            )
+
+
+def _benchmarks(episodes: pd.DataFrame) -> pd.Series:
+    """Per-episode benchmark ticker; a frame without the column is measured against SPY."""
+    if "benchmark" in episodes.columns:
+        return episodes["benchmark"]
+    return pd.Series(BENCHMARK, index=episodes.index)
+
+
 def _windows(days: pd.Series, horizon_days: int, rule: StartRule) -> dict:
     return {
         day: return_window(day, rule, horizon_days)
@@ -165,10 +197,12 @@ def return_keys(
     """Every (ticker, session) close that the outcome windows of these episodes consult."""
     windows = _windows(episodes["transaction_date"], horizon_days, rule)
     keys: set[tuple[str, pd.Timestamp]] = set()
-    for ticker, day in zip(episodes["ticker"], episodes["transaction_date"]):
+    for ticker, benchmark, day in zip(
+        episodes["ticker"], _benchmarks(episodes), episodes["transaction_date"]
+    ):
         for session in windows[day]:
             keys.add((ticker, session))
-            keys.add((BENCHMARK, session))
+            keys.add((benchmark, session))
     return keys
 
 
@@ -181,25 +215,32 @@ def add_returns(
 ) -> pd.DataFrame:
     """Add the outcome (``q1``) and selected-window metadata to each episode.
 
-    ``q1`` is the excess return of the ticker times the episode's ``side``: a
+    ``q1`` is the excess return of the ticker over the episode's ``benchmark``
+    (SPY when the frame has no such column) times the episode's ``side``: a
     purchased put gains when the underlying falls (delta-one; no premium or
     leverage, docs/option-scoring-spec.md). The window opens at ``transaction_date`` under ``rule`` and closes
     ``horizon_days`` calendar days later.
 
     ``selections`` is loader-owned metadata keyed by episode index. It may select
     a locally certified window and provide only that window's endpoint
-    closes; it never changes the return calculation.
+    closes, and it may name a ``terminal_exit``: the last session the ticker
+    traded when its series ends inside the window. Ticker and benchmark are then
+    both priced at that session (the proceeds earn the benchmark for the rest of
+    the window); ``q1_exit`` stays the scheduled exit, the day the outcome
+    counts as matured, and ``q1_terminal_exit`` holds the session.
     """
     out = episodes.copy()
     selections = selections or {}
     windows = _windows(out["transaction_date"], horizon_days, rule)
     results, entries, exits, selected_closes = [], [], [], []
-    window_statuses, exclusion_reasons = [], []
-    for index, row in out.iterrows():
+    window_statuses, exclusion_reasons, terminal_exits, priced_exits = [], [], [], []
+    for (index, row), benchmark in zip(out.iterrows(), _benchmarks(out)):
         selection = selections.get(index, {})
         scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
         entry = pd.Timestamp(selection.get("entry_date", scheduled_entry)).normalize()
         exit_date = pd.Timestamp(selection.get("exit_date", scheduled_exit)).normalize()
+        terminal = selection.get("terminal_exit")
+        priced_exit = exit_date if terminal is None else pd.Timestamp(terminal).normalize()
         row_closes = closes
         if selection.get("endpoint_closes"):
             row_closes = ChainMap(selection["endpoint_closes"], closes)
@@ -207,11 +248,13 @@ def add_returns(
         result = (
             (math.nan, ReturnStatus.NONCOMPARABLE)
             if exclusion
-            else excess_return_for_window(row_closes, row["ticker"], entry, exit_date)
+            else excess_return_for_window(row_closes, row["ticker"], entry, priced_exit, benchmark)
         )
         results.append(result)
         entries.append(entry)
         exits.append(exit_date)
+        priced_exits.append(priced_exit)
+        terminal_exits.append(pd.NaT if terminal is None else priced_exit)
         selected_closes.append(row_closes)
         window_statuses.append(
             selection.get("window_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
@@ -243,9 +286,10 @@ def add_returns(
             exit_date,
         )
         for row, exit_date, exclusion, row_closes in zip(
-            out.itertuples(), exits, exclusion_reasons, selected_closes
+            out.itertuples(), priced_exits, exclusion_reasons, selected_closes
         )
     ]
+    out["q1_terminal_exit"] = pd.to_datetime(pd.Series(terminal_exits, index=out.index))
     out["q1_window_status"] = window_statuses
     out["q1_exclusion_reason"] = exclusion_reasons
     return out
@@ -433,6 +477,7 @@ def episode_counts(episodes: pd.DataFrame, t) -> dict[str, int]:
         "no_price_missing": int((window & (status == ReturnStatus.MISSING_PRICE.value)).sum()),
         "no_price_noncomparable": int((window & (status == ReturnStatus.NONCOMPARABLE.value)).sum()),
         "usable": int((window & ok).sum()),
+        "terminal_exit": int((window & ok & episodes["q1_terminal_exit"].notna()).sum()),
     }
 
 

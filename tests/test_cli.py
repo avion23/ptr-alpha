@@ -67,6 +67,24 @@ class TestCliApp(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         status.assert_called_once_with("fixture-data", years=None)
         run.assert_not_called()
+        self.assertEqual(json.loads(result.output), summary)
+        # Under --year the document counts are scoped but the work queue is not: the key says so.
+        scoped = {"scope": 3, "unresolved": 1, "work": {"total": 99}, "documents": {"total": 3}}
+        with patch("analyzer.ocr.coordinator.pipeline_status", return_value=scoped):
+            result = self.runner.invoke(app, ["pipeline", "--status", "--year", "2026"])
+        self.assertEqual(
+            json.loads(result.output),
+            {"scope": 3, "unresolved": 1, "work_all_years": {"total": 99}, "documents": {"total": 3}},
+        )
+
+    def test_help_names_the_zai_vision_lane_and_the_receipt(self):
+        parse_help = self.runner.invoke(app, ["parse", "--help"]).output
+        self.assertIn("Z.AI", parse_help)
+        self.assertNotIn("emini", parse_help)
+        self.assertIn("Z.AI", self.runner.invoke(app, ["pipeline", "--help"]).output)
+        recommend_help = " ".join(self.runner.invoke(app, ["recommend", "--help"]).output.split())
+        self.assertIn("appends one decision receipt", recommend_help)
+        self.assertNotIn("(read-only)", recommend_help)
 
     def setUp(self):
         self.runner = CliRunner()
@@ -186,10 +204,11 @@ class TestCliApp(unittest.TestCase):
                 return_value={"unresolved": 1, "missing_years": [], "completed_attempts": 3},
             ) as run,
         ):
-            result = self.runner.invoke(app, ["parse", "--gemini-ocr"])
+            result = self.runner.invoke(app, ["parse", "--glm-workers", "1"])
 
         self.assertEqual(result.exit_code, 1, result.output)
-        self.assertEqual(run.call_args.kwargs["gemini_workers"], 1)
+        self.assertEqual(run.call_args.kwargs["glm_workers"], 1)
+        self.assertNotIn("gemini_workers", run.call_args.kwargs)
         self.assertIs(run.call_args.kwargs["database"], mock_ctx.transaction_source.db)
 
 

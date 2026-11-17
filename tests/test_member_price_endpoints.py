@@ -80,6 +80,9 @@ def _load_episodes(monkeypatch, conn, episodes):
             "transaction_date": episodes["transaction_date"].to_numpy(),
             "disclosure_date": episodes["transaction_date"].to_numpy(),
             "source": ["house_pdf"] * len(episodes),
+            "member": ["Member"] * len(episodes),
+            "chamber": ["house"] * len(episodes),
+            "_resolved_symbol": episodes["ticker"].to_numpy(),
         }
     )
 

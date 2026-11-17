@@ -677,6 +677,75 @@ def test_direct_normalization_keeps_valid_rows_and_counts_the_malformed_one():
 
     assert len(frame) == 1
     assert frame.attrs["rejected_row_count"] == 1
+    assert frame.attrs["findings"] == {"invalid_chronology": 1}
+
+
+def test_malformed_notification_is_not_treated_as_absent():
+    with pytest.raises(SenateRowValidationError) as failure:
+        _source()._normalize([_raw_trade(notification_date="not-a-date")])
+    assert failure.value.findings == {"invalid_chronology": 1}
+
+
+def test_senate_normalization_replays_against_explicit_time():
+    source = _source()
+    row = _raw_trade()
+    with pytest.raises(SenateRowValidationError):
+        source._normalize([row], as_of_date=date(2025, 1, 1))
+    first = source._normalize([row], as_of_date=date(2026, 11, 17))
+    second = source._normalize([row], as_of_date=date(2026, 11, 17))
+    pd.testing.assert_frame_equal(first, second)
+
+
+def test_partial_senate_report_can_persist_its_admitted_sibling():
+    source = _ready_persistence_source(
+        _report_inventory_row(raw_row_count=2, rejected_row_count=1)
+    )
+    frame = source._normalize(
+        [_raw_trade(), _raw_trade(transaction_date="not-a-date")]
+    )
+    assert source.save_to_db(frame) == 1
+
+
+def test_proxy_and_browser_impersonation_cover_handshake_and_requests(monkeypatch):
+    from analyzer import senate_efd
+    from types import SimpleNamespace
+
+    calls = []
+
+    class Session:
+        cookies = {"csrftoken": "fixture-token"}
+
+        def response(self, method, url, **kwargs):
+            assert self.proxies == {
+                "http": "http://proxy.invalid:8080",
+                "https": "http://proxy.invalid:8080",
+            }
+            calls.append((method, url))
+            return SimpleNamespace(
+                status_code=200,
+                text='<input name="csrfmiddlewaretoken" value="fixture-token">',
+            )
+
+        def get(self, url, **kwargs):
+            return self.response("GET", url, **kwargs)
+
+        def post(self, url, **kwargs):
+            return self.response("POST", url, **kwargs)
+
+        def request(self, method, url, **kwargs):
+            return self.response(method, url, **kwargs)
+
+    def session(**kwargs):
+        assert kwargs["impersonate"] == senate_efd.BROWSER_IMPERSONATE
+        return Session()
+
+    monkeypatch.setenv("SENATE_EFD_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setattr(senate_efd.cffi_requests, "Session", session)
+    source = _source()
+    source._session = None
+    source._open_session()
+    source._request_with_retry("GET", KATIE_REPORT_URL)
+    assert [method for method, _ in calls] == ["GET", "POST", "GET"]
 
 
 def test_save_refuses_database_that_would_drop_provenance():

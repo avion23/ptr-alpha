@@ -18,7 +18,7 @@ Missing evidence is UNKNOWN (``ok=False``), never green.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 
@@ -59,7 +59,7 @@ class FreshnessCheck:
 def _as_date(value) -> date | None:
     if value is None:
         return None
-    return value if isinstance(value, date) else value.date()
+    return value.date() if isinstance(value, datetime) else value
 
 
 def price_freshness(
@@ -78,7 +78,7 @@ def price_freshness(
         "prices.freshness",
         f"canonical max {max_price}, last completed session {expected} "
         f"({lag} sessions back, limit {max_lag})",
-        lag <= max_lag,
+        max_price <= expected and lag <= max_lag,
     )
 
 
@@ -127,7 +127,7 @@ def house_ingestion_freshness(
         f"newest house_pdf/gemini_ocr disclosure {newest} ({age}d before "
         f"last completed session {expected}; limit {max_age_days}d; fix: "
         "refresh --all-years)",
-        age <= max_age_days,
+        0 <= age <= max_age_days,
     )
 
 

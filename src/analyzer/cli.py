@@ -697,6 +697,19 @@ def recommend(
     signal["sellers"] = [members_text(entries) for entries in signal["sellers"]]
     signal["buyers_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
+    print(
+        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
+               "entry_ref", "current", "ratio", "below_entry",
+               "buyers", "sellers"]].to_string(
+            index=False, float_format=lambda x: f"{x:.3f}"
+        )
+    )
+    print(
+        "edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers and sellers show "
+        "(m - mu); a seller's (m - mu) counts against the stock; below_entry: current <= entry_ref "
+        "(no_current / no_entry when a price is missing)"
+    )
+    # Receipt failures remain visible, but never withhold the ranked list.
     from analyzer.decision_receipts import record_recommend_safely
 
     record_recommend_safely(
@@ -718,18 +731,6 @@ def recommend(
             "stocks_with_signal": len(signal),
             "shown_rows": len(shown),
         },
-    )
-    print(
-        shown[["ticker", "edge", "edge_sd", "p_above_mu", "buyers_scored/unscored", "n_sellers",
-               "entry_ref", "current", "ratio", "below_entry",
-               "buyers", "sellers"]].to_string(
-            index=False, float_format=lambda x: f"{x:.3f}"
-        )
-    )
-    print(
-        "edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers and sellers show "
-        "(m - mu); a seller's (m - mu) counts against the stock; below_entry: current <= entry_ref "
-        "(no_current / no_entry when a price is missing)"
     )
 
 

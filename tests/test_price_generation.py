@@ -475,7 +475,7 @@ def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path):
         assert alternate is not None
 
 
-def test_latest_closes_returns_served_close_for_noncomparable_tickers(tmp_path):
+def test_latest_closes_excludes_noncomparable_tickers(tmp_path):
     from analyzer.member_score_data import latest_closes
 
     days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
@@ -487,4 +487,4 @@ def test_latest_closes_returns_served_close_for_noncomparable_tickers(tmp_path):
 
         closes = latest_closes(db, ["AAA", "BBB", "OLD"], "2024-01-05")
 
-        assert closes.to_dict() == {"AAA": 12.0, "BBB": 12.0}
+        assert closes.to_dict() == {"AAA": 12.0}

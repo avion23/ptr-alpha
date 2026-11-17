@@ -801,17 +801,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def _pdf2image_stub(convert_from_path):
-    """Build a pdf2image module double including the exceptions submodule
-    that ocr_parser imports PDFPopplerTimeoutError from."""
-    pdf2image = ModuleType("pdf2image")
-    pdf2image.convert_from_path = convert_from_path
-    exceptions = ModuleType("pdf2image.exceptions")
-    exceptions.PDFPopplerTimeoutError = type("PDFPopplerTimeoutError", (Exception,), {})
-    pdf2image.exceptions = exceptions
-    return pdf2image, exceptions
-
-
 class TestLocalOcrCanaries(unittest.TestCase):
     def test_regression_1_full_year_and_date_boundary(self):
         from analyzer.parsing.ocr_parser import _parse_ocr_text_to_rows
@@ -836,141 +825,13 @@ class TestLocalOcrCanaries(unittest.TestCase):
             "Apple (AAPL)\nP\n01/15/24\n$1-$2\nMicrosoft (MSFT)"
         ), [["Apple (AAPL)", "Purchase", "01/15/24", "$1-$2"]])
 
-    def test_regression_3_orientation_lot_multiplicity(self):
-        from analyzer.parsing.ocr_parser import _reconcile_rows
 
-        row = ["Apple (AAPL)", "Purchase", "01/15/24", "$1-$2"]
-        self.assertEqual(_reconcile_rows([row, row], [row, row]), [row, row])
-        self.assertEqual(_reconcile_rows([row], [row, row]), [row, row])
 
-    def test_regression_4_confirmed_nontransaction_pages(self):
-        from PIL import Image
-        from analyzer.parsing.ocr_parser import extract_tables_with_ocr
 
-        for text in (
-            "PERIODIC TRANSACTION REPORT\nCover Page",
-            "Certification\nI certify that the statements are true",
-            "",
-        ):
-            with self.subTest(text=text):
-                images = [Image.new("RGB", (20, 20), "white") for _ in range(2)]
-                with (
-                    patch("pdf2image.convert_from_path", return_value=images),
-                    patch(
-                        "pytesseract.image_to_string",
-                        side_effect=["Apple (AAPL) P 01/15/24 $1-$2", text],
-                    ),
-                    patch("pytesseract.image_to_osd", return_value="Rotate: 0\n"),
-                ):
-                    self.assertEqual(len(extract_tables_with_ocr(Path("cover.pdf"))[0]), 2)
 
-    def test_regression_5_inherited_thread_limit(self):
-        from analyzer.parsing.ocr_parser import OcrBackendError, extract_tables_with_ocr
 
-        def rasterize(*args, **kwargs):
-            self.assertEqual(os.environ["OMP_THREAD_LIMIT"], "1")
-            return []
 
-        with (
-            patch.dict(os.environ, {"OMP_THREAD_LIMIT": "8"}),
-            patch("pdf2image.convert_from_path", rasterize),
-        ):
-            with self.assertRaises(OcrBackendError):
-                extract_tables_with_ocr(Path("threads.pdf"))
 
-    def test_regression_4_unreadable_trade_page_is_not_a_cover(self):
-        from PIL import Image
-        from analyzer.parsing.ocr_parser import OcrIncompleteError, extract_tables_with_ocr
-
-        for text in ("Certification\nP 01/15/24", ""):
-            with self.subTest(text=text):
-                images = [Image.new("RGB", (20, 20), "black") for _ in range(2)]
-                with (
-                    patch("pdf2image.convert_from_path", return_value=images),
-                    patch(
-                        "pytesseract.image_to_string",
-                        side_effect=["Apple (AAPL) P 01/15/24 $1-$2", text],
-                    ),
-                    patch("pytesseract.image_to_osd", return_value="Rotate: 0\n"),
-                ):
-                    with self.assertRaisesRegex(OcrIncompleteError, "page 2"):
-                        extract_tables_with_ocr(Path("unreadable.pdf"))
-
-    def test_regression_6_deadline_closes_unvisited_pages(self):
-        from unittest.mock import Mock
-        from analyzer.parsing import ocr_parser
-
-        images = [Mock(), Mock()]
-        with (
-            patch("pdf2image.convert_from_path", return_value=images),
-            patch.object(ocr_parser.time, "monotonic", side_effect=[0, 601]),
-        ):
-            with self.assertRaises(ocr_parser.OcrIncompleteError):
-                ocr_parser.extract_tables_with_ocr(Path("deadline.pdf"))
-        for image in images:
-            image.close.assert_called_once_with()
-
-    def test_regression_7_tickerless_asset_stops_docling_lookahead(self):
-        from analyzer.parsing.docling_parser import parse_docling_markdown
-
-        for asset in ("- Private Fund [ST]", "- Private Fund", "Private Fund"):
-            self.assertEqual(parse_docling_markdown(
-                f"- Apple (AAPL) [ST]\n{asset}\nP\n01/15/2024 $1-$2"
-            ), [])
-
-    def test_regression_8_mixed_docling_formats(self):
-        from analyzer.parsing import docling_parser
-
-        text = (
-            "- Apple (AAPL) [ST]\nP\n01/15/2024 $1-$2\n\n"
-            "| Asset Name | Transaction Type | Transaction Date | Amount |\n"
-            "|---|---|---|---|\n"
-            "| Microsoft (MSFT) | S | 01/16/2024 | $3-$4 |\n"
-            "| Microsoft (MSFT) | S | 01/16/2024 | $3-$4 |\n"
-        )
-        with (
-            patch.object(docling_parser, "_build_docling_cmd", return_value=["docling"]),
-            patch.object(docling_parser, "_run_docling", return_value=text),
-        ):
-            tables = docling_parser.extract_tables_with_docling(Path("mixed.pdf"))
-        rows = [row for table in tables for row in table[1:]]
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(sum("Microsoft" in row[0] for row in rows), 2)
-
-    def test_regression_9_enabled_scan_canary_propagates_backend_errors(self):
-        import ast
-        import inspect
-        import textwrap
-        from unittest.mock import Mock
-
-        from analyzer.parsing.ocr_parser import OcrBackendError, OcrIncompleteError
-
-        # Execute the scan section of the opted-in canary, without requiring
-        # unrelated digital-PDF fixtures or their hash checks.
-        method = ast.parse(textwrap.dedent(inspect.getsource(
-            self.test_known_real_pdf_hash_and_row_count_canaries
-        ))).body[0]
-        assert isinstance(method, ast.FunctionDef)
-        start = next(
-            i for i, node in enumerate(method.body)
-            if isinstance(node, ast.ImportFrom)
-            and node.module == "analyzer.parsing.ocr_parser"
-        )
-        end = next(
-            i for i, node in enumerate(method.body)
-            if isinstance(node, ast.ImportFrom) and node.module == "analyzer.ocr.ingestion"
-        )
-        code = compile(
-            ast.Module(body=method.body[start:end], type_ignores=[]), "scan-canary", "exec"
-        )
-        corpus = Mock()
-        corpus.glob.return_value = [Path("scan.pdf")]
-        for error in (OcrBackendError("unavailable"), OcrIncompleteError("partial", [])):
-            with patch(
-                "analyzer.parsing.ocr_parser.extract_tables_with_ocr", side_effect=error
-            ):
-                with self.assertRaises(OcrBackendError):
-                    exec(code, {"self": self, "data_dir": corpus})
 
     def test_tickerless_legacy_two_digit_year(self):
         from analyzer.parsing.ocr_parser import _parse_ocr_text_to_rows
@@ -983,218 +844,11 @@ class TestLocalOcrCanaries(unittest.TestCase):
             [["Acme Private Fund", "Purchase", "01/15/24", "$1,001 - $15,000"]],
         )
 
-    def test_partial_first_orientation_is_reconciled_with_rotated_rows(self):
-        from analyzer.parsing.ocr_parser import extract_tables_with_ocr
 
-        class Image:
-            def __init__(self, name):
-                self.name = name
 
-            def rotate(self, angle, expand):
-                self.assert_rotate = (angle, expand)
-                return Image("rotated")
 
-            def close(self):
-                pass
 
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: [Image("original")]
-        )
-        pytesseract = ModuleType("pytesseract")
-        pytesseract.image_to_osd = lambda image, timeout=None: "Rotate: 90\n"
-        pytesseract.image_to_string = lambda image, timeout=None: (
-            "Apple (AAPL) P 01/15/24 $1,001 - $15,000"
-            if image.name == "original"
-            else "Microsoft P 01/16/24 $15,001 - $50,000"
-        )
-        with patch.dict(
-            sys.modules,
-            {
-                "pdf2image": pdf2image,
-                "pdf2image.exceptions": pdf2image_exceptions,
-                "pytesseract": pytesseract,
-            },
-        ):
-            tables = extract_tables_with_ocr(Path("canary.pdf"))
 
-        self.assertEqual(len(tables[0]), 3)
-        self.assertEqual(tables[0][1][0], "Apple (AAPL)")
-        self.assertEqual(tables[0][2][0], "Microsoft")
-
-    def test_orientation_failure_preserves_first_pass_rows_as_incomplete(self):
-        from analyzer.parsing.ocr_parser import (
-            OcrIncompleteError,
-            extract_tables_with_ocr,
-        )
-
-        class Image:
-            def close(self):
-                pass
-
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: [Image()]
-        )
-        pytesseract = ModuleType("pytesseract")
-        pytesseract.image_to_string = lambda image, timeout=None: (
-            "Apple (AAPL) P 01/15/24 $1,001 - $15,000"
-        )
-        pytesseract.image_to_osd = lambda image, timeout=None: (_ for _ in ()).throw(
-            RuntimeError("osd unavailable")
-        )
-        with patch.dict(
-            sys.modules,
-            {
-                "pdf2image": pdf2image,
-                "pdf2image.exceptions": pdf2image_exceptions,
-                "pytesseract": pytesseract,
-            },
-        ):
-            with self.assertRaises(OcrIncompleteError) as raised:
-                extract_tables_with_ocr(Path("orientation.pdf"))
-        self.assertEqual(raised.exception.partial_tables[0][1][0], "Apple (AAPL)")
-
-    def test_zero_and_partial_page_ocr_are_incomplete(self):
-        from analyzer.parsing.ocr_parser import (
-            OcrIncompleteError,
-            extract_tables_with_ocr,
-        )
-
-        class Image:
-            def __init__(self, page):
-                self.page = page
-
-            def close(self):
-                pass
-
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: [
-                Image(1),
-                Image(2),
-            ]
-        )
-        pytesseract = ModuleType("pytesseract")
-        pytesseract.image_to_string = lambda image, timeout=None: (
-            "Apple (AAPL) P 01/15/24 $1,001 - $15,000" if image.page == 1 else ""
-        )
-        pytesseract.image_to_osd = lambda image, timeout=None: "Rotate: 0\n"
-        with patch.dict(
-            sys.modules,
-            {
-                "pdf2image": pdf2image,
-                "pdf2image.exceptions": pdf2image_exceptions,
-                "pytesseract": pytesseract,
-            },
-        ):
-            with self.assertRaisesRegex(OcrIncompleteError, "page 2") as raised:
-                extract_tables_with_ocr(Path("partial.pdf"))
-        self.assertEqual(len(raised.exception.partial_tables[0]), 2)
-
-    def test_backend_failure_is_not_true_zero(self):
-        from analyzer.parsing.ocr_parser import OcrBackendError, extract_tables_with_ocr
-
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: (_ for _ in ()).throw(ValueError("corrupt"))
-        )
-        pytesseract = ModuleType("pytesseract")
-        with patch.dict(
-            sys.modules,
-            {
-                "pdf2image": pdf2image,
-                "pdf2image.exceptions": pdf2image_exceptions,
-                "pytesseract": pytesseract,
-            },
-        ):
-            with self.assertRaisesRegex(OcrBackendError, "failed to rasterize"):
-                extract_tables_with_ocr(Path("corrupt.pdf"))
-
-    def test_tesseract_timeout_is_recorded_as_incomplete_not_hang(self):
-        from analyzer.parsing.ocr_parser import (
-            OcrIncompleteError,
-            extract_tables_with_ocr,
-        )
-
-        class Image:
-            def close(self):
-                pass
-
-        rasterize_timeouts = []
-        call_timeouts = []
-
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: (
-                rasterize_timeouts.append(timeout) or [Image()]
-            )
-        )
-        pytesseract = ModuleType("pytesseract")
-
-        def timed_out(image, timeout=None):
-            call_timeouts.append(timeout)
-            raise RuntimeError("Tesseract process timeout")
-
-        pytesseract.image_to_string = timed_out
-        with patch.dict(
-            sys.modules,
-            {
-                "pdf2image": pdf2image,
-                "pdf2image.exceptions": pdf2image_exceptions,
-                "pytesseract": pytesseract,
-            },
-        ):
-            with self.assertRaisesRegex(OcrIncompleteError, "page 1"):
-                extract_tables_with_ocr(Path("slow.pdf"))
-
-        self.assertEqual(rasterize_timeouts, [120])
-        self.assertEqual(call_timeouts, [90])
-
-    def test_ocr_document_deadline_skips_remaining_pages(self):
-        from analyzer.parsing import ocr_parser
-        from analyzer.parsing.ocr_parser import (
-            OcrIncompleteError,
-            extract_tables_with_ocr,
-        )
-
-        class Image:
-            def __init__(self, page):
-                self.page = page
-
-            def close(self):
-                pass
-
-        clock = {"now": 0.0}
-
-        def fake_monotonic():
-            return clock["now"]
-
-        def fake_to_string(image, timeout=None):
-            clock["now"] += 400.0
-            return f"Apple (AAPL) P 01/15/24 $1,001 - $15,000 p{image.page}"
-
-        pdf2image, pdf2image_exceptions = _pdf2image_stub(
-            lambda path, dpi, timeout=None: [Image(n) for n in range(1, 6)]
-        )
-        pytesseract = ModuleType("pytesseract")
-        pytesseract.image_to_string = fake_to_string
-        pytesseract.image_to_osd = lambda image, timeout=None: "Rotate: 0\n"
-
-        with (
-            patch.dict(
-                sys.modules,
-                {
-                    "pdf2image": pdf2image,
-                    "pdf2image.exceptions": pdf2image_exceptions,
-                    "pytesseract": pytesseract,
-                },
-            ),
-            patch.object(ocr_parser.time, "monotonic", fake_monotonic),
-        ):
-            with self.assertRaisesRegex(OcrIncompleteError, "deadline") as raised:
-                extract_tables_with_ocr(Path("slow.pdf"))
-
-        message = str(raised.exception)
-        self.assertIn("deadline exceeded", message)
-        pages_reported = re.findall(r"page (\d+): ocr deadline exceeded", message)
-        self.assertEqual(pages_reported, ["3", "4", "5"])
-        self.assertEqual(len(raised.exception.partial_tables[0]), 3)
 
     def test_text_backends_collect_rows_from_every_table(self):
         from analyzer.parsing import cascade as parser_cascade
@@ -1435,70 +1089,8 @@ class TestLocalOcrCanaries(unittest.TestCase):
             _, rows, _ = parser_cascade.parse_pdf_worker(Path("duplicates.pdf"))
         self.assertEqual(rows, source_lots)
 
-    def test_ocr_rasterizer_timeout_maps_to_backend_error(self):
-        from pdf2image.exceptions import PDFPopplerTimeoutError
 
-        from analyzer.parsing import ocr_parser
 
-        def fake_convert(*_args, **_kwargs):
-            raise PDFPopplerTimeoutError("pdftoppm timed out")
-
-        with patch("pdf2image.convert_from_path", fake_convert):
-            with self.assertRaises(ocr_parser.OcrBackendError):
-                ocr_parser.extract_tables_with_ocr(Path("9116267.pdf"))
-
-    def test_ocr_rasterizer_unexpected_type_error_propagates_loudly(self):
-        from analyzer.parsing import ocr_parser
-
-        def fake_convert(*_args, **_kwargs):
-            raise TypeError("unexpected keyword argument")
-
-        with patch("pdf2image.convert_from_path", fake_convert):
-            with self.assertRaises(TypeError):
-                ocr_parser.extract_tables_with_ocr(Path("9116267.pdf"))
-
-    def test_docling_timeout_kills_process_group_and_propagates(self):
-        import signal
-        import subprocess
-
-        from analyzer.parsing import docling_parser
-
-        killed = {}
-
-        class FakeProcess:
-            pid = 4242
-
-            @staticmethod
-            def communicate(timeout=None):
-                raise subprocess.TimeoutExpired(cmd="docling", timeout=timeout)
-
-            @staticmethod
-            def wait(timeout=None):
-                return -signal.SIGKILL
-
-        def fake_popen(_cmd, **kwargs):
-            assert kwargs.get("start_new_session") is True
-            assert kwargs.get("stdout") == subprocess.PIPE
-            return FakeProcess()
-
-        with (
-            patch.object(
-                docling_parser.shutil, "which", return_value="/usr/local/bin/uvx"
-            ),
-            patch.object(docling_parser.subprocess, "Popen", fake_popen),
-            patch.object(docling_parser.os, "getpgid", side_effect=lambda pid: pid),
-            patch.object(
-                docling_parser.os,
-                "killpg",
-                side_effect=lambda pgid, sig: killed.update(pgid=pgid, sig=sig),
-            ),
-        ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                docling_parser.extract_tables_with_docling(
-                    Path("9116267.pdf"), timeout=300
-                )
-
-        self.assertEqual(killed, {"pgid": 4242, "sig": signal.SIGKILL})
 
     def test_known_real_pdf_hash_and_row_count_canaries(self):
         from analyzer.parsing.cascade import parse_pdf_worker
@@ -1581,33 +1173,6 @@ class TestLocalOcrCanaries(unittest.TestCase):
             self.assertEqual(len(matches), 1, doc_id)
             self.assertEqual(
                 hashlib.sha256(matches[0].read_bytes()).hexdigest(), expected_hash
-            )
-
-        from analyzer.parsing.ocr_parser import extract_tables_with_ocr
-
-        scan_truth = {
-            "9115808": (1, "spdr", "03/31/26"),
-            "9115813": (9, "richmond", "04/15/26"),
-            "9116141": (134, "whittier", "05/11/26"),
-        }
-        for doc_id, (
-            expected_count,
-            asset_fragment,
-            expected_date,
-        ) in scan_truth.items():
-            matches = list(data_dir.glob(f"*/pdfs/{doc_id}.pdf"))
-            if not matches:
-                self.skipTest(f"corpus fixture {doc_id}.pdf is absent")
-            pdf = matches[0]
-            tables = extract_tables_with_ocr(pdf)
-            rows = tables[0][1:]
-            self.assertEqual(len(rows), expected_count, doc_id)
-            self.assertTrue(
-                any(
-                    asset_fragment in row[0].casefold() and row[2] == expected_date
-                    for row in rows
-                ),
-                doc_id,
             )
 
         from analyzer.ocr.ingestion import get_ocr_work_items

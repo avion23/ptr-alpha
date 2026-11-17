@@ -1,24 +1,14 @@
-"""PDF table extraction for House PTR disclosures.
+"""Deterministic PDF table extraction for electronic House PTR disclosures.
 
-Engine pipeline (benchmark-driven, see data/pdf_converter_benchmark_*.json):
-  1. pdfplumber   — primary, 0.075s/PDF, MIT, handles text + encrypted PDFs
-  2. camelot lattice/stream — fallback for rulled/stream tables
+Electronic filings (doc id starting ``20``) have a text layer and are parsed
+without any model call. ``cascade.py`` runs the engines and picks a result:
+  1. pdfplumber   — primary, handles text + encrypted PDFs
+  2. camelot lattice/stream — fallback for ruled/stream tables
   3. pdftotext    — fallback for encrypted PDFs where pdfplumber returns 0
-  4. Docling      — OCR fallback for SCANNED IMAGE PDFs (no text layer).
-                    MIT license, IBM TableFormer; runs via `uvx` subprocess.
-                    Benchmark winner over Marker (better accuracy 75% vs 58%,
-                    MIT vs GPL, no Cyrillic-E OCR bug).
-  5. pytesseract  — last resort when docling is unavailable
 
-Benchmark results on 30 PTR PDFs (12 successful parses + 18 known failures):
-  - pdfplumber: 8/12 SUCCESS recovery, 4/18 FAILED recovery, 0.075s avg
-  - Docling:    9/12 SUCCESS recovery, 6/18 FAILED recovery, 43.4s avg
-  - Marker:     7/12 SUCCESS recovery, 6/18 FAILED recovery, 49.7s avg
-  (FAILED recovery is bounded by ~11/18 being bonds with no ticker by design)
-
-Decision: hybrid pdfplumber-primary + Docling-OCR. pdfplumber is 580x faster
-than Docling on text PDFs; Docling is the only tool that recovers the 4 large
-scanned 2024-2025 filings (8220660/0674/1212/0750, ~263 transactions).
+Scanned filings (doc id starting ``8`` or ``9``) are images. Tesseract and
+Docling were measured at 9 accepted reads of 4,176 attempts and were removed;
+they are read by the Z.AI vision lane in ``analyzer.ocr``.
 
 This package is organised as:
   - cells.py     — cell-level extraction (ticker, date, tx type, owner, ...)
@@ -26,9 +16,8 @@ This package is organised as:
   - rows.py      — `parse_pdf_table`, row processing
   - metadata.py  — `normalize_house_metadata`, `consolidate_transactions`
   - pdfplumber_parser.py — pdfplumber backend
-  - docling_parser.py    — Docling OCR + markdown parsers
   - pdftotext_parser.py  — pdftotext backend (encrypted PDFs)
-  - ocr_parser.py        — pytesseract fallback
+  - ocr_parser.py        — plain-text line parser used for whole-line cells
 
 Public API is re-exported here so `from analyzer.parsing import X` keeps
 working after the split.
@@ -63,13 +52,7 @@ from analyzer.parsing.metadata import (
 
 # Backends
 from analyzer.parsing.pdfplumber_parser import extract_tables_with_pdfplumber
-from analyzer.parsing.docling_parser import (
-    parse_docling_markdown,
-    parse_markdown_tables,
-    extract_tables_with_docling,
-)
 from analyzer.parsing.pdftotext_parser import extract_tables_with_pdftotext
-from analyzer.parsing.ocr_parser import extract_tables_with_ocr
 
 __all__ = [
     "clean_text",
@@ -84,9 +67,5 @@ __all__ = [
     "consolidate_transactions",
     "normalize_house_metadata",
     "extract_tables_with_pdfplumber",
-    "parse_docling_markdown",
-    "parse_markdown_tables",
-    "extract_tables_with_docling",
     "extract_tables_with_pdftotext",
-    "extract_tables_with_ocr",
 ]

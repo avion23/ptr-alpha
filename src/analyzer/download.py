@@ -839,6 +839,25 @@ PARSE_FAILURE_PREFIX = "__parse_failed__:"
 _PARSE_DOC_BUDGET_SECONDS = 300
 
 
+class ParseFailureDetail(str):
+    """A failure sentinel that carries its caught exception type in memory."""
+
+    __slots__ = ("origin",)
+
+    def __new__(cls, detail: str, origin: str | None):
+        entry = super().__new__(cls, detail)
+        entry.origin = origin
+        return entry
+
+
+def parse_failure_origin(engines_attempted: list[str]) -> str | None:
+    """Return the cause type carried by the first tolerant-worker sentinel."""
+    for engine in engines_attempted:
+        if isinstance(engine, ParseFailureDetail):
+            return engine.origin
+    return None
+
+
 def _skip_stems_from_env(raw: str | None) -> frozenset[str]:
     """Parse a comma-separated PTR_SKIP_DOCS value into doc-id stems."""
     return frozenset(
@@ -889,11 +908,24 @@ def tolerant_parse_pdf_worker(
             return worker(pdf_path)
         except ParseBudgetExceeded:
             detail = f"parse budget {budget_seconds}s exceeded"
-            return pdf_path, [], [f"{PARSE_FAILURE_PREFIX}{detail}"]
+            return pdf_path, [], [
+                ParseFailureDetail(
+                    f"{PARSE_FAILURE_PREFIX}{detail}", "ParseBudgetExceeded"
+                )
+            ]
         except ParserCascadeError as exc:
-            return pdf_path, [], [f"{PARSE_FAILURE_PREFIX}{exc}"]
+            return pdf_path, [], [
+                ParseFailureDetail(
+                    f"{PARSE_FAILURE_PREFIX}{exc}", type(exc).__name__
+                )
+            ]
         except Exception as exc:  # noqa: BLE001 -- per-PDF quarantine boundary
-            return pdf_path, [], [f"{PARSE_FAILURE_PREFIX}{type(exc).__name__}:{exc}"]
+            return pdf_path, [], [
+                ParseFailureDetail(
+                    f"{PARSE_FAILURE_PREFIX}{type(exc).__name__}:{exc}",
+                    type(exc).__name__,
+                )
+            ]
     finally:
         if use_watchdog:
             signal.setitimer(signal.ITIMER_REAL, 0)

@@ -67,6 +67,46 @@ def _local_transaction(**overrides):
             "source_row_id": "r1", **overrides}
 
 
+def _failed_local_read(tmp_path, monkeypatch, error, stdout):
+    from .conftest import make_text_pdf
+    from analyzer.ocr import workers
+    from analyzer.ocr.contracts import ExtractionLane, WorkEnvelope, task_key
+    from analyzer.parsing import cascade
+
+    pdf_path = make_text_pdf(tmp_path / "artifact" / "20000001.pdf", ["source"])
+    artifact_sha256 = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    recipe = workers.extraction_recipe(ExtractionLane.LOCAL)
+    work = WorkEnvelope(
+        task_id=task_key("20000001", 2021, "g", artifact_sha256, recipe, ExtractionLane.LOCAL),
+        attempt_id=str(uuid.uuid4()),
+        doc_id="20000001",
+        archive_year=2021,
+        generation_id="g",
+        artifact_sha256=artifact_sha256,
+        artifact_path=str(pdf_path),
+        member="First Last",
+        filing_date="2022-01-04",
+        page_count=1,
+        extraction_recipe=recipe,
+        lane=ExtractionLane.LOCAL,
+    )
+
+    def fail_parse(_path):
+        raise error
+
+    monkeypatch.setattr(cascade, "parse_pdf_worker", fail_parse)
+    run = workers.subprocess.run
+
+    def text_source(command, *args, **kwargs):
+        if command[0] == "pdftotext":
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(workers.subprocess, "run", text_source)
+    result_path = workers.extract_document(work, str(tmp_path / "pipeline"))
+    return workers.load_result(result_path)
+
+
 def _pipeline_doc(path):
     return path.read_bytes().splitlines()[0].decode().removeprefix("%PDF-")
 
@@ -1170,6 +1210,41 @@ def test_tolerant_parse_skips_docs_via_ptr_skip_docs(tmp_path, monkeypatch):
         normal_path
     )
     assert engines == ["won:pdfplumber"]
+
+
+@pytest.mark.parametrize("failure", ["budget", "cascade", "generic"])
+def test_local_failure_evidence_keeps_origin_and_json_native_engines(
+    tmp_path, monkeypatch, failure
+):
+    from analyzer.parsing.cascade import ParseBudgetExceeded, ParserCascadeError
+
+    error = {
+        "budget": ParseBudgetExceeded("budget exceeded"),
+        "cascade": ParserCascadeError("parser cascade failed"),
+        "generic": ValueError("unexpected parser failure"),
+    }[failure]
+    result = _failed_local_read(tmp_path, monkeypatch, error, "text layer\n")
+
+    assert result.evidence["failure"]["type"] == type(error).__name__
+    assert result.evidence["engines"]
+    assert all(type(engine) is str for engine in result.evidence["engines"])
+    assert result.raw_response == "text layer\n"
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [("text layer\n", "text layer\n"), ("\f \n\t", None)],
+)
+def test_failed_local_read_uses_only_nonblank_text_layer(
+    tmp_path, monkeypatch, stdout, expected
+):
+    from analyzer.parsing.cascade import ParserCascadeError
+
+    result = _failed_local_read(
+        tmp_path, monkeypatch, ParserCascadeError("parser cascade failed"), stdout
+    )
+
+    assert result.raw_response == expected
 
 
 def test_named_refresh_requeues_needs_review_work_in_every_lane(tmp_path, monkeypatch):

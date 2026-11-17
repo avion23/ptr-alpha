@@ -284,3 +284,51 @@ def test_prepare_trades_rejects_misclassified_stock_option_from_raw_evidence():
 
 
 
+
+
+def _senate_row(name, origin="missing", asset_class="Stock", ticker=None):
+    return pd.DataFrame(
+        {
+            "transaction_type": "Purchase",
+            "transaction_date": pd.Timestamp("2022-03-01"),
+            "disclosure_date": pd.Timestamp("2022-03-10"),
+            "member": "Robert Smith",
+            "source": "senate_efd",
+            "ticker": ticker,
+            "ticker_origin": origin,
+            "raw_asset_class": asset_class,
+            "asset_description": name,
+        },
+        index=[0],
+    )
+
+
+def test_senate_row_whose_asset_name_is_a_ticker_is_admitted_through_the_resolver():
+    prepared = prepare_trades(_senate_row("NVDA"), keep_excluded=True)
+    assert prepared["_exclusion_reason"].isna().tolist() == [True]
+    assert prepared["_resolved_symbol"].tolist() == ["NVDA"]
+
+
+@pytest.mark.parametrize(
+    "name,origin,asset_class",
+    [
+        ("Owens & Minor", "missing", "Stock"),  # a company name is not a ticker
+        ("NVDA", "non_equity", "Stock"),  # origin says non-equity: still rejected
+        ("NVDA", "missing", "Corporate Bond"),
+    ],
+)
+def test_asset_name_ticker_only_for_missing_origin_stock_rows(name, origin, asset_class):
+    prepared = prepare_trades(_senate_row(name, origin, asset_class), keep_excluded=True)
+    assert prepared["_exclusion_reason"].notna().all()
+
+
+def test_real_estate_in_the_name_does_not_reject_a_listed_ticker():
+    rows = _transactions(("Alice", "Bob"))
+    rows["ticker"] = ["ARE", None]
+    rows["asset_description"] = [
+        "Alexandria Real Estate Equities, Inc. Common Stock (ARE) [ST]",
+        "Alexandria Real Estate Equities, Inc.",
+    ]
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].isna().tolist() == [True, False]
+    assert prepared["_exclusion_reason"].iloc[1] == "no_ticker"

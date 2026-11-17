@@ -1135,15 +1135,13 @@ def _ingest_cached_gemini_year(
                 filing_date,
                 expected_member,
             )
-            fatal_rejections = {
-                key: value
-                for key, value in rejections.items()
-                if key != "member_mismatch"
-            }
-            if fatal_rejections:
-                raise ValueError(
-                    "semantic validation failed: "
-                    + json.dumps(fatal_rejections, sort_keys=True)
+            # Row-level admission (AGENTS.md:30): named row findings exclude
+            # their own row and never block valid siblings; the findings stay
+            # loud here instead of refusing the whole cached filing.
+            if rejections:
+                print(
+                    f"WARNING cached {doc_id}: row-level findings, valid siblings proceed: "
+                    + json.dumps(rejections, sort_keys=True)
                 )
             outcome = insert_transactions_outcome(
                 doc_id,
@@ -2272,6 +2270,13 @@ def _promote_owned(args) -> None:
             print(f"promote: backup {backup}")
         os.replace(staged_db, live_db)
     print(f"promote: installed {live_db} from {staging}")
+    # Readers resolve the published pointer; installing the file without
+    # publishing left every reader on the previous snapshot indefinitely.
+    from analyzer.persistence.database import Database
+
+    with Database(live_db) as db:
+        db.publish_snapshot()
+    print("promote: published reader snapshot")
 
 
 # --------------------------------------------------------------------------
@@ -3081,18 +3086,17 @@ def finalize(args) -> None:
             "generation": senate_window.get("generation"),
         }
     else:
+        consume_senate = (
+            manifest.get("consume", {}).get("senate", {}).get("ingest", {})
+        )
         senate = manifest.get("senate", {}) or {
-            "status": "consumed",
-            "start_date": "2025-08-09",
-            "end_date": "2026-08-09",
-            "summary": manifest.get("consume", {})
-            .get("senate", {})
-            .get("ingest", {})
-            .get("summary", {}),
-            "inserted_transactions": manifest.get("consume", {})
-            .get("senate", {})
-            .get("ingest", {})
-            .get("inserted_transactions", 0),
+            # Never fabricate a window: dates the manifest never recorded stay
+            # unknown, and an absent record is not "consumed".
+            "status": "consumed" if consume_senate else "not_ingested",
+            "start_date": None,
+            "end_date": None,
+            "summary": consume_senate.get("summary", {}),
+            "inserted_transactions": consume_senate.get("inserted_transactions", 0),
         }
     prices = manifest.get("prices", {})
     verify = manifest.get("verify", {})

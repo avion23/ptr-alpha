@@ -16,13 +16,18 @@ if __name__ == "__main__":
 
 from analyzer.asset_ticker_map import resolve_asset_ticker
 from analyzer.row_history import accept_corrections
+from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import database_owner, resolve_read_path
 
 
 def backfill_tickers(
     db_path: str | Path = "data/congress.duckdb", *, apply: bool = False
 ) -> tuple[int, int]:
-    """Return (resolved, unresolved); version ticker corrections before writing."""
+    """Return (resolved, unresolved); version ticker corrections before writing.
+
+    ``apply`` writes the working store; publishing the reader snapshot is the
+    caller's job (``main`` does it for the canonical database).
+    """
     if apply:
         with database_owner(db_path, purpose="ticker backfill maintenance"):
             return _backfill_owned(db_path, apply=True)
@@ -91,6 +96,12 @@ def main() -> None:
     )
     args = parser.parse_args()
     resolved, unresolved = backfill_tickers(args.db_path, apply=args.apply)
+    if args.apply and resolved:
+        # Corrections only reach readers through the published pointer;
+        # mutating the working file in place left them stale indefinitely.
+        with Database(args.db_path) as database:
+            database.publish_snapshot()
+        print("Published reader snapshot")
     print("Mode: apply" if args.apply else "Mode: dry-run")
     print(f"Resolved: {resolved}")
     print(f"Unresolved: {unresolved}")

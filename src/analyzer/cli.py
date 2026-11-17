@@ -620,7 +620,12 @@ def recommend(
     entry_ref is the buyers' mean Q1 entry close (first close on or after the
     transaction date); below_entry is current <= entry_ref. Ranking is by edge.
     """
-    from analyzer.member_score import active_purchases, score_as_of, stock_signal
+    from analyzer.member_score import (
+        active_purchases,
+        raw_fallback,
+        score_as_of,
+        stock_signal,
+    )
     from analyzer.member_score_data import latest_closes, load_roster, load_sale_episodes
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
@@ -628,11 +633,24 @@ def recommend(
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
         data_dir, roster, replay_date
     )
+    raw_reason: str | None = None
     try:
         try:
             table, hyper, _ = score_as_of(episodes, decision)
         except ValueError as error:
-            _cli_exit(1, f"Error: cannot score as of {as_of}: {error}")
+            # AGENTS.md:17: the ranked list is never withheld. An estimation
+            # failure degrades to the raw table from the same scoring module
+            # and the reason prints next to the list.
+            try:
+                table, hyper = raw_fallback(episodes, decision)
+            except ValueError:
+                _print_header(snapshot_path, roster_label, funnel)
+                print(
+                    f"as of: {as_of}; no matured units before this date; "
+                    "nothing to rank (empty list)"
+                )
+                return
+            raw_reason = f"posterior estimation failed ({error}); edge below is RAW"
         people, _ = load_roster(Path(roster) if roster else None)
         sale_episodes, sale_funnel = load_sale_episodes(db, people, replay_date)
         active = active_purchases(episodes, decision)
@@ -659,19 +677,38 @@ def recommend(
         f"active sales {len(active_sales)} of {sale_funnel['episodes']} sale episodes "
         f"(sale rows excluded: {sale_funnel['excluded_by_reason']})"
     )
-    raw_ranking = not hyper["between_member_variance_detected"]
+    raw_ranking = raw_reason is not None or not hyper["between_member_variance_detected"]
     if raw_ranking:
-        print(
-            "WARNING: tau^2 == 0, members cannot be told apart; every posterior equals mu. "
-            "edge below is RAW: buyers' unit-weighted mean ybar - mu, no shrinkage; "
-            "edge_sd and p_above_mu carry no information"
-        )
-        pairs = active.drop_duplicates(["person_id", "ticker"]).join(
+        if raw_reason is None:
+            print(
+                "WARNING: tau^2 == 0, members cannot be told apart; every posterior equals mu. "
+                "edge below is RAW: unit-weighted mean ybar - mu with the seller floor, "
+                "no shrinkage; edge_sd and p_above_mu carry no information"
+            )
+        else:
+            print(f"WARNING: {raw_reason}; no shrinkage, seller floor applied")
+        buyers = active.drop_duplicates(["person_id", "ticker"]).join(
             table[["n_units", "ybar"]], on="person_id", how="inner"
         )
-        pairs["weighted"] = pairs["n_units"] * (pairs["ybar"] - hyper["mu"])
-        grouped = pairs.groupby("ticker")
-        signal["edge"] = (grouped["weighted"].sum() / grouped["n_units"].sum()).reindex(signal.index).fillna(0.0)
+        sellers = active_sales.drop_duplicates(["person_id", "ticker"]).join(
+            table[["n_units", "ybar"]], on="person_id", how="inner"
+        )
+        buyers = buyers.assign(
+            weighted=buyers["n_units"] * (buyers["ybar"] - hyper["mu"])
+        )
+        # The shared formula counts a sale against the stock only when the
+        # seller beats the average (core-algorithm.md); the raw edge floors
+        # the same way instead of dropping sales on the floor.
+        sellers = sellers.assign(
+            weighted=-sellers["n_units"] * (sellers["ybar"] - hyper["mu"]).clip(lower=0.0)
+        )
+        grouped_b = buyers.groupby("ticker")
+        grouped_s = sellers.groupby("ticker")
+        buy_edge = grouped_b["weighted"].sum() / grouped_b["n_units"].sum()
+        sell_edge = grouped_s["weighted"].sum() / grouped_s["n_units"].sum()
+        signal["edge"] = (
+            buy_edge.sub(sell_edge, fill_value=0.0).reindex(signal.index).fillna(0.0)
+        )
         signal = signal.sort_values("edge", ascending=False)
     bought = (signal["n_scored"] + signal["n_unscored"]) > 0
     print(

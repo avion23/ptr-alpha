@@ -119,6 +119,8 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
         person_id, reason = day_cache[key]
         person_ids.append(person_id)
         reasons.append(reason)
+    # A frame without a doc id column (no filing identity) has no scanned rows.
+    doc_ids = purchases["doc_id"] if "doc_id" in purchases.columns else [None] * len(purchases)
     resolved = pd.DataFrame(
         {
             "person_id": person_ids,
@@ -128,8 +130,7 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
             "disclosure_date": pd.to_datetime(purchases["disclosure_date"]).to_numpy(),
             "option": purchases["_is_option"].to_numpy(dtype=bool),
             "scanned": [
-                is_scanned_house_row(source, doc_id)
-                for source, doc_id in zip(purchases["source"], purchases["doc_id"])
+                is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"], doc_ids)
             ],
         }
     )

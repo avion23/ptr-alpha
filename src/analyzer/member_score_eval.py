@@ -8,9 +8,11 @@ month, so no history window overlaps them.
 1. Member persistence. Outcome: each member's mean winsorised Q1 over the
    purchases made in the month. Cross-section over the members who have a
    posterior, slope on the within-month z-score of the posterior mean (pp per
-   SD), each member counting once. Monthly slopes are averaged (Fama-MacBeth)
-   with a Newey-West standard error whose lag is the number of months the
-   outcome windows overlap (horizon / 30, rounded up).
+   SD). Reported twice: each member counting once, and each member-month
+   weighted by its precision under the fitted model, 1 / (s_u^2 + s_e^2 / k),
+   which is the efficient weighting if the model holds. Monthly slopes are
+   averaged (Fama-MacBeth) with a Newey-West standard error whose lag is the
+   number of months the outcome windows overlap (horizon / 30, rounded up).
 2. Follower capture. Same score, same regression, but the outcome is Q2 (the
    return from the first session after disclosure) and the month is the
    disclosure month: what someone acting on publication could capture.
@@ -69,14 +71,18 @@ def overlap_lag(horizon_days: int = HORIZON_DAYS) -> int:
     return max(1, math.ceil(horizon_days / 30))
 
 
-def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool, lag: int) -> dict:
-    """Mean monthly OLS slope of ``y`` on ``x`` with a Newey-West standard error.
+def fama_macbeth(
+    sample: pd.DataFrame, x: str, *, standardise: bool, lag: int, weight: str | None = None
+) -> dict:
+    """Mean monthly slope of ``y`` on ``x`` with a Newey-West standard error.
 
     ``sample`` has month, between_member_variance_detected, the column ``x`` and
     y. With ``standardise`` x is z-scored within the month (slope per 1 SD of
-    x). Months with fewer than MIN_MONTH_OBS rows, or without detected
-    between-member variance or spread in x, are skipped and counted. Raises
-    ValueError when too few months remain.
+    x). ``weight`` names a column of regression weights (weighted least squares
+    within the month); without it every row counts equally. Months with fewer
+    than MIN_MONTH_OBS rows, or without detected between-member variance or
+    spread in x, are skipped and counted. Raises ValueError when too few months
+    remain.
     """
     sample = sample.dropna(subset=[x, "y"])
     slopes, used, skipped_small, skipped_flat = {}, 0, 0, 0
@@ -88,9 +94,11 @@ def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool, lag: int) -
         if not group["between_member_variance_detected"].all() or not spread > 0:
             skipped_flat += 1
             continue
-        centred = group[x] - group[x].mean()
+        w = group[weight].to_numpy(dtype=float) if weight else np.ones(len(group))
+        values = group[x].to_numpy(dtype=float)
+        centred = values - np.average(values, weights=w)
         regressor = centred / spread if standardise else centred
-        slopes[month] = float(regressor @ group["y"] / (regressor @ regressor))
+        slopes[month] = float((w * regressor) @ group["y"].to_numpy(dtype=float) / ((w * regressor) @ regressor))
         used += len(group)
     series = np.array(list(slopes.values()))
     if len(series) < lag + 2:
@@ -146,7 +154,8 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Monthly cross-sections for checks 1-3, each scored with the model known at the month start.
 
     Returns ``members`` (month, person_id, x_score, y: the member's mean
-    winsorised Q1 of purchases made in the month), ``followers`` (the same with
+    winsorised Q1 of purchases made in the month, precision: the model's
+    1 / variance of that mean), ``followers`` (the same with
     y = mean winsorised Q2 of purchases DISCLOSED in the month; empty without a
     ``q2`` column) and ``stocks`` (month, ticker, x: summed edge, n_buyers, y).
     Every frame carries between_member_variance_detected.
@@ -168,8 +177,9 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
         detected = hyper["between_member_variance_detected"]
 
         def cross_section(rows: pd.DataFrame, outcome: str) -> pd.DataFrame:
-            y = rows[outcome].clip(*limits).groupby(rows["person_id"]).mean().rename("y")
-            joined = table[["posterior_mean"]].join(y, how="inner")
+            # The outcome is a member-month unit like the ones the score is built from.
+            outcomes = member_months(rows, limits, outcome).set_index("person_id")
+            joined = table[["posterior_mean"]].join(outcomes[["y", "k"]], how="inner")
             return pd.DataFrame(
                 {
                     "month": month,
@@ -177,6 +187,8 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
                     "between_member_variance_detected": detected,
                     "x_score": joined["posterior_mean"].to_numpy(),
                     "y": joined["y"].to_numpy(),
+                    "precision": 1.0
+                    / (hyper["month_var"] + hyper["episode_var"] / joined["k"].to_numpy(dtype=float)),
                 }
             )
 
@@ -200,7 +212,9 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
             )
         published = followed.loc[disclosed == month]
         if len(published):
-            followers.append(cross_section(published, "q2"))
+            followers.append(
+                cross_section(published.assign(transaction_date=published["disclosure_date"]), "q2")
+            )
 
     def stack(pieces: list[pd.DataFrame]) -> pd.DataFrame:
         if not pieces:

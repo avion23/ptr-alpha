@@ -18,6 +18,9 @@ from datetime import date
 from functools import lru_cache
 from importlib import resources
 
+from analyzer.issuer_resolution import RENAMES
+from analyzer.ticker_resolver import TickerResolver
+
 XLRE_START = date(2015, 10, 8)  # real estate was part of XLF before
 XLC_START = date(2018, 6, 19)  # telecom was part of XLK, media part of XLY before
 SECTOR_ETFS = ("XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU", "XLV", "XLY")
@@ -96,6 +99,10 @@ _SIC_SECTORS: tuple[tuple[int, int, str], ...] = (
     (8700, 8799, "XLI"),    # engineering and management services
 )
 _TELECOM = (4810, 4829)
+_SUCCESSORS = {
+    **{old: new for old, (new, _) in TickerResolver.RENAME_MAP.items()},
+    **{old: new for old, (new, _) in RENAMES.items()},
+}
 
 
 def sic_sector(sic: int, day: date) -> str | None:
@@ -130,5 +137,10 @@ def sector_benchmark(ticker: str, day: date) -> str | None:
     symbol = str(ticker).strip().upper().replace(".", "-")
     if symbol in SECTOR_ETFS:
         return symbol
-    sic = ticker_sic().get(symbol)
+    table = ticker_sic()
+    sic = table.get(symbol)
+    if sic is None:
+        # A renamed symbol (FB, ANTM) takes the code of the symbol it became.
+        successor = _SUCCESSORS.get(symbol)
+        sic = table.get(successor) if successor else None
     return None if sic is None else sic_sector(sic, day)

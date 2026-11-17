@@ -1,0 +1,18 @@
+{
+ "by_source": {
+  "listing_name": 2770,
+  "registrant_name": 1305,
+  "sec_ticker": 9008
+ },
+ "csv_sha256": "7989dc918cc6e6115efe62a4c7dd7e3a14cc317c484decaa8c36d365a90e084e",
+ "delisted_symbols_name_matched": 2848,
+ "retrieved": "2026-11-17",
+ "sic_point_in_time": false,
+ "sources": [
+  "sec_issuers.csv.gz",
+  "listed_securities.csv.gz",
+  "https://www.sec.gov/Archives/edgar/cik-lookup-data.txt",
+  "https://data.sec.gov/submissions/CIK##########.json"
+ ],
+ "tickers": 13083
+}

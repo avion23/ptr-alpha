@@ -123,6 +123,8 @@ class EndToEndChecksTest(TestCase):
 
         conn = Connection()
         self.assertTrue(house_ingestion_freshness(conn, date(2026, 11, 17)).ok)
+        conn.newest = datetime(2026, 11, 17)
+        self.assertTrue(house_ingestion_freshness(conn, date(2026, 11, 17)).ok)
         conn.newest = datetime(2026, 11, 18)
         self.assertFalse(house_ingestion_freshness(conn, date(2026, 11, 17)).ok)
 

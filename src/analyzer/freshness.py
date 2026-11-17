@@ -127,7 +127,7 @@ def house_ingestion_freshness(
         f"newest house_pdf/gemini_ocr disclosure {newest} ({age}d before "
         f"last completed session {expected}; limit {max_age_days}d; fix: "
         "refresh --all-years)",
-        0 <= age <= max_age_days,
+        newest <= today and age <= max_age_days,
     )
 
 

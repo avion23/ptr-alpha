@@ -101,7 +101,7 @@ def test_lossless_cache_matches_typed_instrument_projection(stored, instrument, 
     typed, findings = normalize_rows('1', parsed.member, parsed.transactions, '2024-02-01', 'Jane Doe', digest)
     assert not findings
     normalized, errors = ops._normalize_ocr_rows('1', parsed.member, typed, date(2024, 2, 1),
-                                                artifact_sha256=digest, ingestion_generation='g')
+                                                artifact_sha256=digest, ingestion_generation='g', read_lane='gemini')
     assert not errors
     projected, = normalized
     assert (projected['instrument_type'], projected['strike_price'], projected['amount_raw'], projected['raw_owner']) == (
@@ -280,7 +280,7 @@ def test_parenthetical_ticker_retains_provenance(stored, asset, expected):
     parsed = common.parse_gemini_output(
         f'MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\n{asset} | Purchase | 01/15/24 | N/A | A')
     rows, errors = ops._normalize_ocr_rows('1', parsed.member, [{**tx, 'source_occurrence': 1} for tx in parsed.transactions], date(2024, 2, 1),
-                                         artifact_sha256=digest, ingestion_generation='g')
+                                         artifact_sha256=digest, ingestion_generation='g', read_lane='gemini')
     assert not errors
     row, = rows
     assert tuple(row[key] for key in ('ticker', 'raw_ticker', 'ticker_candidate', 'ticker_origin')) == expected

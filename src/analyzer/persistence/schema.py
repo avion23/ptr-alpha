@@ -250,6 +250,9 @@ def _ensure_transaction_columns(conn: duckdb.DuckDBPyConnection) -> None:
 
         "ingestion_generation": "VARCHAR",
         "artifact_sha256": "VARCHAR",
+        # Which reader produced an OCR row (glm / gemini / manual); ``source``
+        # stays ``gemini_ocr`` for all of them, the scoring-filter family.
+        "read_lane": "VARCHAR",
     }
     for column, column_type in required_columns.items():
         if column not in existing_columns:

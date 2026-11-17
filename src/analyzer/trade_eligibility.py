@@ -76,14 +76,14 @@ def purchase_below_ptr_floor_reason(source, transaction_type, amount_midpoint):
 
 _LEGACY_UNSUPPORTED_ASSET_RE = re.compile(
     r"\b(?:mutual fund|index fund|exchange-traded fund|money market|treasury|"
-    r"government securit|corporate bond|municipal bond|real estate|cryptocurrency|"
+    r"government securit|corporate bond|municipal bond|cryptocurrency|"
     r"private equity|limited partnership|stock\s*option|option\s*type)\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_ASSET_RE = re.compile(
     r"\[(?:CT|CS|GS|OT)\]|\b(?:mutual fund|index fund|exchange-traded fund|etf|"
     r"money market|treasury|government securit|corporate bond|municipal bond|"
-    r"real estate|cryptocurrency|bitcoin|btc|ethereum|litecoin|solana|ripple|"
+    r"cryptocurrency|bitcoin|btc|ethereum|litecoin|solana|ripple|"
     r"xrp|usdc|ski\s+mask\s+dog|the\s+graph|sui|private equity|"
     r"limited partnership|stock\s*option|option\s*type)\b",
     re.IGNORECASE,
@@ -104,6 +104,24 @@ _ST_CRYPTO_VEHICLE_RE = re.compile(
 
 
 
+
+
+_BARE_TICKER_NAME_RE = re.compile(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?")
+
+
+def ticker_from_asset_name(ticker_origin, raw_asset_class, asset_description) -> str | None:
+    """The ticker a Senate row carries as its whole asset name, else None.
+
+    Senate eFD rows of class ``Stock`` with no ticker column and an asset name
+    that is only a ticker ("NVDA"). The symbol still goes through the ticker
+    resolver, which rejects acquired, quarantined and malformed ones.
+    """
+    if _normalize_ticker_text(ticker_origin) != "MISSING":
+        return None
+    if _normalize_ticker_text(raw_asset_class) != "STOCK":
+        return None
+    name = asset_description.strip() if isinstance(asset_description, str) else ""
+    return name if _BARE_TICKER_NAME_RE.fullmatch(name) else None
 
 
 def _normalize_ticker_text(value) -> str | None:
@@ -224,8 +242,13 @@ def prepare_trades(
         option_class = classify_option(
             instrument_type, raw_asset_class, asset_description, raw_asset_description
         )
+        named_ticker = (
+            ticker_from_asset_name(ticker_origin, raw_asset_class, asset_description)
+            if _normalize_ticker_text(ticker_value) is None
+            else None
+        )
         reason = _equity_rejection_reason(
-            ticker_origin,
+            None if named_ticker is not None else ticker_origin,
             row_source,
             raw_asset_class,
             asset_description,
@@ -239,7 +262,7 @@ def prepare_trades(
             resolved_symbols.append(None)
             exclusion_reasons.append(reason)
         else:
-            ticker = _normalize_ticker_text(ticker_value)
+            ticker = _normalize_ticker_text(ticker_value) or named_ticker
             is_option = option_class in _ADMITTED_OPTION_CLASSES
             if ticker is None and is_option:
                 # The underlying stated in the description (CALL/{SYM},

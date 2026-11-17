@@ -35,6 +35,9 @@ EXEMPT = {
     "scripts/audit_generation.py:_get_unresolved_house_doc_ids": 1,  # Current ingestion audit.
     "scripts/audit_generation.py:check_canary_counts": 1,  # Current canary inventory.
     "scripts/audit_generation.py:check_date_domain": 6,  # Validate stored date domains, not decisions.
+    "scripts/audit_delta.py:read_house_db_sets": 2,  # Read-only delta audit: DB house rows vs official archives.
+    "scripts/audit_delta.py:read_senate_db_docs": 2,  # Read-only delta audit: DB senate rows vs eFD window.
+    "scripts/audit_delta.py:_read_ticker_tx": 2,  # Read-only delta audit: price coverage vs transaction spans.
     "scripts/audit_generation.py:check_duplicate_policy": 1,  # Economic-duplicate audit.
     "scripts/audit_generation.py:check_source_identity_duplicates": 2,  # Shared source-identity invariant.
     "scripts/audit_generation.py:check_house_generation_activation": 2,  # Current activation audit.

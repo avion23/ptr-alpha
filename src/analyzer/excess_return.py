@@ -225,6 +225,8 @@ def session_close(
 def _certified_generation(state: tuple[float, object, object, object]) -> str | None:
     """Generation id of an endpoint close, or None unless it is a certified adjusted close."""
     _, generation_id, status, basis = state
+    if status is None or pd.isna(status):
+        return None
     match Comparability(status):
         case Comparability.UNKNOWN:
             return None

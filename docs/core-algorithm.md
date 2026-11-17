@@ -68,7 +68,7 @@ With A_buy and A_sell the stocks-by-members 0/1 matrices of active purchases and
 - expected excess = mu + edge
 - P(alpha_k > mu | trades) = Phi(edge / sqrt(sigma^2 + edge variance))
 
-A purchase or sale is active at `as_of` while disclosure date <= as_of <= disclosure date + 90 days. The window runs from publication, the earliest the public can act; the member score itself still measures Q1 from the transaction date. A sale by a member who is a good judge counts against the stock; a member who both bought and sold the stock in the window nets to zero in the edge but still adds to the variance. The sign is symmetric: a sale by a member below the average (m < mu) adds to the edge. `stock_signal` returns sale-only stocks too; `recommend` lists only stocks with at least one active buyer and prints how many it left out. Members without a posterior add 0 to the edge and are counted as unscored buyers.
+A purchase or sale is active at `as_of` while disclosure date <= as_of <= disclosure date + 90 days. The window runs from publication, the earliest the public can act; the member score itself still measures Q1 from the transaction date. A sale by a member who is a good judge (m > mu) counts against the stock; a member who both bought and sold the stock in the window nets to zero in the edge but still adds to the variance. A sale by a member below the average (m < mu) is floored at zero by the formula: it changes no edge term (the code implements exactly this floor), but it still adds to the variance. `stock_signal` returns sale-only stocks too; `recommend` lists only stocks with at least one active buyer and prints how many it left out. Members without a posterior add 0 to the edge and are counted as unscored buyers.
 
 Assumptions and where they fail:
 

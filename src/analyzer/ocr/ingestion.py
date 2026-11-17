@@ -12,6 +12,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -140,22 +141,6 @@ def require_ocr_schema(conn):
             + ", ".join(missing)
         )
     return existing
-
-
-# Amount range midpoint estimates (for amount_midpoint column)
-AMOUNT_MIDPOINTS = {
-    "A": 8000,
-    "B": 32500,
-    "C": 75000,
-    "D": 175000,
-    "E": 375000,
-    "F": 750000,
-    "G": 3000000,
-    "H": 15000000,
-    "I": 37500000,
-    "J": 50000000,
-    "K": 1000000,
-}
 
 
 def get_ocr_work_items(
@@ -1946,7 +1931,7 @@ def canonical_ocr_projection(rows):
     from analyzer.ocr.common import _strict_date
 
     date_columns = {"transaction_date", "disclosure_date", "official_filing_date",
-                    "available_date", "notification_date"}
+                    "available_date", "notification_date", "expiry_date"}
     projected = []
     for row in rows:
         item = {}
@@ -1961,6 +1946,8 @@ def canonical_ocr_projection(rows):
                 item[column] = parsed.isoformat()
             elif column in {"amount_midpoint", "strike_price"}:
                 item[column] = float(value)
+                if not math.isfinite(item[column]):
+                    raise ValueError(f"nonfinite final number: {column}")
             elif column == "acceptance_datetime":
                 item[column] = value.isoformat() if hasattr(value, "isoformat") else str(value)
             else:

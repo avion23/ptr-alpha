@@ -27,6 +27,7 @@ Every piece of work serves the chain filings -> rows -> ticker, member, price ->
 - `refresh` and the cron jobs fetch and parse electronic filings only. They never call a vision model.
 - Canonical data lives in `data/congress.duckdb`, with one writer at a time (owner lock). Readers use the snapshot named in `data/congress.duckdb.published.json`.
 - A trade is usable for scoring only when it has a person id, a resolved ticker and a price series. The share of purchases with all three is the main data-quality number; `member-score` prints it.
+- Scoring reads a source set (`--sources electronic|scanned|all`). The default is `electronic` (electronic House plus Senate), because a hand audit found many errors in scanned transcriptions. `docs/core-algorithm.md` records the measurement.
 - A price generation is comparable when its returns agree at 1e-3. One valid fetch certifies it, and the weekly price merge does not demote it.
 - `src/` never imports from `scripts/`.
 

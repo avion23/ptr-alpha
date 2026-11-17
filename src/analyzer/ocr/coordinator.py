@@ -528,7 +528,8 @@ def run_pipeline(
                 return (work.archive_year, work.generation_id, work.doc_id, work.artifact_sha256)
 
             def escalate(result, state):
-                if state != "needs_review" or result.work.lane not in lanes:
+                if (state != "needs_review" or result.work.lane not in lanes
+                        or result.outcome is ExtractionOutcome.RETRY_WAIT):
                     return
                 old = result.work
                 if (binding(old) not in eligible

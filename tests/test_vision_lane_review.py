@@ -148,6 +148,16 @@ def test_three_consecutive_parse_failures_stop_the_lane(env, monkeypatch):
     assert summary["unavailable_lanes"] == ["glm"]
 
 
+def test_retry_exhaustion_does_not_spend_a_fourth_attempt_in_another_lane(env, monkeypatch):
+    db, root = env
+    _unread_scope(db, root, 1)
+    attempts = _failing_provider(monkeypatch, "connection reset", 1e-9)
+    coordinator.run_pipeline(
+        root, [2025], database=db, local_workers=0, gemini_workers=1, glm_workers=1,
+    )
+    assert attempts == ["d0"] * 3
+
+
 def test_a_chunk_cannot_report_pages_it_was_not_sent(monkeypatch):
     # Together these outputs cover the PDF, but page 9 was invented by the
     # first request, which received only pages 1..8.

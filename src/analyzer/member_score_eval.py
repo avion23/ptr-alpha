@@ -197,7 +197,10 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
             members.append(cross_section(bought, "q1"))
             signal = stock_signal(bought.assign(q1_entry_close=math.nan), table, hyper)
             signal = signal.loc[signal["n_scored"] >= 1]
-            outcome = bought["q1"].clip(*limits).groupby(bought["ticker"]).mean()
+            # The stock's own excess return: a put's q1 is the negative of it.
+            outcome = (
+                (bought["q1"].clip(*limits) * bought["side"]).groupby(bought["ticker"]).mean()
+            )
             stocks.append(
                 pd.DataFrame(
                     {

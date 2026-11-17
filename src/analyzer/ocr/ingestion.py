@@ -607,7 +607,7 @@ def extract_ticker(asset, *, explicit_only=False):
         match = re.search(pattern, text)
         if match:
             ticker = match.group(1)
-            if ticker not in {"LLC", "LP", "LLP", "INC", "ETF", "ST", "MF", "OT"}:
+            if ticker not in {"LLC", "LP", "LLP", "INC", "ETF", "ST", "MF", "OT", "THE", "NEW", "CMN", "COM"}:
                 return ticker
     return None
 

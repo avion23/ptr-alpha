@@ -129,3 +129,23 @@ def test_trade_days_after_signature_date_is_admitted_but_misread_year_is_not():
     )
     assert [tx["date"] for tx in valid] == ["04/10/2017"]
     assert rejections == {"date_out_of_window": 1}
+
+
+def test_placeholder_example_and_unreadable_rows_are_named_and_dropped():
+    from analyzer.ocr.common import _strict_date
+
+    txs = [_tx(), _tx(asset="Please see the attached"), _tx(asset="SEE SCHEDULES ATTACHED"),
+           _tx(asset="JEE SCHEDULE ATTACHED"), _tx(asset="unknown (company name illegible)")]
+    valid, rejections = validate_transactions("9107906", "Jane Doe", txs, "2026-02-09", "Jane Doe")
+    assert len(valid) == 1
+    assert rejections == {"invalid_asset": 3, "unreadable_asset": 1}
+    assert str(_strict_date("06-Oct-2015")) == "2015-10-06"
+    assert _strict_date("6 Oct 15") is not None and _strict_date("31-Feb-2015") is None
+
+
+def test_parenthetical_word_is_not_a_ticker():
+    from analyzer.ocr.ingestion import extract_ticker
+
+    assert extract_ticker("WALT DISNEY COMPANY (THE) CMN") is None
+    assert extract_ticker("TIX COMPANIES INC (NEW) CMN") is None
+    assert extract_ticker("Apple Inc. (AAPL)") == "AAPL"

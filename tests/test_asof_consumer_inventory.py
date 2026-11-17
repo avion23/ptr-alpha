@@ -57,6 +57,8 @@ EXEMPT = {
     "src/analyzer/ocr/coordinator.py:_has_canonical_rows": 1,  # Stored results and empty reads never replace a document that already has canonical rows.
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 1,  # Determines whether only legacy first-gen rows are present.
     "scripts/repair_ocr_amounts_lane_2026-11-17.py:repair_amounts": 1,  # One-off data repair reads the stored transactions table it rewrites.
+    "scripts/repair_ocr_rows_2026-11-17.py:main": 5,  # One-off data repair of stored OCR rows (archives what it removes).
+    "scripts/rank_ocr_rereads_2026-11-17.py:main": 2,  # Read-only re-read ranking over stored OCR rows.
     "scripts/repair_ocr_amounts_lane_2026-11-17.py:main": 1,  # One-off data repair summary of the stored table.
     "scripts/rebuild_staged.py:_canonical_view_diff_counts": 1,  # View-equivalence audit.
     "scripts/rebuild_staged.py:_house_inventory_rows": 1,  # Ingestion inventory.

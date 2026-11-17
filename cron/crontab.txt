@@ -1,7 +1,7 @@
 # Source of truth for this repo's cron jobs (insider-trading).
 # Install / update with:  bash cron/install.sh        (dry run, shows diff)
 #                         bash cron/install.sh -y     (apply, backs up first)
-# cron/install.sh substitutes @REPO@ with the checkout root when installing.
+# cron/install.sh replaces the repo-path placeholder in the job lines with the checkout root.
 # The live crontab is verified against this file daily by scripts/doctor.py
 # (check: crontab.contract) — editing the live crontab by hand will be
 # reported as drift within one day.

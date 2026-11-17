@@ -84,16 +84,15 @@ def parse_house_archives(
     data_dir: str | Path,
     *,
     force: bool,
-) -> list[int]:
-    """Use one rolling window and one owner across every acquired archive."""
+) -> None:
+    """Use one rolling window and one owner across every acquired archive.
+
+    Unresolved filings are reported once, by ``complete_house_refresh``."""
     from analyzer.ocr.coordinator import run_pipeline
 
     run_pipeline(data_dir, archive_years, database=transaction_source.db,
                  local_workers=transaction_source.parallel_workers,
                  refresh_recipe=force)
-    return [year for year in archive_years
-            if (generation := transaction_source.db.get_latest_house_generation(year)) is None
-            or transaction_source.db.get_unresolved_house_doc_ids(year, generation)]
 
 
 def complete_house_refresh(

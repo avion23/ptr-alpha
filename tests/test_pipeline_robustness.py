@@ -177,7 +177,7 @@ def test_refresh_fails_closed_for_unresolved_house_ptr(tmp_path):
 
     assert result.exit_code == 1, result.output
     assert "1 unresolved PDFs (P-123)" in result.output
-    assert "FAILED steps: parse:2024, unresolved_house:2024" in result.output
+    assert "FAILED steps: unresolved_house:2024" in result.output
     ctx.transaction_source.db.mark_house_generation_parse_complete.assert_not_called()
 
 

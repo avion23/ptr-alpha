@@ -247,14 +247,11 @@ def refresh(
         )
 
     print(f"[2/3] Parsing cached House PDF archives {label}...")
-    failed_steps.extend(
-        f"parse:{archive_year}"
-        for archive_year in parse_house_archives(
-            app_ctx.transaction_source,
-            archive_years,
-            app_ctx.settings.data.data_dir,
-            force=force_full_reparse,
-        )
+    parse_house_archives(
+        app_ctx.transaction_source,
+        archive_years,
+        app_ctx.settings.data.data_dir,
+        force=force_full_reparse,
     )
 
     print("[3/3] Activating resolved generations; publishing final status")

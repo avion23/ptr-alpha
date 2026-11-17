@@ -119,3 +119,13 @@ def test_variant_spelling_persists_metadata_form():
     assert len(valid) == 1
     assert valid[0]["member"] == "Michael T. McCaul"
     assert rejections == {}
+
+
+def test_trade_days_after_signature_date_is_admitted_but_misread_year_is_not():
+    # 20007016: signed 2017-04-06, trades listed 04/10/2017 (source text).
+    valid, rejections = validate_transactions(
+        "20007016", "Pete Sessions", [_tx(date="04/10/2017"), _tx(date="04/10/2018")],
+        "2017-04-06", "Pete Sessions",
+    )
+    assert [tx["date"] for tx in valid] == ["04/10/2017"]
+    assert rejections == {"date_out_of_window": 1}

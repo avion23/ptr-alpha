@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
+from analyzer.ocr.contracts import ExtractionLane
 
 import pytest
 
@@ -44,7 +45,7 @@ def test_timeout_boundary_rejects_nonfinite_or_nonpositive_values(timeout):
 ])
 def test_invalid_final_sql_date_drops_only_its_row(invalid, reason):
     work = SimpleNamespace(doc_id="1", member="Jane Doe", filing_date="2025-01-20",
-                           artifact_sha256="a" * 64, generation_id="g")
+                           artifact_sha256="a" * 64, generation_id="g", lane=ExtractionLane.GLM)
     normalized, _ = normalization.normalize_rows(
         work.doc_id, work.member, [row(expiry_date="02/21/25"), row(**invalid)],
         work.filing_date, work.member, work.artifact_sha256)
@@ -59,7 +60,7 @@ def test_nonfinite_amount_midpoint_is_neutralized_upstream():
     validate_transactions then rejects the amount-less row with a finding, so
     the projection never sees the invalid value and its siblings survive."""
     work = SimpleNamespace(doc_id="1", member="Jane Doe", filing_date="2025-01-20",
-                           artifact_sha256="a" * 64, generation_id="g")
+                           artifact_sha256="a" * 64, generation_id="g", lane=ExtractionLane.GLM)
     normalized, findings = normalization.normalize_rows(
         work.doc_id, work.member, [row(expiry_date="02/21/25"),
                                    row(amount_raw="9" * 400)],

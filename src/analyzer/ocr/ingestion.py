@@ -1865,7 +1865,10 @@ def _normalize_ocr_rows(
             parsed_notification = _strict_date(tx.get("notif_date"))
             tx_date = parsed_date.isoformat() if parsed_date else None
             notification_date = parsed_notification.isoformat() if parsed_notification else None
+            # A trade is never disclosed before it happened (filing date is the signature date).
             disclosure_date = filing_date or notification_date or tx_date
+            if tx_date and disclosure_date:
+                disclosure_date = max(_strict_date(disclosure_date).isoformat(), tx_date)
             disclosed_ticker = extract_ticker(tx["asset"], explicit_only=True)
             ticker_candidate = None
             if disclosed_ticker:

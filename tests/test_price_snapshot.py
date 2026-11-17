@@ -7,11 +7,21 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from analyzer.persistence.database import Database
 from analyzer.price_snapshot import PriceSnapshot, create_snapshot, save_snapshot
 
 from .conftest import put_prices
+
+
+@pytest.mark.parametrize("value", [float("inf"), -float("inf"), 0.0, -1.0])
+def test_supplied_snapshot_prices_reject_invalid_observations(value):
+    prices = pd.DataFrame({"AAPL": [value]}, index=pd.DatetimeIndex(["2024-01-02"]))
+    with pytest.raises(ValueError, match="finite and positive"):
+        create_snapshot(
+            None, ["AAPL"], date(2024, 1, 2), date(2024, 1, 2), prices=prices
+        )
 
 
 class TestPriceSnapshot(unittest.TestCase):

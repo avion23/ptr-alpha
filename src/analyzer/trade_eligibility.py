@@ -411,6 +411,11 @@ _OCC_SYMBOL_RE = re.compile(r"\b([A-Z]{1,5})\d{6}([CP])\d{1,8}(?:\.\d+)?\b")
 _OPTION_SLASH_SYMBOL_RE = re.compile(
     r"\b(?:calls?|puts?)\s*/\s*([A-Z]{1,5}(?:[.\-][A-Z]{1,2})?)\b", re.IGNORECASE
 )
+_OPTION_SLASH_NON_EQUITY_SYMBOLS = frozenset(
+    {"CALL", "CALLS", "PUT", "PUTS", "USD", "EUR", "JPY", "GBP", "CHF",
+     "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK", "DKK",
+     "INR", "KRW", "BRL", "MXN", "ZAR"}
+)
 _OCC_ROOT_RE = re.compile(r"\b([A-Z]{1,5})\d{6}[CP]\d{1,8}(?:\.\d+)?\b", re.IGNORECASE)
 _OPTION_BRACKET_RE = re.compile(r"\[op\]", re.IGNORECASE)
 _STOCK_BRACKET_RE = re.compile(r"\[st\]", re.IGNORECASE)
@@ -488,9 +493,24 @@ def classify_option(
     )
     if not matched:
         return _OPTION_CLASS_NONE
+    # Guards suppress discovery, not direction after option context is known.
+    # Remove only the guarded phrases, retaining e.g. "put ... (see note)".
+    direction_text = _OPTION_GUARD_RE.sub(" ", description)
+    call_word = bool(_CALL_WORD_RE.search(direction_text))
+    put_word = bool(_PUT_WORD_RE.search(direction_text))
     # Step 4: direction resolution, first hit wins, exhaustive.
     if structured == "short_sale":
         return _OPTION_CLASS_SHORT_SALE_AMBIGUOUS
+    if (
+        call_word and put_word
+        and structured not in {"call", "put"}
+        and not (
+            instrument in _OPTION_INSTRUMENT_TYPES
+            and instrument.startswith(("call", "put"))
+        )
+        and occ is None
+    ):
+        return _OPTION_CLASS_UNCLASSIFIABLE
     if (
         structured == "put"
         or instrument.startswith("put")
@@ -528,7 +548,8 @@ def extract_underlying_symbol(description) -> str | None:
             return None
     slash = _OPTION_SLASH_SYMBOL_RE.search(description)
     if slash is not None:
-        return slash.group(1).upper()
+        symbol = slash.group(1).upper()
+        return None if symbol in _OPTION_SLASH_NON_EQUITY_SYMBOLS else symbol
     occ = _OCC_ROOT_RE.search(description)
     if occ is not None:
         return occ.group(1).upper()
@@ -633,7 +654,6 @@ def _canonical_member_or_blank(value) -> str:
     if not isinstance(value, str):
         return ""
     return member_identity_key(value)
-
 
 
 

@@ -484,7 +484,7 @@ def _bundle_bytes(bundle):
 def test_sweep_publishes_fresh_immutable_bundle_and_consumer_accepts_hashes(
     tmp_path, monkeypatch, capsys
 ):
-    from scripts import rebuild_staged, senate_sweep
+    from scripts import senate_sweep
     from scripts.senate_sweep import SenateSweepError
 
     initial_calls = _install_fake_sweep_source(monkeypatch)
@@ -505,19 +505,9 @@ def test_sweep_publishes_fresh_immutable_bundle_and_consumer_accepts_hashes(
         (old_bundle / "report_inventory.jsonl").read_text().splitlines()[0]
     )
     assert inventory["ingestion_generation"] == old_id
-    verification = rebuild_staged._verify_artifact_files(manifest, old_bundle)
+    verification = senate_sweep._verify_artifact_files(manifest, old_bundle)
     assert verification["mismatches"] == []
     assert verification["files_checked"] == 2
-
-    class FakeDatabase:
-        def persist_source_refresh(self, **kwargs):
-            self.kwargs = kwargs
-            return len(kwargs["transactions"])
-
-    db = FakeDatabase()
-    ingested = rebuild_staged._ingest_senate(old_bundle, manifest, db)
-    assert ingested["inserted_transactions"] == 13
-    assert db.kwargs["ingestion_generation"] == old_id
 
     # A changed producer cannot rebind the completed ID; refusal occurs before
     # the producer is instantiated, leaving every prior byte and receipt intact.
@@ -567,38 +557,24 @@ def test_sweep_publishes_fresh_immutable_bundle_and_consumer_accepts_hashes(
         == "ABC"
     )
     assert (
-        rebuild_staged._verify_artifact_files(new_manifest, new_bundle)["mismatches"]
+        senate_sweep._verify_artifact_files(new_manifest, new_bundle)["mismatches"]
         == []
     )
     assert _bundle_bytes(old_bundle) == original_bytes
     assert not list(root.glob(".senate-sweep-*"))
 
 
-def test_failed_canary_bundle_never_reaches_persistence(tmp_path, monkeypatch):
-    from scripts import rebuild_staged
-
+def test_failed_canary_bundle_is_marked_canary_failed(tmp_path, monkeypatch):
     _install_fake_sweep_source(monkeypatch, canaries_pass=False)
     root = tmp_path / "senate"
     generation = "gen-failed-canary"
     assert run_sweep(
         generation, root, date(2026, 1, 1), date(2026, 1, 31), "exact"
     ) == 2
-    bundle = root / generation
-    bundle_manifest = json.loads((bundle / "manifest.json").read_text())
+    bundle_manifest = json.loads((root / generation / "manifest.json").read_text())
     assert bundle_manifest["status"] == "canary_failed"
     assert bundle_manifest["canary_expect"] == "exact"
     assert bundle_manifest["canaries"]["passed"] is False
-
-    class FakeDatabase:
-        writes = 0
-
-        def persist_source_refresh(self, **_kwargs):
-            self.writes += 1
-
-    db = FakeDatabase()
-    with pytest.raises(ValueError, match="status is not complete"):
-        rebuild_staged._ingest_senate(bundle, bundle_manifest, db)
-    assert db.writes == 0
 
 
 def test_cli_default_generation_is_a_current_attempt_id(tmp_path, monkeypatch):
@@ -859,9 +835,9 @@ def test_merge_window_dedupes_and_quarantines_when_chunk_quarantined(tmp_path):
     assert manifest["status"] == "quarantined"
     assert manifest["summary"]["found"] == 1  # deduped
     assert manifest["quarantine"]["missing"]["unavailable"] == 1
-    from scripts import rebuild_staged
+    from scripts import senate_sweep
 
-    verification = rebuild_staged._verify_senate_artifact_files(manifest, merged)
+    verification = senate_sweep._verify_senate_artifact_files(manifest, merged)
     assert verification["mismatches"] == []
     assert verification["files_checked"] == 2  # includes the hashed empty transactions file
 

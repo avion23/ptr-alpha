@@ -32,7 +32,7 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/trade_eligibility.py` | Which rows are usable equity purchases or sales, with the exclusion reason |
 | `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), row validation and admission |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
-| `scripts/` | Price refresh and certification, doctor, Senate sweep, staged rebuild, audit and one-off migration tools |
+| `scripts/` | Price refresh and certification, doctor, Senate sweep, audit and one-off migration tools |
 | `cron/` | The three scheduled jobs (weekly prices, House acquisition, daily doctor); `cron/crontab.txt` is the source of truth, see `cron/README.md` |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |

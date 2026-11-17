@@ -36,7 +36,7 @@ import re
 import sys
 import tempfile
 from datetime import date, datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
@@ -569,6 +569,188 @@ def _parse_date(value: str) -> date:
     return date.fromisoformat(value)
 
 
+def _verify_artifact_files(manifest: dict, base: Path) -> dict:
+    """Verify every artifact path in a sibling manifest against its sha256."""
+    results = {"files_checked": 0, "mismatches": []}
+    if not isinstance(manifest, dict):
+        return results
+    artifacts = (
+        manifest.get("artifacts")
+        or manifest.get("files")
+        or manifest.get("staged_files_sha256")
+        or {}
+    )
+    if not isinstance(artifacts, dict):
+        return results
+    if manifest.get("staged_files_sha256") and not (
+        manifest.get("artifacts") or manifest.get("files")
+    ):
+        # staged_files_sha256 maps relative path -> sha256 string.
+        artifacts = {
+            name: {"path": name, "sha256": value}
+            for name, value in artifacts.items()
+        }
+    _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+    for name, meta in artifacts.items():
+        if isinstance(meta, str):
+            if _HEX64.fullmatch(meta):
+                expected_sha = meta
+                path = base / name
+            else:
+                # Filename reference without a per-file hash claim; verify
+                # existence only (value hashes are checked by the ingester).
+                path = base / meta
+                results["files_checked"] += 1
+                if not path.exists():
+                    results["mismatches"].append(f"{name}: missing ({meta})")
+                continue
+        elif isinstance(meta, dict):
+            expected_sha = meta.get("sha256")
+            path = base / (meta.get("path") or name)
+        else:
+            continue
+        if not expected_sha or not isinstance(expected_sha, str):
+            continue
+        if not path.exists():
+            results["mismatches"].append(f"{name}: missing")
+            continue
+        actual = sha256_file(path)[0]
+        results["files_checked"] += 1
+        if actual != expected_sha:
+            results["mismatches"].append(f"{name}: sha {actual[:16]} != {expected_sha[:16]}")
+    return results
+
+
+def _verify_senate_artifact_files(manifest: dict, base: Path) -> dict:
+    """Require the Senate bundle's file-hash claims before consuming it.
+
+    The generic sibling verifier intentionally tolerates diagnostic manifests
+    without file hashes. Senate persistence is different: its inventory and
+    normalized transactions must always have source-declared byte hashes, and
+    staged paper PDFs must remain bound to their inventory rows.
+    """
+    results = {"files_checked": 0, "mismatches": []}
+    if not isinstance(manifest, dict):
+        results["mismatches"].append("Senate manifest is not an object")
+        return results
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict):
+        results["mismatches"].append("Senate manifest has no artifact claims")
+        return results
+
+    required = {"report_inventory.jsonl", "transactions.jsonl"}
+    malformed = False
+    for name in sorted(required - artifacts.keys()):
+        results["mismatches"].append(f"{name}: missing required Senate hash claim")
+        malformed = True
+    for name, meta in artifacts.items():
+        if (
+            not isinstance(name, str)
+            or not isinstance(meta, dict)
+            or meta.get("file") != name
+            or not isinstance(meta.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", meta["sha256"]) is None
+            or isinstance(meta.get("bytes"), bool)
+            or not isinstance(meta.get("bytes"), int)
+            or meta["bytes"] < 0
+        ):
+            results["mismatches"].append(
+                f"{name!r}: malformed Senate artifact hash claim"
+            )
+            malformed = True
+            continue
+        relative = PurePosixPath(name)
+        if (
+            relative.is_absolute()
+            or relative.as_posix() != name
+            or "\\" in name
+            or any(part in ("", ".", "..") for part in relative.parts)
+        ):
+            results["mismatches"].append(f"{name}: unsafe Senate artifact path")
+            malformed = True
+            continue
+        path = base.joinpath(*relative.parts)
+        current = base
+        path_invalid = False
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                results["mismatches"].append(f"{name}: symlink Senate artifact path")
+                malformed = True
+                path_invalid = True
+                break
+        if path_invalid:
+            continue
+        if path.exists() and not path.is_file():
+            results["mismatches"].append(f"{name}: Senate artifact is not a file")
+            malformed = True
+
+    if malformed:
+        return results
+
+    # Hash verification is deliberately reused; only the Senate-specific
+    # required-claim and raw-paper binding contract is stricter here.
+    results = _verify_artifact_files(manifest, base)
+    if results["mismatches"]:
+        return results
+    for name, meta in artifacts.items():
+        if (base / name).stat().st_size != meta["bytes"]:
+            results["mismatches"].append(f"{name}: byte-size mismatch")
+
+    paper_files: set[str] = set()
+    try:
+        for line in (base / "report_inventory.jsonl").read_text().splitlines():
+            if not line:
+                raise ValueError("blank report inventory line")
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("report inventory row is not an object")
+            if row.get("outcome") != "paper_only":
+                if row.get("paper_artifact_sha256") is not None:
+                    raise ValueError("nonpaper row declares a paper artifact hash")
+                continue
+            source_record_id = row.get("source_record_id")
+            paper_sha = row.get("paper_artifact_sha256")
+            if (
+                not isinstance(source_record_id, str)
+                or not source_record_id
+                or source_record_id in (".", "..")
+                or "/" in source_record_id
+                or "\\" in source_record_id
+                or not isinstance(paper_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", paper_sha) is None
+            ):
+                raise ValueError("paper-only row has malformed raw artifact binding")
+            name = f"papers/{source_record_id}.pdf"
+            claim = artifacts.get(name)
+            if not isinstance(claim, dict) or claim["sha256"] != paper_sha:
+                raise ValueError(f"{name}: paper hash claim does not match inventory")
+            if name in paper_files:
+                raise ValueError(f"{name}: duplicate paper inventory binding")
+            paper_files.add(name)
+    except (OSError, ValueError) as exc:
+        results["mismatches"].append(f"report_inventory.jsonl: invalid paper binding ({exc})")
+        return results
+
+    declared_papers = {name for name in artifacts if name.startswith("papers/")}
+    if declared_papers != paper_files:
+        results["mismatches"].append(
+            "Senate paper artifact claims do not match paper-only inventory rows"
+        )
+    papers_dir = base / "papers"
+    if papers_dir.is_symlink() or (papers_dir.exists() and not papers_dir.is_dir()):
+        results["mismatches"].append("papers: invalid Senate artifact directory")
+    elif papers_dir.is_dir():
+        actual_papers = {
+            path.relative_to(base).as_posix() for path in papers_dir.glob("*.pdf")
+        }
+        if actual_papers != paper_files:
+            results["mismatches"].append(
+                "staged Senate paper files do not match declared inventory bindings"
+            )
+    return results
+
+
 def merge_window(window_dir: Path, generation: str | None = None) -> int:
     """Consolidate ``chunk-*`` subdirectory sweeps into one window staging.
 
@@ -593,10 +775,6 @@ def merge_window(window_dir: Path, generation: str | None = None) -> int:
         prefix=".senate-merge-", dir=window_dir.parent
     ) as temp:
         bundle_dir = Path(temp)
-        from scripts.rebuild_staged import (  # noqa: PLC0415
-            _verify_senate_artifact_files,
-        )
-
         inventory: list[dict] = []
         transactions: list[dict] = []
         papers: list[dict] = []

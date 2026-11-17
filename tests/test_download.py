@@ -832,15 +832,11 @@ def test_parse_cached_pdfs_isolates_per_pdf_cascade_failures(
         db.close()
 
 
-def test_failed_reparse_preserves_terminal_run_rows_and_generation_audit(
+def test_failed_reparse_preserves_terminal_run_rows(
     tmp_path, monkeypatch
 ):
     from analyzer.ocr import workers
     from analyzer.parsing.cascade import ParserCascadeError
-    from scripts.audit_generation import (
-        check_house_generation_activation,
-        check_parse_counts_match_persisted,
-    )
 
     source, db = _pipeline_source(tmp_path, monkeypatch, ["stable"], filing_date="2021-01-03")
     generation = "captured-g1"
@@ -922,8 +918,6 @@ def test_failed_reparse_preserves_terminal_run_rows_and_generation_audit(
             """
         ).fetchall()
         unresolved = db.get_unresolved_house_doc_ids(2021, generation)
-        parse_audit = check_parse_counts_match_persisted(db.conn)
-        generation_audit = check_house_generation_activation(db.conn)
     finally:
         source.close()
         db.close()
@@ -931,8 +925,6 @@ def test_failed_reparse_preserves_terminal_run_rows_and_generation_audit(
     assert runs == [("success", 1)]
     assert rows == [("AAPL", generation, artifact_sha)]
     assert unresolved == []
-    assert parse_audit.passed, parse_audit.violations
-    assert generation_audit.passed, generation_audit.violations
 
 
 def test_engine_error_detail_only_flags_dedicated_sentinel():

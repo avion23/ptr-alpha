@@ -1,7 +1,7 @@
 """Z.AI vision lane (internal name ``glm``): client, page renders, staging record.
 
-One OpenAI-compatible chat-completions request reads all page images of one
-document. Settings come from the environment:
+OpenAI-compatible chat-completions requests read one document, in chunks of at
+most eight pages for the Z.AI low-effort model. Settings come from the environment:
 
 * ``VISION_B_BASE_URL``, ``VISION_B_MODEL`` (required)
 * ``VISION_B_API_KEY`` (optional bearer token)
@@ -169,6 +169,12 @@ class VisionBConfig:
     api_key: str | None = None
     timeout: float | None = None
 
+    def __post_init__(self) -> None:
+        if self.timeout is not None and (
+            not math.isfinite(self.timeout) or self.timeout <= 0
+        ):
+            raise VisionReadError(ReadErrorKind.CONFIG, f"invalid {VISION_B_TIMEOUT_ENV}: must be finite positive seconds")
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> VisionBConfig:
         source = os.environ if env is None else env
@@ -186,10 +192,6 @@ class VisionBConfig:
                 timeout = float(raw_timeout)
             except ValueError:
                 timeout = 0.0
-            if not math.isfinite(timeout) or timeout <= 0:
-                raise VisionReadError(
-                    ReadErrorKind.CONFIG, f"invalid {VISION_B_TIMEOUT_ENV}: {raw_timeout!r}"
-                )
         api_key = str(source.get(VISION_B_API_KEY_ENV) or "").strip() or None
         return cls(base_url=base_url, model=model, api_key=api_key, timeout=timeout)
 
@@ -224,21 +226,7 @@ def read_pages(
         prompt = PROMPT + _CHUNK_BINDING.format(
             chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total)
         text = _read_one_request(chunk, prompt, config, response_sink)
-        text = _absolute_page_numbers(text, start)
-        try:
-            declared = [
-                int(line.split(":", 1)[1].strip()) for line in text.splitlines()
-                if line.strip().upper().startswith("PAGE:")
-            ]
-        except ValueError as exc:
-            raise VisionReadError(ReadErrorKind.PARSE, "visionb invalid chunk page marker") from exc
-        expected = list(range(start + 1, start + len(chunk) + 1))
-        if sorted(declared) != expected:
-            raise VisionReadError(
-                ReadErrorKind.PARSE,
-                f"visionb chunk page coverage mismatch: expected {expected}, got {declared}",
-            )
-        texts.append(text)
+        texts.append(_absolute_page_numbers(text, start, len(chunk)))
     return _merge_chunk_outputs(texts)
 
 
@@ -306,17 +294,16 @@ def _read_one_request(
     return text
 
 
-def _absolute_page_numbers(text: str, offset: int) -> str:
-    """Renumber a chunk that answered with 1-based positions despite the binding.
-
-    Applied only when every declared PAGE marker is exactly 1..N of this
-    chunk: any other layout is left untouched for the strict parser to judge.
-    """
-    declared = [int(match.group(1)) for match in re.finditer(r"(?m)^PAGE: (\d+)\s*$", text)]
-    if offset == 0 or not declared or sorted(declared) != list(range(1, len(declared) + 1)):
-        return text
-    return re.sub(
-        r"(?m)^PAGE: (\d+)\s*$", lambda match: f"PAGE: {int(match.group(1)) + offset}", text)
+def _absolute_page_numbers(text: str, offset: int, page_count: int) -> str:
+    """Bind every page marker to this chunk, allowing exact 1-based positions."""
+    marker = r"(?im)^[ \t]*PAGE:[ \t]*(\d+)[ \t]*$"
+    declared = [int(match.group(1)) for match in re.finditer(marker, text)]
+    if offset and sorted(declared) == list(range(1, page_count + 1)):
+        text = re.sub(marker, lambda match: f"PAGE: {int(match.group(1)) + offset}", text)
+        declared = [page + offset for page in declared]
+    if sorted(declared) != list(range(offset + 1, offset + page_count + 1)):
+        raise VisionReadError(ReadErrorKind.PARSE, "visionb chunk page coverage does not match supplied images")
+    return text
 
 
 def _merge_chunk_outputs(texts: list[str]) -> str:
@@ -329,7 +316,10 @@ def _merge_chunk_outputs(texts: list[str]) -> str:
     for text in texts[1:]:
         lines = text.splitlines()
         index = 0
-        while index < len(lines) and lines[index].split(":", 1)[0] in {"SCHEMA", "MEMBER", "PAGES"}:
+        while index < len(lines) and (
+            not lines[index].strip()
+            or lines[index].strip().split(":", 1)[0].upper() in {"SCHEMA", "MEMBER", "PAGES"}
+        ):
             index += 1
         merged += "\n" + "\n".join(lines[index:])
     return merged

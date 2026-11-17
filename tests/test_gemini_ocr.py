@@ -137,6 +137,21 @@ def _seed_accepted_history(doc_id, transactions, db_path):
     return len(rows)
 
 
+def test_normalize_tx_type_accepts_partial_sale_codes():
+    """Every reader spelling of the PTR Partial Sale box is a Sale claim
+    (audit L3: 730 stored `S (partial)` occurrences were dropped as
+    invalid_transaction_type before the compact code was accepted)."""
+    from analyzer.ocr.common import _normalize_tx_type
+
+    assert _normalize_tx_type("S (partial)") == "Sale"
+    assert _normalize_tx_type("Partial Sale") == "Sale"
+    assert _normalize_tx_type("Sale (Partial)") == "Sale"
+    assert _normalize_tx_type("S") == "Sale"
+    assert _normalize_tx_type("P") == "Purchase"
+    assert _normalize_tx_type("E") == "Exchange"
+    assert _normalize_tx_type("TRANSFER") is None
+
+
 def test_normalize_date_accepts_slash_and_hyphen_formats():
     assert normalize_date("1/5/24") == "2024-01-05"
     assert normalize_date("01-05-2024") == "2024-01-05"

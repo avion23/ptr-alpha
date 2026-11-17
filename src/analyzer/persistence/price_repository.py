@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import Enum
 from functools import lru_cache
-from itertools import combinations
 from types import MappingProxyType
 from typing import Final
 
@@ -470,7 +469,7 @@ class PriceRepository:
             )
 
         # Local import: price_source imports the database, which imports this module.
-        from analyzer.price_source import certify_generations_jointly
+        from analyzer.price_source import certify_adjusted_price_generations
 
         state = evidence._states.get(symbol)
         served_generation, served_status = state if state else (None, None)
@@ -530,22 +529,19 @@ class PriceRepository:
                 int(pd.Timestamp(created).value) if pd.notna(created) else -1
             )
 
-        if len(frames) < 2:
-            if not frames and rejected_values:
+        if not frames:
+            if rejected_values:
                 reason = WindowUnavailableReason.INVALID_GENERATION_EVIDENCE
                 detail = "stored window closes or adjustment factors are invalid"
-            elif not frames and rejected_endpoints:
+            elif rejected_endpoints:
                 reason = WindowUnavailableReason.ENDPOINTS_UNAVAILABLE
                 detail = "no adjusted generation contains both exact endpoint dates"
-            elif not frames and rejected_basis:
+            elif rejected_basis:
                 reason = WindowUnavailableReason.NO_ADJUSTED_GENERATION
                 detail = "no stored window generation uses the adjusted-close basis"
             else:
-                reason = WindowUnavailableReason.INSUFFICIENT_GENERATIONS
-                detail = (
-                    f"{len(frames)} valid stored window generation(s); two distinct "
-                    "stored generations are required for certification"
-                )
+                reason = WindowUnavailableReason.NO_ADJUSTED_GENERATION
+                detail = "no valid stored adjusted generation"
             return WindowUnavailable(
                 reason,
                 detail,
@@ -593,56 +589,43 @@ class PriceRepository:
                 {"ex_date": action_dates.dt.normalize(), "cash_amount": amounts}
             )
 
-        pairs = list(combinations(sorted(frames), 2))
-
-        def pair_recency(pair):
-            return (
-                tuple(sorted(created_at[generation] for generation in pair)),
-                tuple(sorted(pair)),
-            )
-
-        ordered_pairs = sorted(
-            pairs,
-            key=lambda pair: (served_generation in pair, *pair_recency(pair)),
+        # One internally valid fetch certifies a window. Prefer the served
+        # scale; otherwise try newest evidence first, without requiring another
+        # fetch to agree or letting a bad alternate invalidate good evidence.
+        ordered_generations = sorted(
+            frames,
+            key=lambda generation: (
+                generation == served_generation, created_at[generation], generation
+            ),
             reverse=True,
         )
         certifications = {}
         selected = None
-        for pair in ordered_pairs:
-            pair_certification = certify_generations_jointly(
-                {generation: frames[generation] for generation in pair}, actions
+        for generation in ordered_generations:
+            certification = certify_adjusted_price_generations(
+                {generation: frames[generation]}, actions
             )
-            certifications[pair] = pair_certification
-            if pair_certification.get("certified"):
-                selected = (pair, pair_certification)
+            certifications[generation] = certification
+            if certification["certified"]:
+                selected = (generation, certification)
                 break
 
         if selected is None:
             details = tuple(
                 {
-                    "generations": pair,
-                    "reason": certifications[pair].get("reason", "uncertified"),
-                    "stats": certifications[pair].get("stats", {}),
+                    "generations": (generation,),
+                    "reason": certification["reason"],
+                    "stats": certification["stats"],
                 }
-                for pair in pairs
-            )
-            reason = (
-                WindowUnavailableReason.INSUFFICIENT_WINDOW_OBSERVATIONS
-                if entry == exit_day
-                else WindowUnavailableReason.WINDOW_NOT_COMPARABLE
+                for generation, certification in certifications.items()
             )
             return WindowUnavailable(
-                reason,
-                "no stored generation pair certifies this exact window",
+                WindowUnavailableReason.WINDOW_NOT_COMPARABLE,
+                "no valid stored generation certifies this exact window",
                 {"pairs": details},
             )
 
-        selected_pair, certification = selected
-        generation_id = (
-            served_generation
-            if served_generation in selected_pair
-            else certification["generation_id"]
-        )
+        generation_id, certification = selected
         selected = frames[generation_id].set_index("date")
         entry_row = selected.loc[pd.Timestamp(entry)]
         exit_row = selected.loc[pd.Timestamp(exit_day)]
@@ -652,7 +635,7 @@ class PriceRepository:
         )
         evidence = {
             "scope": "requested_window",
-            "generation_pair": tuple(selected_pair),
+            "generation_pair": (generation_id,),
             "certification": certification,
             "served_generation": served_generation,
             "served_global_comparability": served_status,

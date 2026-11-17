@@ -123,6 +123,48 @@ def test_one_valid_fetch_certifies_and_invalid_fetches_are_skipped():
     assert not certify_adjusted_price_generations({}, no_dividends)["certified"]
 
 
+def test_invalid_session_date_rejects_entire_generation_instead_of_dropping_row():
+    fetch = _certification_fetch([100.0, 101.0, 102.0])
+    fetch["date"] = ["2024-01-02", "not-a-date", "2024-01-04"]
+    result = certify_adjusted_price_generations(
+        {"bad": fetch}, pd.DataFrame(columns=["ex_date", "cash_amount"])
+    )
+    assert not result["certified"]
+    assert result["invalid_generations"] == ["bad"]
+
+
+@pytest.mark.parametrize(
+    ("ex_date", "amount"),
+    [("not-a-date", 1.0), ("2024-01-03", float("nan")),
+     ("2024-01-03", float("inf")), ("2024-01-03", 0.0), ("2024-01-03", -1.0)],
+)
+def test_invalid_dividend_evidence_cannot_certify(ex_date, amount):
+    result = certify_adjusted_price_generations(
+        {"only": _certification_fetch([100.0, 101.0, 102.0])},
+        pd.DataFrame({"ex_date": [ex_date], "cash_amount": [amount]}),
+    )
+    assert not result["certified"]
+    assert "invalid dates or amounts" in result["reason"]
+
+
+def test_certification_normalizes_exchange_local_session_dates():
+    fetch = _certification_fetch([100.0, 101.0, 102.0])
+    fetch["date"] = fetch["date"].dt.tz_localize("America/New_York")
+    result = certify_adjusted_price_generations(
+        {"only": fetch}, pd.DataFrame(columns=["ex_date", "cash_amount"])
+    )
+    assert result["certified"]
+
+
+def test_nonfinite_reconstructed_raw_close_does_not_certify():
+    result = certify_adjusted_price_generations(
+        {"bad": _certification_fetch([1e300, 1e300], [1e-100, 1e-100])},
+        pd.DataFrame(columns=["ex_date", "cash_amount"]),
+    )
+    assert not result["certified"]
+    assert "invalid reconstructed raw closes" in result["reason"]
+
+
 def test_dividend_reconstruction_uses_prior_session_raw_close():
     # $1 distribution from a $100 pre-ex-date close creates a 0.99 backward
     # factor; after the ex-date the factor is 1 and adjusted closes are flat.
@@ -306,6 +348,29 @@ def test_first_generation_of_a_ticker_is_served_comparable():
     assert merge.action is MergeAction.PROMOTED
     assert merge.state[:3] == ("AAA", "g1", Comparability.COMPARABLE)
     assert merge.added.tolist() == [100.0, 101.0]
+
+
+@pytest.mark.parametrize("close", [float("inf"), float("nan"), 0.0, -1.0])
+def test_invalid_incoming_close_cannot_be_promoted(close):
+    with pytest.raises(ValueError, match="finite positive values"):
+        merge_generation("AAA", None, "bad", _frame([100.0, close]))
+
+
+def test_duplicate_incoming_sessions_cannot_be_promoted():
+    incoming = _frame([100.0, 101.0])
+    incoming.index = pd.DatetimeIndex(["2024-01-02", "2024-01-02"])
+    with pytest.raises(ValueError, match="unique ordered session dates"):
+        merge_generation("AAA", None, "bad", incoming)
+
+
+def test_scaling_overflow_keeps_served_generation_comparable():
+    served = _served(_frame([1e308, 1e308], factor=1e308))
+    incoming = _frame([1.0, 1.0, 2.0], factor=1.0)
+    merge = merge_generation("AAA", served, "bad", incoming)
+    assert merge.action is MergeAction.REJECTED
+    assert merge.added.empty
+    assert merge.state[:3] == ("AAA", served.generation, Comparability.COMPARABLE)
+    assert merge.state[3] == "bad"
 
 
 def test_scale_equivalent_fetch_extends_the_served_history_on_the_served_level():

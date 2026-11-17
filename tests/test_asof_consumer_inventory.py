@@ -48,8 +48,6 @@ EXEMPT = {
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 1,  # Determines whether only legacy first-gen rows are present.
     "scripts/repair_ocr_amounts_lane_2026-11-17.py:repair_amounts": 1,  # One-off data repair reads the stored transactions table it rewrites.
     "scripts/repair_ocr_rows_2026-11-17.py:main": 5,  # One-off data repair of stored OCR rows (archives what it removes).
-    "scripts/repair_unbound_generation_rows.py:<module>": 2,  # One-off repair: finds and copies the rows a carried parse run counts.
-    "scripts/repair_unbound_generation_rows.py:repair": 2,  # Same repair; inserts the copies.
     "scripts/reread_diff.py:rows_by_doc": 1,  # Read-only before/after comparison of named filings.
     "scripts/reread_diff.py:main": 2,  # Read-only before/after comparison outside the named filings.
     "scripts/reread_run.py:canonical_counts": 1,  # Per-batch row counts of the filings being re-read, for the progress log.

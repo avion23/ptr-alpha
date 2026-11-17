@@ -119,9 +119,7 @@ terminal parses are not evidence that this changed recipe reproduced their rows.
 ## Consolidation and persistence
 
 The unified coordinator owns the writable database. Extraction workers return
-database-free results; they do not open canonical independently. The legacy
-`scripts/ocr_parallel.py` entry point delegates to that coordinator, accepting
-only `--data-dir`, `--years`, and `--workers`. Readers resolve one immutable
+database-free results; they do not open canonical independently. Readers resolve one immutable
 published version and keep it pinned for the read. Missing publication while
 an owner is active is an explicit error.
 
@@ -193,7 +191,6 @@ Run:
 
 ```bash
 ptr-alpha --verbose parse --year 2026
-ptr-alpha --verbose parse --year 2026 --gemini-ocr
 ```
 
 Useful parser debug records now include bounded messages such as:

@@ -32,7 +32,8 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/trade_eligibility.py` | Which rows are usable equity purchases or sales, with the exclusion reason |
 | `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), row validation and admission |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
-| `scripts/` | Price refresh and certification, doctor, rebuild and audit tools |
+| `scripts/` | Price refresh and certification, doctor, Senate sweep, staged rebuild, audit and one-off migration tools |
+| `cron/` | The three scheduled jobs (weekly prices, House acquisition, daily doctor); `cron/crontab.txt` is the source of truth, see `cron/README.md` |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |
 
@@ -49,7 +50,7 @@ The canonical DuckDB contains several kinds of data:
 | Parser telemetry | parser version, attempted engines, raw extracted row count, persisted row count, errors |
 | Senate source reports | parsed/paper-only/unavailable/failed reports and row accounting |
 | Market data | daily adjusted close by ticker/date |
-| OCR cache | optional validated Gemini OCR responses for unresolved House PDFs |
+| Vision-lane readings | stored model transcriptions of scanned House PDFs, row admission outcomes |
 
 `canonical_transactions` exposes accepted rows from the active House generation plus canonical non-House sources. Normal reads exclude rows whose transaction date is after their disclosure date because those are usually OCR/date-order errors.
 
@@ -140,8 +141,8 @@ Common commands:
 | --- | --- |
 | `ptr-alpha fetch --year 2026` | Acquire/reconcile official House archive PDFs |
 | `ptr-alpha parse --year 2026` | Parse cached House PDFs into a generation |
-| `ptr-alpha parse --year 2026 --gemini-ocr` | Add optional Gemini recovery for unresolved PDFs |
-| `ptr-alpha refresh --year 2026` | Official House fetch + deterministic parse; never calls a vision model |
+| `ptr-alpha parse --year 2026 --gemini-ocr` | Explicit, billable Gemini lane slot for unresolved PDFs; the scanned-filing lane is `pipeline --glm-workers` |
+| `ptr-alpha refresh --year 2026` | Official House fetch + deterministic parse (the cron job runs this; it calls no vision model) |
 | `ptr-alpha fill-tickers --manifest NEW.json [--sec-file FILE] [--data-dir data] [--dry-run]` | Fill missing canonical tickers by name against the current snapshot and SEC file; writes a new source-bound manifest and publishes one snapshot |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
@@ -172,11 +173,6 @@ using one working-database connection. A plan
 computed from an older published version is never reused for mutation. If
 ownership is busy, request a handoff; do not retry against a snapshot as a
 write substitute.
-
-`scripts/ocr_parallel.py` delegates to `analyzer.ocr.coordinator.run_pipeline`;
-it no longer starts a competing database writer. Its supported arguments are
-`--data-dir`, `--years`, and `--workers` (Gemini slots). Unsupported legacy
-arguments fail rather than silently broadening work or forcing partial results.
 
 ## Data quality and validation status
 

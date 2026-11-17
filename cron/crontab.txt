@@ -12,7 +12,3 @@ CRON_TZ=UTC
 30 4 * * 2,6 @REPO@/cron/acquire_house.sh
 0 5 * * * @REPO@/cron/daily_doctor.sh
 # END insider-trading
-
-# DISABLED 2026-10-18: staging Gemini cron wrote year DBs nothing ever merged
-# into canonical. No scheduled transcription exists; vision reads are explicit runs.
-## 0 4 * * * @REPO@/data/logs/gemini-cron/daily.sh

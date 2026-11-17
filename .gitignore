@@ -45,18 +45,6 @@ Thumbs.db
 *.temp
 *.log
 
-# Analysis outputs (regeneratable)
-member_rankings.csv
-top_signals.csv
-recent_*.csv
-
-# Script outputs (regeneratable, machine-specific paths)
-blotter_reconcile_output.json
-
-# Desloppify tool state
-.desloppify/
-scorecard.png
-
 # Cache files
 http_cache.sqlite
 *.sqlite
@@ -73,11 +61,8 @@ config.toml
 # Ralph loop state
 .opencode/
 
-# Build/profiling artifacts
-CodeResources
-profile_sweep.py
-uv.lock
-.opencode/ralph-loop.local.md
-.worktrees/
-.venv-marker/
 staging/
+
+# Local scratch
+scorecard.png
+.worktrees/

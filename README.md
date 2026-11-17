@@ -142,7 +142,7 @@ Common commands:
 | `ptr-alpha parse --year 2026` | Parse cached House PDFs into a generation |
 | `ptr-alpha parse --year 2026 --gemini-ocr` | Add optional Gemini recovery for unresolved PDFs |
 | `ptr-alpha refresh --year 2026` | Official House fetch + deterministic parse; never calls a vision model |
-| `ptr-alpha fill-tickers --model-dir MODEL --reference-snapshot SNAPSHOT --manifest NEW.json --data-dir data` | Apply missing ticker fills from the accepted frozen v2 resolver and publish one snapshot; writes a new source-bound manifest |
+| `ptr-alpha fill-tickers --manifest NEW.json [--sec-file FILE] [--data-dir data] [--dry-run]` | Fill missing canonical tickers by name against the current snapshot and SEC file; writes a new source-bound manifest and publishes one snapshot |
 | `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
 | `ptr-alpha member-score --as-of 2026-11-01` | Estimate members' Q1 purchase-return posteriors |
 | `ptr-alpha recommend --as-of 2026-11-01 --top 25` | Rank active stocks by summed member posterior edge |

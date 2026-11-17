@@ -38,10 +38,9 @@ def database_owner(db_path, purpose):
             raise OwnershipError(
                 f"Database already has a writer owner: {path} "
                 f"(requested by: {purpose}). "
-                "For maintenance, stop/drain the current owner at the repository CLI "
-                "boundary and wait for ownership release. Run maintenance against "
-                f"the working database {path}, not a published snapshot; then "
-                "republish a snapshot before resuming readers on the new version."
+                "One writer at a time: wait for it to release the owner lock and "
+                "retry; never bypass the lock. Readers are not affected, they use "
+                "the published snapshot."
             ) from exc
         try:
             yield lease

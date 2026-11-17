@@ -740,3 +740,53 @@ def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int | None:
     rows = int(conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0])
     conn.execute("DROP TABLE prices")
     return rows
+
+
+def drop_price_generations_repeating_served(conn: duckdb.DuckDBPyConnection) -> tuple[int, int]:
+    """Delete the stored values of generations that only repeat the served one.
+
+    Extending a served history stores the whole merged history under a new
+    generation id, so every superseded generation stays behind as a copy.
+    A generation is removed only when each of its rows is present in its
+    ticker's served generation with the same close, adjustment factor and
+    basis; the served and the alternate generation are never touched. The
+    ``price_generations`` header stays, so an id in an old receipt still
+    resolves. Returns (generations, value rows) removed; idempotent. The caller
+    owns the database lock and the snapshot publication.
+    """
+    if not PriceRepository(conn).has_generation_store():
+        return (0, 0)
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("""
+            CREATE OR REPLACE TEMP TABLE repeated_price_generations AS
+            SELECT v.ticker, v.generation, COUNT(*) AS value_rows
+            FROM price_generation_values v
+            JOIN price_generation_state s
+              ON s.ticker = v.ticker
+             AND s.served_generation <> v.generation
+             AND s.alternate_generation IS DISTINCT FROM v.generation
+            LEFT JOIN price_generation_values served
+              ON served.ticker = v.ticker
+             AND served.generation = s.served_generation
+             AND served.date = v.date
+             AND served.close = v.close
+             AND served.adjustment_factor IS NOT DISTINCT FROM v.adjustment_factor
+             AND served.basis IS NOT DISTINCT FROM v.basis
+            GROUP BY v.ticker, v.generation
+            HAVING COUNT(*) = COUNT(served.date)
+        """)
+        generations, rows = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(value_rows), 0) FROM repeated_price_generations"
+        ).fetchone()
+        conn.execute("""
+            DELETE FROM price_generation_values v
+            USING repeated_price_generations r
+            WHERE v.ticker = r.ticker AND v.generation = r.generation
+        """)
+        conn.execute("DROP TABLE repeated_price_generations")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return (int(generations), int(rows))

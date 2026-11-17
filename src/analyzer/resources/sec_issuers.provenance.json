@@ -1,0 +1,15 @@
+{
+ "company_tickers_sha256": "057ddf20b30c45c5743c3bafdbb41de569bd5ea09a73732ca8cce9cbd14f9f80",
+ "csv_sha256": "f416f8c8c1d9af5d8285713361a5c6367c69a3609588e18519caf958b7644416",
+ "issuers": 7996,
+ "note": "sic is the code EDGAR reports today; names are dated by EDGAR's formerNames",
+ "retrieved": "2026-11-17",
+ "sic_point_in_time": false,
+ "sources": [
+  "https://www.sec.gov/files/company_tickers.json",
+  "https://data.sec.gov/submissions/CIK{cik:010d}.json",
+  "https://www.sec.gov/Archives/edgar/cik-lookup-data.txt"
+ ],
+ "with_sic": 6893,
+ "with_ticker": 7996
+}

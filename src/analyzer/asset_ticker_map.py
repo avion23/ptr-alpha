@@ -358,11 +358,13 @@ def asset_reason(description: str, instrument_type: str = "") -> str | None:
     text = f"{description} {instrument_type}".upper()
     for reason, pattern in (
         ("option", r"\b(?:OPTIONS?|CALL|PUT|STRIKE|WARRANTS?)\b"),
-        ("private", r"\b(?:PRIVATE|NON.PUBLIC|LLC|LIMITED PARTNERSHIP)\b"),
+        # House asset-type codes: OI ownership interest, OL other (LLC), PS non-public
+        # stock, HN hedge/private equity fund, RP real property.
+        ("private", r"\b(?:PRIVATE|NON.PUBLIC|LLC|LIMITED PARTNERSHIP)\b|\[(?:OI|OL|PS|HN|RP)\]"),
         ("treasury", r"\b(?:TREASUR\w*|T[- ]?BILL|T[- ]?NOTE|GOVERNMENT SECURITIES)\b|\[GS\]"),
-        ("debt", r"\b(?:BONDS?|NOTES?|MUNI\w*|DEBENTURES?|MTN|DUE|MATUR\w*|HYBRID|PERP(?:ETUAL)?|VAR(?:IABLE)? RT|SUBORD\w*|GUARNT|GUARANTEED|LINKED TO)\b|\[DB\]|\d\s*%"),
-        ("fund", r"\b(?:FUNDS?|ETF|ETN|INDEX|MONEY MARKET|PORTFOLIO|UNIT TRUST|UIT)\b|\[(?:MF|EF)\]"),
-        ("preferred", r"\b(?:PREFERRED|PREF|PFD|DEPOSITARY SHARES)\b"),
+        ("debt", r"\b(?:BONDS?|NOTES?|MUNI\w*|DEBENTURES?|MTN|DUE|MATUR\w*|HYBRID|PERP(?:ETUAL)?|VAR(?:IABLE)? RT|SUBORD\w*|GUARNT|GUARANTEED|LINKED TO)\b|\[(?:DB|CS|AB)\]|(?<![\d.])\d{1,2}(?:\.\d+)?\s*%"),
+        ("fund", r"\b(?:FUNDS?|ETF|ETN|INDEX|MONEY MARKET|PORTFOLIO|UNIT TRUST|UIT)\b|\[(?:MF|EF|VA|5P|5C|5F)\]"),
+        ("preferred", r"\b(?:PREFERRED|PREF|PFD|DEPOSITARY SHARES|DEP SHS)\b"),
         ("other_non_equity", r"\b(?:CASH|SWEEP|ANNUITY|REAL ESTATE|CRYPTOCURRENCY|FUTURES?)\b"),
     ):
         if re.search(pattern, text):

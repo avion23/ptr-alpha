@@ -965,13 +965,14 @@ def main():
     try:
         app()
     except AnalyzerError as e:
-        _cli_exit(1, f"Error: {e}")
+        sys.exit(f"Error: {e}")
     except KeyboardInterrupt:
-        _cli_exit(130, "\nOperation cancelled by user")
+        print("\nOperation cancelled by user", file=sys.stderr)
+        sys.exit(130)
     except Exception as e:
         logger = logging.getLogger(__name__)
         logger.exception(f"Unexpected error: {e}")
-        _cli_exit(1)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

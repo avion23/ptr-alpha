@@ -13,14 +13,14 @@ All returns use adjusted closes, with the stock and the benchmark taken on the s
 
 ## Observations
 
-- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call-option purchases count as purchases of the underlying (`option = True` in the episode); the entry close and Q1 are those of the underlying. Puts are excluded (`put_option`; the count is printed). Exchanges, Form 4 and 13F are excluded.
+- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call purchases count as purchases of the underlying and put purchases as short bets on it (`side` -1; Q1 is the negative of the underlying's excess return); the entry close is the underlying's. Sold puts, exercises and index options are excluded by name. Exchanges, Form 4 and 13F are excluded. See "Options" below and `docs/option-scoring-spec.md`.
 - Sales never enter the member score. They enter only the stock signal.
 - Person: Bioguide id from the roster resolver in `src/analyzer/member_names.py`.
 - Episode: (person, resolved ticker, transaction date). Re-filings and duplicate rows collapse into one episode, which keeps the earliest disclosure date. Dollar amounts are not used.
 - Matured at time t: disclosure date < t, Q1 exit date < t, and Q1 priced.
 - Unit: the member-month. A member's matured episodes are winsorised (1st and 99th percentile of the episodes matured at t), buys of one ticker within a calendar month of the transaction date are averaged, and the unit's value x is the mean over the month's k distinct tickers.
 
-Where an option's own return should enter (interface for the options work): `add_returns` in `member_score.py` writes one `q1` per episode and nothing downstream looks at how it was computed. An option episode's approximate return, signed by direction, replaces `q1` (and `q1_entry_close`) there; `prepare_trades` carries the classification in `_is_option` and `build_episodes` aggregates it to the episode's `option` flag, which is where a direction or put flag would be added.
+Option direction flows `prepare_trades` (`_direction`, `_is_option`) -> `build_episodes` (`side`, `option`; `side` is part of the episode key) -> `add_returns` (`q1 = side x excess return`) -> `stock_signal`.
 
 ## Data source
 
@@ -60,14 +60,18 @@ Hyperparameters, from the units matured before t: s_e^2 is the pooled within-mem
 
 Approximations: member-months of one member whose 180-day windows overlap are treated as independent given theta_i, which overstates tau (the split-half check shows by how much); the winsor limits cap large wins.
 
+## Options
+
+Delta-one: no premium, strike or expiry enters the score (leverage inflated the outcome's standard deviation 5 to 30 times and did not improve persistence; measurements in `docs/option-scoring-spec.md`). Call purchase = long, put purchase = short, sold call = a sale, sold put and exercise = excluded. 2026-11-17, snapshot `71ce7f8a`: 448 option episodes (285 call, 163 put; 72 unpriced) among 38,417; every option row is counted once by class and outcome in the `member-score`/`recommend` header. Check 1 (each member once, pp per SD, electronic / all): stock only +0.66 / +0.73; calls long, puts excluded (previous rule) +0.73 / +0.83; signed delta-one (now) +0.78 / +0.89 (SE 0.54 / 0.45). The estimate rises by 0.1 pp/SD with options, well inside one SE; options are 1.2% of episodes. Option-only persistence cannot be estimated (78 member-months of 14 members, SE 8 pp per pp). Two further admissions the same day: rows with `real estate` in the name and a listed ticker (REITs such as ARE, CLNC, ACRE; 131 rows) and Senate rows whose asset name is only a ticker (136 rows).
+
 ## Stock signal (additive)
 
 Stock k has unknown excess return alpha_k with prior N(a0, s0^2); member i's propensity to buy k is log-linear in alpha_k, so alpha_k | {i buys} ~ N(a0 + (theta_i - a0), s0^2), and for buyers who act independently given alpha_k the shifts add. a0 = mu, s0^2 = s_u^2 + s_e^2.
 
-With A_buy and A_sell the stocks-by-members 0/1 matrices of active purchases and sales:
+With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long purchases, active put purchases (a member whose net side on the stock is negative) and sales:
 
-- edge = A_buy (m - mu) - A_sell max(m - mu, 0)
-- edge variance = A_buy v + A_sell (v where m > mu)
+- edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0)
+- edge variance = (A_buy + A_put) v + A_sell (v where m > mu)
 - P(alpha_k > mu | trades) = Phi(edge / sqrt(s0^2 + edge variance))
 
 A member counts once per stock, however many rows or dates the member filed. Confidence enters through the posterior mean: a member with little history is shrunk toward mu and adds little. A purchase or sale is active while disclosure date <= as_of <= disclosure date + 90 days (`ACTIVE_DAYS`). A sale counts against the stock only when the seller is above average; a member who bought and sold nets to zero. Members without a posterior add 0. `recommend` lists stocks with at least one active buyer, ordered by edge, then by number of buyers.

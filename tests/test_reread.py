@@ -89,3 +89,15 @@ def test_reread_batch_reads_each_named_filing_once_and_replaces_its_rows(env, mo
     # The same recipe already re-read this filing: running again reads nothing.
     again = reread.reread_batch(db, root, ["canon"], workers=1, log=lambda _: None)
     assert again["outcomes"] == {"canon": "skipped"} and calls == ["canon"]
+
+
+def test_a_normal_run_decodes_no_stored_result_of_a_resolved_filing(env, monkeypatch):
+    """Cost of a run must not grow with the ~20k stored results: finished ones that cannot change a row are not loaded."""
+    db, root = env
+    canonical_document(db, root)
+    loaded = []
+    real = workers.load_result
+    monkeypatch.setattr(workers, "load_result", lambda path: loaded.append(path) or real(path))
+    monkeypatch.setattr(workers, "extract_document", lambda *a, **k: (_ for _ in ()).throw(AssertionError("dispatched")))
+    coordinator.run_pipeline(root, [2025], database=db, gemini_workers=1)
+    assert loaded == []

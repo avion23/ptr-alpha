@@ -643,7 +643,8 @@ def run_pipeline(
                 stored = db.conn.execute("""SELECT r.path FROM extraction_work w
                     JOIN extraction_results r ON r.result_id = w.result_id
                     WHERE w.status = 'needs_review' AND w.lane IN ('gemini', 'glm', 'manual')
-                    ORDER BY w.updated_at DESC, w.task_id""").fetchall()
+                      AND json_extract_string(w.envelope, '$.doc_id') IN (SELECT UNNEST(?))
+                    ORDER BY w.updated_at DESC, w.task_id""", [sorted(replay_docs)]).fetchall()
                 for path in _replay_order([path for (path,) in stored], replay_docs):
                     receive(path)
                 publication = db.publish_snapshot()
@@ -652,7 +653,20 @@ def run_pipeline(
                         "snapshot": publication}
             # Import durable responses before recovering leases or dispatching
             # replacements. A completed response must not trigger another bill.
-            deliveries = sorted((spool / "results").glob("*.json"))
+            # Only results this run can act on are loaded (a bundle costs ~2 ms to decode; there are
+            # ~20k): deliveries not yet registered (a crash between worker and receipt), and the
+            # needs_review results of documents still unresolved in scope, which current admission
+            # may now accept. Every other registered result is finished and cannot change a row.
+            known = {result_id for (result_id,) in db.conn.execute("SELECT result_id FROM extraction_results").fetchall()}
+            deliveries = [path for path in sorted((spool / "results").glob("*.json")) if path.stem not in known]
+            open_docs = sorted(set().union(*unresolved.values()))
+            deliveries += [Path(path) for (path,) in db.conn.execute("""
+                SELECT DISTINCT r.path FROM extraction_results r
+                JOIN extraction_attempts a ON a.attempt_id = r.attempt_id
+                WHERE r.finished_at IS NOT NULL
+                  AND (r.state = 'needs_review' OR (r.state = 'blocked' AND r.detail = 'extraction recipe changed'))
+                  AND json_extract_string(a.envelope, '$.doc_id') IN (SELECT UNNEST(?))
+                ORDER BY r.path""", [open_docs]).fetchall()]
             # Empty admission must see every durable row report, including a
             # delivery whose hash sorts after the empty response's filename.
             for path in deliveries:

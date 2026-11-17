@@ -138,7 +138,10 @@ def _normalize_tx_type(value: object) -> str | None:
     text = str(value or "").strip().lower()
     if text in {"p", "purchase"}:
         return "Purchase"
-    if text in {"s", "sale", "partial sale", "sale (partial)"}:
+    # "s (partial)" is the compact code readers produce for the PTR Partial
+    # Sale box; it is the same Sale claim as the spelled-out forms (L3 audit:
+    # 730 stored occurrences across 34 filings were dropped without it).
+    if text in {"s", "sale", "partial sale", "sale (partial)", "s (partial)"}:
         return "Sale"
     if text in {"e", "exchange"}:
         return "Exchange"

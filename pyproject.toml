@@ -42,7 +42,7 @@ where = ["src"]
 include = ["analyzer*"]
 
 [tool.setuptools.package-data]
-analyzer = ["resources/*.json"]
+analyzer = ["resources/*.json", "resources/*.csv.gz"]
 
 [tool.ruff.lint.per-file-ignores]
 # E402: standalone scripts bootstrap checkout paths only for entrypoint runs;

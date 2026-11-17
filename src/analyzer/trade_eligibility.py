@@ -417,6 +417,11 @@ _OCC_SYMBOL_RE = re.compile(
 _OPTION_SLASH_SYMBOL_RE = re.compile(
     r"\b(?:calls?|puts?)\s*/\s*([A-Z]{1,5}(?:[.\-][A-Z]{1,2})?)\b", re.IGNORECASE
 )
+_OPTION_SLASH_NON_EQUITY_SYMBOLS = frozenset(
+    {"CALL", "CALLS", "PUT", "PUTS", "USD", "EUR", "JPY", "GBP", "CHF",
+     "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK", "DKK",
+     "INR", "KRW", "BRL", "MXN", "ZAR"}
+)
 _OPTION_BRACKET_RE = re.compile(r"\[op\]", re.IGNORECASE)
 _STOCK_BRACKET_RE = re.compile(r"\[st\]", re.IGNORECASE)
 _OTHER_BRACKET_RE = re.compile(r"\[ot\]", re.IGNORECASE)
@@ -523,7 +528,11 @@ def extract_underlying_symbol(description) -> str | None:
     description = str(description)
     slash = _OPTION_SLASH_SYMBOL_RE.search(description)
     if slash is not None:
-        return slash.group(1).upper()
+        symbol = slash.group(1).upper()
+        # A slash leg that names a direction or a currency is not an equity
+        # underlying ("CALL/PUT FLEX", "Put/USD Call"): resolving it would
+        # fabricate an episode on a symbol with no price series.
+        return None if symbol in _OPTION_SLASH_NON_EQUITY_SYMBOLS else symbol
     occ = _OCC_SYMBOL_RE.search(description)
     if occ is not None:
         return occ.group(1).upper()

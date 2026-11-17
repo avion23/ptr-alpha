@@ -205,6 +205,41 @@ def test_explicit_markers_still_classify_under_guards():
     assert _classify("Apple (AAPL) [OP] (see bond note above)", "call") == "call"
 
 
+@pytest.mark.parametrize(
+    ("member", "description", "instrument"),
+    [
+        pytest.param(
+            "Rohit Khanna", "CALL/PUT FLEX EURO PM @ 220 EXP",
+            "CALL/PUT FLEX EURO PM @ 220 EXP", id="row-524143",
+        ),
+        pytest.param(
+            "Jared Polis", "European JPY Put/USD Call Option",
+            None, id="row-316415",
+        ),
+    ],
+)
+def test_mixed_direction_live_rows_are_unclassifiable(member, description, instrument):
+    # R4: neither mixed direction nor a currency leg establishes bullish equity.
+    rows = _frame([member], [description], [None], instruments=[instrument])
+    assert _classify(description, instrument) == "unclassifiable"
+    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    assert prepared["_exclusion_reason"].tolist() == ["option_unclassifiable"]
+    assert prepared["_is_option"].tolist() == [False]
+    assert prepare_trades(rows, options=True).empty
+
+
+def test_explicit_put_with_incidental_note_is_excluded():
+    # R2/R7: guards suppress discovery, not direction in established option context.
+    rows = _frame(
+        ["Put Buyer"], ["Apple [OP] put option (see note)"], ["AAPL"],
+        instruments=["option"],
+    )
+    prepared = prepare_trades(rows, keep_excluded=True, options=True)
+    assert prepared["_exclusion_reason"].tolist() == ["put_option"]
+    assert prepared["_is_option"].tolist() == [False]
+    assert prepare_trades(rows, options=True).empty
+
+
 def test_lowercase_markers_and_precedence():
     # R15 boundary vectors: lowercase [op], and [ST] + [OP] together.
     assert _classify("Apple (AAPL) [op]") == "call"
@@ -240,6 +275,11 @@ def test_all_none_inputs_classify_none():
         ("CALL/MSFT FLEX EURO PM 460 EXP 09/04/2026", "MSFT"),
         ("PUT/XSP @ 730 EXP 11/20/2026", "XSP"),
         ("CALL/TTE FLEX EURO 60 EXP 12/18/2026", "TTE"),
+        ("CALL/PUT FLEX EURO PM @ 220 EXP", None),
+        ("PUT/CALL FLEX EURO PM @ 220 EXP", None),
+        ("European JPY Put/USD Call Option", None),
+        ("CALL/EUR", None),
+        ("PUT/JPY", None),
         ("SPY160219P00180000", "SPY"),
         ("CALL SEP 23 CBT SOYBEANS", None),
         ("Purchased 50 call options with a strike price of $20", None),

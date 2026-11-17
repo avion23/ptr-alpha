@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 
 from analyzer.excess_return import (
+    BENCHMARK,
+    HORIZON_DAYS,
     StartRule,
     comparable_price_rows,
     endpoint_closes,
@@ -71,12 +73,14 @@ def _price_selections(
     episodes: pd.DataFrame,
     prices: pd.DataFrame,
     initial: pd.DataFrame,
+    horizon_days: int,
+    rule: StartRule,
 ) -> dict:
     """Select bounded, locally certified windows for unresolved Q1 episodes."""
     selections: dict = {}
     requested: dict[int, tuple[str, pd.Timestamp, pd.Timestamp]] = {}
     spy = prices.loc[
-        prices["ticker"].eq("SPY")
+        prices["ticker"].eq(BENCHMARK)
         & prices["comparability_status"].eq(Comparability.COMPARABLE.value)
         & prices["price_generation_basis"].eq(PRICE_BASIS),
         "date",
@@ -93,7 +97,7 @@ def _price_selections(
             selection["window_status"] = "historical_issuer_unavailable"
             continue
 
-        entry, scheduled_exit = return_window(row["transaction_date"], StartRule.ON_OR_AFTER)
+        entry, scheduled_exit = return_window(row["transaction_date"], rule, horizon_days)
         expired = pd.notna(latest_spy) and scheduled_exit <= latest_spy
         if expired:
             requested[index] = (row["ticker"], entry, scheduled_exit)
@@ -147,16 +151,25 @@ def _price_selections(
     return selections
 
 
-def price_episodes(db, episodes: pd.DataFrame) -> pd.DataFrame:
-    """Attach the shared Q1 outcome and endpoint metadata to prepared episodes."""
+def price_episodes(
+    db,
+    episodes: pd.DataFrame,
+    horizon_days: int = HORIZON_DAYS,
+    rule: StartRule = StartRule.ON_OR_AFTER,
+) -> pd.DataFrame:
+    """Attach the shared outcome and endpoint metadata to prepared episodes.
+
+    The window opens at ``transaction_date`` under ``rule`` and runs
+    ``horizon_days`` calendar days.
+    """
     if episodes.empty:
-        return add_returns(episodes, {})
-    tickers = sorted(set(episodes["ticker"]) | {"SPY"})
+        return add_returns(episodes, {}, None, horizon_days, rule)
+    tickers = sorted(set(episodes["ticker"]) | {BENCHMARK})
     prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
-    keys = return_keys(episodes)
+    keys = return_keys(episodes, horizon_days, rule)
     closes = endpoint_closes(prices, keys)
-    initial = add_returns(episodes, closes)
-    selections = _price_selections(db, episodes, prices, initial)
+    initial = add_returns(episodes, closes, None, horizon_days, rule)
+    selections = _price_selections(db, episodes, prices, initial, horizon_days, rule)
     recovered = [
         index for index, selection in selections.items() if selection.get("endpoint_closes")
     ]
@@ -166,6 +179,8 @@ def price_episodes(db, episodes: pd.DataFrame) -> pd.DataFrame:
             episodes.loc[recovered],
             closes,
             {index: selections[index] for index in recovered},
+            horizon_days,
+            rule,
         )
         for column in updated:
             priced.loc[updated.index, column] = updated[column]
@@ -261,6 +276,7 @@ def load_priced_episodes(
     db,
     people: list[dict],
     canonical_date: date,
+    horizon_days: int = HORIZON_DAYS,
 ):
     """Return (priced episodes, person names, row funnel) from a read-only db.
 
@@ -268,7 +284,9 @@ def load_priced_episodes(
     replay frame: the row set is today's corpus, not the one known at each past
     decision; the bulk-loaded corpus has nothing promoted before 2026, so a
     per-decision frame would be empty). Point in time is enforced per episode by
-    its disclosure and Q1-exit dates, not by the row set.
+    its disclosure and outcome-exit dates, not by the row set. Episodes of every
+    source are returned with their ``scanned`` flag; the caller selects a
+    ``SourceSet``.
     """
     with db.canonical_as_of(canonical_date):
         trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
@@ -286,9 +304,27 @@ def load_priced_episodes(
             for person in people
         }
         funnel = purchase_funnel(outcomes, no_person, len(episodes))
+        funnel["episodes_scanned"] = int(episodes["scanned"].sum())
 
-        priced = price_episodes(db, episodes)
+        priced = price_episodes(db, episodes, horizon_days)
         return priced, names, funnel
+
+
+def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON_DAYS) -> pd.DataFrame:
+    """Add ``q2``: the same excess return from the first session AFTER the disclosure date.
+
+    What a follower who acts on publication can capture. Informational: it is
+    never the yardstick of the member score.
+    """
+    follower = price_episodes(
+        db,
+        episodes[["person_id", "ticker", "transaction_date"]].assign(
+            transaction_date=episodes["disclosure_date"]
+        ),
+        horizon_days,
+        StartRule.AFTER,
+    )
+    return episodes.assign(q2=follower["q1"].to_numpy())
 
 
 def load_sale_episodes(db, people: list[dict], canonical_date: date):

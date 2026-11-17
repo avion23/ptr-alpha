@@ -54,7 +54,7 @@ LEDGER_KEYS = (
     "git_sha",
 )
 SCORER_NAME = "analyzer.member_score.stock_signal"
-SCORER_VERSION = "1"
+SCORER_VERSION = "2"  # 2026-11-17: member-month model, 180-day outcome, source sets
 PARSER_NAME = "analyzer.decision_receipts"
 PARSER_VERSION = "1"
 

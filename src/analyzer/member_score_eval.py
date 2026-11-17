@@ -1,76 +1,82 @@
 """Validity checks: do member scores carry forward? Measurements, not gates.
 
-Checks 1 and 2 regress an outcome on a score known before the outcome window
-opens, month by month, then average the monthly slopes (Fama-MacBeth) with a
-Newey-West (lag 3) standard error. Months with tau^2 == 0 have no score spread
-and are skipped and counted.
+Walk-forward by calendar month. At each month start the model (winsor limits,
+hyperparameters, posteriors) is fitted on episodes disclosed and matured before
+that day; nothing later is used. The month's outcome windows open inside the
+month, so no history window overlaps them.
 
-1. Member persistence: each new unit (person, ticker, block of episodes less
-   than 90 days after the block start) is scored as of its own first TRANSACTION
-   date, from units whose disclosure date and Q1 exit are both before that date,
-   so no earlier window overlaps the outcome. Outcome: the unit's mean Q1,
-   winsorised at the limits of the month. Slope on the within-month z-score of
-   the posterior mean (pp per SD). Members need >= 10 matured units.
-2. Stock adding-up: per calendar month of transaction, edge = sum over the
-   month's distinct buyers of a stock of (m_i - mu), posteriors as of the month
-   start; outcome = mean winsorised Q1 of that month's purchases of the stock.
-   Slope in pp per pp (1 under the model; below 1 and falling with buyer count
-   is what herding looks like).
-3. Split-half persistence: each member with >= 5 units in each half has its
-   units (all priced units, winsorised at the limits of all units) split by time
-   into the first n // 2 and the rest; the cross-member correlation of the two
-   half means (Pearson, Spearman, Fisher-z 95% CI) is reported with the value the
-   fitted model implies, mean_i tau^2 / sqrt((tau^2 + sigma^2/n1)(tau^2 + sigma^2/n2)).
+1. Member persistence. Outcome: each member's mean winsorised Q1 over the
+   purchases made in the month. Cross-section over the members who have a
+   posterior, slope on the within-month z-score of the posterior mean (pp per
+   SD), each member counting once. Monthly slopes are averaged (Fama-MacBeth)
+   with a Newey-West standard error whose lag is the number of months the
+   outcome windows overlap (horizon / 30, rounded up).
+2. Follower capture. Same score, same regression, but the outcome is Q2 (the
+   return from the first session after disclosure) and the month is the
+   disclosure month: what someone acting on publication could capture.
+3. Calibration and stock adding-up, both in pp per pp (1 under the model).
+   Calibration: the member cross-sections of check 1 with the posterior mean
+   unscaled. Adding-up: per transaction month and stock, edge = sum over the
+   month's distinct buyers of (m_i - mu); outcome = mean winsorised Q1 of the
+   month's purchases of the stock. Both are one pooled regression with month
+   fixed effects and month-clustered standard errors: months in which the
+   scores barely differ then carry little weight instead of an exploding
+   monthly slope (the Fama-MacBeth form had a standard error of 2.4 to 11.6).
+4. Split-half. Each member with >= 5 traded months in each half: correlation
+   across members of the mean of the first half of their member-months with the
+   mean of the rest, next to the value the fitted model implies.
+
+Months with fewer than MIN_MONTH_OBS points have no usable slope; they are
+skipped and counted, as are months without score spread (tau^2 == 0).
 """
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
-
 from scipy.stats import pearsonr, spearmanr
 
+from analyzer.excess_return import HORIZON_DAYS, ReturnStatus
 from analyzer.member_score import (
-    _UNIT_KEY,
-    assign_blocks,
     estimate_hyperparameters,
-    matured_units,
+    fit_model,
+    member_months,
     member_posteriors,
-    month_model,
-    score_trades,
     stock_signal,
     winsor_limits,
-    winsorise,
 )
-from analyzer.excess_return import ReturnStatus
 
-MIN_UNITS = 10
 MIN_MONTH_OBS = 10
-NEWEY_WEST_LAG = 3
 Z_95 = 1.96
-MDE_MULTIPLIER = 2.8
-MIN_HALF_UNITS = 5
+MIN_HALF_MONTHS = 5
 
 
-def newey_west_se(values: np.ndarray, lag: int = NEWEY_WEST_LAG) -> float:
+def newey_west_se(values: np.ndarray, lag: int) -> float:
     """Bartlett-kernel long-run standard error of the mean of ``values``."""
     x = np.asarray(values, dtype=float)
     n = len(x)
     centred = x - x.mean()
     variance = float(centred @ centred) / n
-    for k in range(1, lag + 1):
+    for k in range(1, min(lag, n - 1) + 1):
         variance += 2 * (1 - k / (lag + 1)) * float(centred[k:] @ centred[:-k]) / n
-    return float(np.sqrt(variance / n))
+    return float(np.sqrt(max(variance, 0.0) / n))
 
 
-def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool) -> dict:
+def overlap_lag(horizon_days: int = HORIZON_DAYS) -> int:
+    """Months over which outcome windows of ``horizon_days`` overlap."""
+    return max(1, math.ceil(horizon_days / 30))
+
+
+def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool, lag: int) -> dict:
     """Mean monthly OLS slope of ``y`` on ``x`` with a Newey-West standard error.
 
-    ``sample`` has month, between_member_variance_detected, the column ``x`` and y. With
-    ``standardise`` x is z-scored within the month (slope per 1 SD of x).
-    Months with fewer than MIN_MONTH_OBS rows, or without detected between-member
-    variance or without spread in x, are skipped and counted. Raises ValueError
-    when too few months remain.
+    ``sample`` has month, between_member_variance_detected, the column ``x`` and
+    y. With ``standardise`` x is z-scored within the month (slope per 1 SD of
+    x). Months with fewer than MIN_MONTH_OBS rows, or without detected
+    between-member variance or spread in x, are skipped and counted. Raises
+    ValueError when too few months remain.
     """
     sample = sample.dropna(subset=[x, "y"])
     slopes, used, skipped_small, skipped_flat = {}, 0, 0, 0
@@ -87,10 +93,10 @@ def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool) -> dict:
         slopes[month] = float(regressor @ group["y"] / (regressor @ regressor))
         used += len(group)
     series = np.array(list(slopes.values()))
-    if len(series) < NEWEY_WEST_LAG + 2:
+    if len(series) < lag + 2:
         raise ValueError(f"only {len(series)} usable months")
     slope = float(series.mean())
-    se = newey_west_se(series)
+    se = newey_west_se(series, lag)
     if not np.isfinite(se) or se <= 0:
         raise ValueError("Newey-West standard error is not positive and finite")
     return {
@@ -101,106 +107,151 @@ def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool) -> dict:
         "n": used,
         "ci_low": slope - Z_95 * se,
         "ci_high": slope + Z_95 * se,
-        "mde": MDE_MULTIPLIER * se,
         "months_too_small": skipped_small,
         "months_without_spread": skipped_flat,
     }
 
 
-def persistence_units(episodes: pd.DataFrame) -> pd.DataFrame:
-    """New units scored at their block's first transaction date.
+def pooled_slope(sample: pd.DataFrame, x: str) -> dict:
+    """Slope of ``y`` on ``x`` in one regression with month fixed effects.
 
-    Columns: month (transaction month), between_member_variance_detected, x_score
-    (posterior mean), x_excess (posterior mean - mu), y (unit mean Q1, winsorised).
-    Only scored members with >= MIN_UNITS matured units are kept.
+    Standard error clustered by month (serial correlation between months is
+    not modelled). Raises ValueError without spread in x.
+    """
+    sample = sample.dropna(subset=[x, "y"])
+    sample = sample.loc[sample["between_member_variance_detected"].astype(bool)]
+    if sample.empty:
+        raise ValueError("no scored rows")
+    month = sample["month"]
+    xc = (sample[x] - sample.groupby(month)[x].transform("mean")).to_numpy(dtype=float)
+    yc = (sample["y"] - sample.groupby(month)["y"].transform("mean")).to_numpy(dtype=float)
+    sxx = float(xc @ xc)
+    if not sxx > 0:
+        raise ValueError("no spread in x within months")
+    slope = float(xc @ yc) / sxx
+    scores = pd.Series(xc * (yc - slope * xc)).groupby(month.to_numpy()).sum()
+    se = float(np.sqrt((scores**2).sum())) / sxx
+    return {
+        "slope": slope,
+        "se": se,
+        "t": slope / se if se > 0 else math.nan,
+        "months": int(month.nunique()),
+        "n": len(sample),
+        "ci_low": slope - Z_95 * se,
+        "ci_high": slope + Z_95 * se,
+    }
+
+
+def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Monthly cross-sections for checks 1-3, each scored with the model known at the month start.
+
+    Returns ``members`` (month, person_id, x_score, y: the member's mean
+    winsorised Q1 of purchases made in the month), ``followers`` (the same with
+    y = mean winsorised Q2 of purchases DISCLOSED in the month; empty without a
+    ``q2`` column) and ``stocks`` (month, ticker, x: summed edge, n_buyers, y).
+    Every frame carries between_member_variance_detected.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
-    priced = priced.assign(block=assign_blocks(priced))
-    outcome = priced.groupby(_UNIT_KEY)["q1"].mean().rename("y")
-    first = priced.sort_values("transaction_date", kind="stable").groupby(_UNIT_KEY).head(1)
-    scored = score_trades(episodes, first["transaction_date"])
-    scored = scored.loc[(scored["score_status"] == "scored") & (scored["n_units"] >= MIN_UNITS)]
-    scored = scored.assign(block=first["block"])
-    scored = scored.join(outcome, on=_UNIT_KEY)
-    return pd.DataFrame(
-        {
-            "month": scored["transaction_date"].dt.to_period("M"),
-            "between_member_variance_detected": scored["between_member_variance_detected"],
-            "x_score": scored["posterior_mean"],
-            "x_excess": scored["posterior_mean"] - scored["hyper_mu"],
-            "y": scored["y"].clip(scored["winsor_low"], scored["winsor_high"]),
-        }
-    )
-
-
-def stock_months(episodes: pd.DataFrame) -> pd.DataFrame:
-    """One row per (transaction month, stock) with edge, buyer count and outcome.
-
-    Posteriors and winsor limits are as of the month start; only stocks with at
-    least one scored buyer are kept. y is the mean winsorised Q1 of the month's
-    purchases of the stock that have a Q1.
-    """
-    rows = []
-    for month, purchases in episodes.groupby(episodes["transaction_date"].dt.to_period("M")):
-        model = month_model(episodes, month.start_time)
-        if model is None:
+    traded = priced["transaction_date"].dt.to_period("M")
+    has_q2 = "q2" in episodes.columns
+    followed = episodes.loc[episodes["q2"].notna()] if has_q2 else episodes.iloc[0:0]
+    disclosed = followed["disclosure_date"].dt.to_period("M")
+    months = sorted(set(traded) | set(disclosed))
+    members, followers, stocks = [], [], []
+    for month in months:
+        try:
+            units, hyper = fit_model(episodes, month.start_time)
+        except ValueError:
             continue
-        limits, hyper = model
-        table = member_posteriors(winsorise(matured_units(episodes, month.start_time), limits), hyper)
-        signal = stock_signal(purchases, table, hyper)
-        priced = purchases.loc[purchases["q1_status"] == ReturnStatus.OK.value]
-        outcome = priced["q1"].clip(*limits).groupby(priced["ticker"]).mean()
-        signal = signal.loc[signal["n_scored"] >= 1]
-        rows.append(
-            pd.DataFrame(
+        limits = (hyper["winsor_low"], hyper["winsor_high"])
+        table = member_posteriors(units, hyper)
+        detected = hyper["between_member_variance_detected"]
+
+        def cross_section(rows: pd.DataFrame, outcome: str) -> pd.DataFrame:
+            y = rows[outcome].clip(*limits).groupby(rows["person_id"]).mean().rename("y")
+            joined = table[["posterior_mean"]].join(y, how="inner")
+            return pd.DataFrame(
                 {
                     "month": month,
-                    "between_member_variance_detected": hyper["between_member_variance_detected"],
-                    "x": signal["edge"],
-                    "n_buyers": signal["n_scored"] + signal["n_unscored"],
-                    "y": outcome.reindex(signal.index),
+                    "person_id": joined.index,
+                    "between_member_variance_detected": detected,
+                    "x_score": joined["posterior_mean"].to_numpy(),
+                    "y": joined["y"].to_numpy(),
                 }
             )
-        )
-    return pd.concat(rows)
+
+        bought = priced.loc[traded == month]
+        if len(bought):
+            members.append(cross_section(bought, "q1"))
+            signal = stock_signal(bought.assign(q1_entry_close=math.nan), table, hyper)
+            signal = signal.loc[signal["n_scored"] >= 1]
+            outcome = bought["q1"].clip(*limits).groupby(bought["ticker"]).mean()
+            stocks.append(
+                pd.DataFrame(
+                    {
+                        "month": month,
+                        "ticker": signal.index,
+                        "between_member_variance_detected": detected,
+                        "x": signal["edge"].to_numpy(),
+                        "n_buyers": signal["n_buyers"].to_numpy(),
+                        "y": outcome.reindex(signal.index).to_numpy(),
+                    }
+                )
+            )
+        published = followed.loc[disclosed == month]
+        if len(published):
+            followers.append(cross_section(published, "q2"))
+
+    def stack(pieces: list[pd.DataFrame]) -> pd.DataFrame:
+        if not pieces:
+            return pd.DataFrame(columns=["month", "between_member_variance_detected", "x_score", "x", "y"])
+        return pd.concat(pieces, ignore_index=True)
+
+    return {"members": stack(members), "followers": stack(followers), "stocks": stack(stocks)}
 
 
 def split_half(episodes: pd.DataFrame) -> dict:
-    """Do a member's earlier units predict the same member's later units?
+    """Do a member's earlier months predict the same member's later months?
 
-    Units are the blocks of all priced episodes, winsorised at the limits of all
-    units. A member with >= 2 * MIN_HALF_UNITS units contributes the mean of its
-    first n // 2 units (by block start, then ticker) and of the rest. Returns the
-    cross-member Pearson and Spearman correlations of the two means, each with a
-    Fisher-z 95% interval (SE 1 / sqrt(n - 3)), n members, and ``implied``: the
-    correlation the fitted model predicts, the mean over those members of
-    tau^2 / sqrt((tau^2 + sigma^2 / n1) (tau^2 + sigma^2 / n2)).
+    Units are the member-months of all priced episodes, winsorised at the limits
+    of all of them. A member with >= 2 * MIN_HALF_MONTHS months contributes the
+    mean of its first n // 2 months and of the rest. Returns the cross-member
+    Pearson and Spearman correlations of the two means, each with a Fisher-z 95%
+    interval (SE 1 / sqrt(n - 3)), n members, and ``implied``: the correlation
+    the fitted model predicts, the mean over those members of
+    tau^2 / sqrt((tau^2 + V1) (tau^2 + V2)) with V the variance of a half mean.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
-    blocks = priced.assign(block=assign_blocks(priced))
-    units = blocks.groupby(_UNIT_KEY, as_index=False).agg(y=("q1", "mean"), n_episodes=("q1", "size"))
-    units = winsorise(units, winsor_limits(units))
+    if priced.empty:
+        raise ValueError("no priced episodes")
+    units = member_months(priced, winsor_limits(priced["q1"]))
     hyper = estimate_hyperparameters(units)
-    units = units.sort_values(["person_id", "block", "ticker"], kind="stable")
+    units = units.assign(
+        variance=hyper["month_var"] + hyper["episode_var"] / units["k"]
+    ).sort_values(["person_id", "month"], kind="stable")
     first, second, implied = [], [], []
     for _, member in units.groupby("person_id"):
         n = len(member)
-        if n < 2 * MIN_HALF_UNITS:
+        if n < 2 * MIN_HALF_MONTHS:
             continue
-        n1, n2 = n // 2, n - n // 2
-        first.append(member["y"].iloc[:n1].mean())
-        second.append(member["y"].iloc[n1:].mean())
-        implied.append(
-            hyper["tau2"]
-            / np.sqrt((hyper["tau2"] + hyper["sigma2"] / n1) * (hyper["tau2"] + hyper["sigma2"] / n2))
-        )
+        cut = n // 2
+        first.append(member["y"].iloc[:cut].mean())
+        second.append(member["y"].iloc[cut:].mean())
+        v1 = member["variance"].iloc[:cut].sum() / cut**2
+        v2 = member["variance"].iloc[cut:].sum() / (n - cut) ** 2
+        implied.append(hyper["tau2"] / np.sqrt((hyper["tau2"] + v1) * (hyper["tau2"] + v2)))
     members = len(first)
     if members < 4:
-        raise ValueError(f"only {members} members with >= {MIN_HALF_UNITS} units in each half")
+        raise ValueError(f"only {members} members with >= {MIN_HALF_MONTHS} months in each half")
     if not np.ptp(first) > 0 or not np.ptp(second) > 0:
         raise ValueError("split-half correlation is undefined for constant half means")
-    result = {"members": members, "implied": float(np.mean(implied)), "tau2": hyper["tau2"],
-              "sigma2": hyper["sigma2"]}
+    result = {
+        "members": members,
+        "implied": float(np.mean(implied)),
+        "tau2": hyper["tau2"],
+        "month_var": hyper["month_var"],
+        "episode_var": hyper["episode_var"],
+    }
     for name, function in (("pearson", pearsonr), ("spearman", spearmanr)):
         r = float(function(first, second)[0])
         half_width = Z_95 / np.sqrt(members - 3)

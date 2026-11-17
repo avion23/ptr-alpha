@@ -1,48 +1,43 @@
-"""Member informedness score (Q1) and the stock signal built from it.
+"""Member score and the stock signal built from it (specified in docs/core-algorithm.md).
 
-Quantities: Q1 informedness is the excess return vs SPY of the member's OWN
-purchase, from the first session close on or after the TRANSACTION date to the
-last session close on or before transaction date + 90 calendar days. Q3
-portfolio return is out of scope; follower returns are not scored here.
+Outcome (Q1): excess return vs SPY of a member's OWN purchase from the first
+session close on or after the TRANSACTION date to the last session close on or
+before transaction date + HORIZON_DAYS (180) calendar days. Sales, follower
+returns and portfolio returns do not enter the member score.
 
 Population: Congress purchases (sources house_pdf, gemini_ocr, senate_efd);
 call-option purchases count as purchases of the underlying (episode flag
-``option``); puts, exchanges, Form 4 and 13F rows are excluded. Eligibility and
-ticker resolution come from ``prepare_consensus_purchases``; the person is the
-Bioguide id from ``MemberResolver``. An episode is (person, resolved ticker,
-transaction date); refilings keep the earliest disclosure date. Sales build
-episodes the same way; they never enter the member score, only the stock signal.
+``option``); puts, exchanges, Form 4 and 13F rows are excluded. An episode is
+(person, resolved ticker, transaction date); refilings keep the earliest
+disclosure date. Each episode carries ``scanned``: True when every row behind it
+comes from a scanned House filing (doc id starting 8 or 9). ``SourceSet``
+selects which episodes a run uses; the default leaves scanned episodes out
+(measured reason in docs/core-algorithm.md, "Data source").
 
-Member model (normal-normal, empirical Bayes), observations y = mean Q1 of a
-person's matured episodes within a block: (person, ticker) episodes sorted by
-transaction date, a block starts at its first episode and absorbs episodes less
-than 90 days after the block start (see ``assign_blocks``), so units of one
-member and stock never share Q1 days:
-y_ij ~ N(theta_i, sigma^2), theta_i ~ N(mu, tau^2). y is winsorised
-at the 1st and 99th percentile of the units matured before the decision time t.
-An episode is matured at t when its disclosure date < t and its Q1 exit < t.
+Member model (two-level normal, empirical Bayes). The unit is a member-month:
+x_im = mean winsorised Q1 of the k_im distinct tickers member i bought in
+calendar month m (several buys of one ticker in the month are averaged first).
 
-Stock model. Stock k has an unknown 90-day excess return alpha_k with prior
-N(a0, s0^2). Member i's propensity to buy k is log-linear in alpha_k:
-P(i buys k | alpha_k) is proportional to exp(beta_i (alpha_k - a0)). By Bayes,
-alpha_k | {i buys} ~ N(a0 + beta_i s0^2, s0^2), so theta_i = E[alpha | i buys]
-gives beta_i = (theta_i - a0) / s0^2. For buyers B_k that are conditionally
-independent given alpha_k, alpha_k | B_k ~ N(a0 + sum_{i in B_k} (theta_i - a0), s0^2).
-Baseline a0 := mu (the average member's purchases are taken as uninformed draws,
-so an average member adds nothing). s0^2 := sigma^2 (the model implies every
-member's outcome variance equals the stock prior variance). Assumptions: buyers
-are independent given alpha_k (herding overcounts), purchases are rare so
-non-purchases carry no evidence, and the linear tilt is valid while |sum| << s0.
+    x_im | theta_i ~ N(theta_i, s_u^2 + s_e^2 / k_im),   theta_i ~ N(mu, tau^2)
+
+s_e^2 is the variance of one purchase around its member-month mean, s_u^2 the
+variance of a shock shared by all purchases a member makes in one month. The
+shared shock is measured, not assumed: a month with 100+ purchases has a mean
+whose variance is 13 times what independent purchases would give. Without it a
+member's evidence grows with the number of rows; with it, it grows with the
+number of months traded. Posterior: W_i = sum_m 1/(s_u^2 + s_e^2/k_im),
+m_i = mu + tau^2 sum_m (x_im - mu)/(s_u^2 + s_e^2/k_im) / (1 + tau^2 W_i),
+v_i = tau^2 / (1 + tau^2 W_i).
+
+Stock model. Stock k has an unknown excess return alpha_k with prior
+N(a0, s0^2). Member i's propensity to buy k is log-linear in alpha_k, so
+alpha_k | {i buys} ~ N(a0 + (theta_i - a0), s0^2), and for buyers B_k that are
+independent given alpha_k the shifts add. a0 := mu, s0^2 := s_u^2 + s_e^2.
 With A_buy and A_sell the stocks x members 0/1 matrices of active purchases and
-active sales (one entry per member-stock), m and v the member posterior mean and
-variance vectors: edge = A_buy @ (m - mu) - A_sell @ max(m - mu, 0) (only an
-above-average seller counts), edge_var = A_buy @ v + A_sell @ (v where m > mu),
-expected_excess = mu + edge, p_above_baseline = Phi(edge / sqrt(sigma^2 + edge_var))
-is the probability that alpha_k exceeds the baseline a0 = mu. A member who both
-bought and sold k nets to zero in the edge. A purchase or sale is active at as_of
-when its disclosure date <= as_of <= disclosure date + 90 days. Members without a
-posterior contribute 0 and are counted as unscored buyers. When tau^2 == 0 every
-edge is 0: members cannot be told apart and the table is not a ranking.
+sales (one entry per member and stock, however many rows the member filed):
+edge = A_buy (m - mu) - A_sell max(m - mu, 0), edge_var = A_buy v + A_sell (v
+where m > mu). A purchase or sale is active while disclosure date <= as_of <=
+disclosure date + ACTIVE_DAYS. Members without a posterior contribute 0.
 """
 
 from __future__ import annotations
@@ -50,12 +45,15 @@ from __future__ import annotations
 import math
 from collections import ChainMap
 from collections.abc import Mapping
+from enum import StrEnum
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 from scipy.stats import norm
 
 from analyzer.excess_return import (
+    BENCHMARK,
     HORIZON_DAYS,
     ReturnStatus,
     StartRule,
@@ -67,19 +65,43 @@ from analyzer.price_index import historical_price_exclusion
 
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
-_UNIT_KEY = ["person_id", "ticker", "block"]
+ACTIVE_DAYS = 90
 _EPISODE_KEY = ["person_id", "ticker", "transaction_date"]
+
+
+class SourceSet(StrEnum):
+    """Which filings a run uses. A printed, first-class option; never a hidden filter."""
+
+    ELECTRONIC = "electronic"  # electronic House filings (doc id 20...) and Senate eFD
+    SCANNED = "scanned"  # scanned House filings (doc id 8... or 9...) only
+    ALL = "all"
+
+
+def is_scanned_house_row(source, doc_id) -> bool:
+    """True for a row transcribed from a scanned House filing (doc id starts 8 or 9)."""
+    return source != "senate_efd" and str(doc_id)[:1] in ("8", "9")
+
+
+def select_sources(episodes: pd.DataFrame, sources: SourceSet) -> pd.DataFrame:
+    match sources:
+        case SourceSet.ALL:
+            return episodes
+        case SourceSet.ELECTRONIC:
+            return episodes.loc[~episodes["scanned"]]
+        case SourceSet.SCANNED:
+            return episodes.loc[episodes["scanned"]]
 
 
 def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dict[str, int]]:
     """Attach Bioguide person ids and merge refilings into episodes.
 
-    ``purchases`` is the output of ``prepare_consensus_purchases`` restricted to
+    ``purchases`` is the output of ``prepare_trades`` restricted to
     MEMBER_SOURCES (resolved ticker in ``_resolved_symbol``). Rows without a
     person id are excluded and counted by the resolver's reason. Returns
     (episodes, exclusion counts); episodes have person_id, ticker,
-    transaction_date, disclosure_date (earliest), n_filings and ``option`` (True
-    when every merged row is a call option on the ticker).
+    transaction_date, disclosure_date (earliest), ``option`` (True when every
+    merged row is a call option on the ticker) and ``scanned`` (True when every
+    merged row comes from a scanned House filing).
     """
     day_cache: dict[tuple, tuple[str | None, str]] = {}
     person_ids, reasons = [], []
@@ -105,6 +127,10 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
             "transaction_date": pd.to_datetime(purchases["transaction_date"]).to_numpy(),
             "disclosure_date": pd.to_datetime(purchases["disclosure_date"]).to_numpy(),
             "option": purchases["_is_option"].to_numpy(dtype=bool),
+            "scanned": [
+                is_scanned_house_row(source, doc_id)
+                for source, doc_id in zip(purchases["source"], purchases["doc_id"])
+            ],
         }
     )
     excluded = resolved.loc[resolved["person_id"].isna(), "reason"].value_counts()
@@ -113,29 +139,33 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
         .groupby(_EPISODE_KEY, as_index=False)
         .agg(
             disclosure_date=("disclosure_date", "min"),
-            n_filings=("reason", "size"),
             option=("option", "all"),
+            scanned=("scanned", "all"),
         )
         .sort_values(_EPISODE_KEY, ignore_index=True)
     )
     return episodes, excluded.to_dict()
 
 
-def _windows(days: pd.Series) -> dict:
+def _windows(days: pd.Series, horizon_days: int, rule: StartRule) -> dict:
     return {
-        day: return_window(day, StartRule.ON_OR_AFTER)
+        day: return_window(day, rule, horizon_days)
         for day in pd.DatetimeIndex(days.unique())
     }
 
 
-def return_keys(episodes: pd.DataFrame) -> set[tuple[str, pd.Timestamp]]:
-    """Every (ticker, session) close that the Q1 windows of these episodes consult."""
-    windows = _windows(episodes["transaction_date"])
+def return_keys(
+    episodes: pd.DataFrame,
+    horizon_days: int = HORIZON_DAYS,
+    rule: StartRule = StartRule.ON_OR_AFTER,
+) -> set[tuple[str, pd.Timestamp]]:
+    """Every (ticker, session) close that the outcome windows of these episodes consult."""
+    windows = _windows(episodes["transaction_date"], horizon_days, rule)
     keys: set[tuple[str, pd.Timestamp]] = set()
     for ticker, day in zip(episodes["ticker"], episodes["transaction_date"]):
         for session in windows[day]:
             keys.add((ticker, session))
-            keys.add(("SPY", session))
+            keys.add((BENCHMARK, session))
     return keys
 
 
@@ -143,8 +173,13 @@ def add_returns(
     episodes: pd.DataFrame,
     closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     selections: dict | None = None,
+    horizon_days: int = HORIZON_DAYS,
+    rule: StartRule = StartRule.ON_OR_AFTER,
 ) -> pd.DataFrame:
-    """Add Q1 and selected-window metadata to each episode.
+    """Add the outcome (``q1``) and selected-window metadata to each episode.
+
+    The window opens at ``transaction_date`` under ``rule`` and closes
+    ``horizon_days`` calendar days later.
 
     ``selections`` is loader-owned metadata keyed by episode index. It may select
     a locally certified window and provide only that window's endpoint
@@ -152,7 +187,7 @@ def add_returns(
     """
     out = episodes.copy()
     selections = selections or {}
-    windows = _windows(out["transaction_date"])
+    windows = _windows(out["transaction_date"], horizon_days, rule)
     results, entries, exits, selected_closes = [], [], [], []
     window_statuses, exclusion_reasons = [], []
     for index, row in out.iterrows():
@@ -182,7 +217,6 @@ def add_returns(
     out["q1_status"] = [status.value for _, status in results]
     out["q1_entry_date"] = entries
     out["q1_exit"] = exits
-    out["q1_outcome_available_date"] = exits
     out["q1_entry_close"] = [
         math.nan
         if exclusion
@@ -212,208 +246,177 @@ def add_returns(
     return out
 
 
-def _q1_outcomes_matured(episodes: pd.DataFrame, t) -> pd.Series:
-    """Both the selected exit and its evidence must predate decision time."""
-    available = pd.to_datetime(episodes["q1_outcome_available_date"], errors="coerce")
-    return (episodes["q1_exit"] < t) & (available < t)
-
-
-def assign_blocks(episodes: pd.DataFrame) -> pd.Series:
-    """Start date of each episode's block, indexed like ``episodes``.
-
-    Within a (person, ticker), episodes are sorted by transaction date. A block
-    starts at the first episode and absorbs every episode less than HORIZON_DAYS
-    after the block start (their Q1 windows overlap the start's window); the
-    next episode starts a new block.
-    """
-    ordered = episodes.sort_values(["person_id", "ticker", "transaction_date"], kind="stable")
-    people = ordered["person_id"].to_numpy()
-    tickers = ordered["ticker"].to_numpy()
-    days = ordered["transaction_date"].to_numpy().astype("datetime64[D]").astype(np.int64).tolist()
-    people, tickers = people.tolist(), tickers.tolist()
-    starts: list[int] = []
-    for i, day in enumerate(days):
-        same = i > 0 and people[i] == people[i - 1] and tickers[i] == tickers[i - 1]
-        starts.append(starts[-1] if same and day - starts[-1] < HORIZON_DAYS else day)
-    block = pd.to_datetime(np.array(starts, dtype="datetime64[D]"))
-    return pd.Series(block, index=ordered.index).reindex(episodes.index)
-
-
-def matured_units(episodes: pd.DataFrame, t) -> pd.DataFrame:
-    """Independence units known at decision time ``t``.
-
-    An episode counts only if its disclosure date < t, its Q1 exit date < t and
-    its Q1 is priced. Matured episodes form one unit per (person, ticker, block)
-    (see ``assign_blocks``); the mean Q1 of the block's episodes is the
-    observation y.
-    """
+def matured_episodes(episodes: pd.DataFrame, t) -> pd.DataFrame:
+    """Priced episodes whose disclosure date and outcome exit are both before ``t``."""
     t = pd.Timestamp(t)
-    known = episodes.loc[
+    return episodes.loc[
         (episodes["disclosure_date"] < t)
-        & _q1_outcomes_matured(episodes, t)
+        & (episodes["q1_exit"] < t)
         & (episodes["q1_status"] == ReturnStatus.OK.value)
     ]
-    blocks = known.assign(block=assign_blocks(known))
-    return blocks.groupby(_UNIT_KEY, as_index=False).agg(
-        y=("q1", "mean"), n_episodes=("q1", "size")
-    )
 
 
-def _require_finite(units: pd.DataFrame) -> None:
-    """Units must be finite: a NaN would make group sizes and means disagree."""
-    if units.empty:
-        raise ValueError("no matured units")
-    if not np.isfinite(units["y"].to_numpy(dtype=float)).all():
-        raise ValueError("units contain non-finite y")
-
-
-def winsor_limits(units: pd.DataFrame) -> tuple[float, float]:
-    _require_finite(units)
-    low, high = np.quantile(units["y"], WINSOR_QUANTILES)
+def winsor_limits(values: pd.Series) -> tuple[float, float]:
+    """1st and 99th percentile. One episode at +9,903% (EMRH, 2026 data) would otherwise
+    outweigh a member's whole history."""
+    values = values.to_numpy(dtype=float)
+    if not len(values) or not np.isfinite(values).all():
+        raise ValueError("no finite outcomes to take winsor limits from")
+    low, high = np.quantile(values, WINSOR_QUANTILES)
     return float(low), float(high)
 
 
-def winsorise(units: pd.DataFrame, limits: tuple[float, float]) -> pd.DataFrame:
-    return units.assign(y=units["y"].clip(*limits))
+def member_months(
+    episodes: pd.DataFrame, limits: tuple[float, float], outcome: str = "q1"
+) -> pd.DataFrame:
+    """Member-month units from priced episodes: person_id, month, y, k, n_episodes, within_ss.
+
+    ``outcome`` is clipped at ``limits``; a member's buys of one ticker within a
+    calendar month (of the transaction date) are averaged; y is the mean over
+    the month's k distinct tickers and within_ss their sum of squares around y.
+    """
+    frame = pd.DataFrame(
+        {
+            "person_id": episodes["person_id"].to_numpy(),
+            "month": episodes["transaction_date"].dt.to_period("M").to_numpy(),
+            "ticker": episodes["ticker"].to_numpy(),
+            "y": episodes[outcome].clip(*limits).to_numpy(dtype=float),
+        }
+    )
+    if frame.empty:
+        return pd.DataFrame(columns=["person_id", "month", "y", "k", "n_episodes", "within_ss"])
+    names = frame.groupby(["person_id", "month", "ticker"], as_index=False).agg(
+        y=("y", "mean"), n_episodes=("y", "size")
+    )
+    names["y2"] = names["y"] ** 2
+    units = names.groupby(["person_id", "month"]).agg(
+        y=("y", "mean"), k=("y", "size"), n_episodes=("n_episodes", "sum"), y2=("y2", "sum")
+    )
+    units["within_ss"] = (units.pop("y2") - units["k"] * units["y"] ** 2).clip(lower=0.0)
+    return units.reset_index()
+
+
+def _negative_log_likelihood(parameters, x, k, member, episode_var) -> float:
+    """Marginal likelihood of the member-month means (theta integrated out)."""
+    mu, tau2, month_var = parameters
+    variance = month_var + episode_var / k
+    weight = 1.0 / variance
+    residual = x - mu
+    total_weight = np.bincount(member, weights=weight)
+    weighted_sum = np.bincount(member, weights=weight * residual)
+    return 0.5 * float(
+        np.log(variance).sum()
+        + np.log1p(tau2 * total_weight).sum()
+        + (weight * residual**2).sum()
+        - (tau2 * weighted_sum**2 / (1.0 + tau2 * total_weight)).sum()
+    )
 
 
 def estimate_hyperparameters(units: pd.DataFrame) -> dict:
-    """mu, tau^2, sigma^2 from persons with >= 2 units (one-way random effects).
+    """mu, tau^2, s_u^2 (month_var) and s_e^2 (episode_var) from member-month units.
 
-    sigma^2 is the pooled within-person variance; tau^2 is the unbalanced
-    ANOVA estimator max(0, (MSB - MSW) / n0); mu is the precision-weighted mean
-    of person means. ``between_member_variance_detected`` is False when tau^2
-    is 0: then members cannot be told apart and no spread is fabricated.
-    Raises ValueError when the data cannot identify the variances.
+    episode_var is the pooled variance of a ticker's outcome around its
+    member-month mean. mu, tau^2 and month_var maximise the marginal likelihood
+    of the member-month means with episode_var held fixed (bounded L-BFGS,
+    deterministic start). ``between_member_variance_detected`` is False when the
+    maximum is at tau^2 = 0: members cannot be told apart and no spread is
+    fabricated. Raises ValueError when the data cannot identify the variances.
     """
-    _require_finite(units)
-    sizes = units.groupby("person_id")["y"].transform("size")
-    multi = units.loc[sizes >= 2]
-    by_person = multi.groupby("person_id")["y"]
-    n_i = by_person.size()
-    mean_i = by_person.mean()
-    k, total = len(n_i), int(n_i.sum())
-    if k < 2 or total - k < 1:
-        raise ValueError(f"cannot estimate: {k} persons with >= 2 units, {total} units")
-    within_ss = float(((multi["y"] - multi["person_id"].map(mean_i)) ** 2).sum())
-    sigma2 = within_ss / (total - k)
-    if sigma2 <= 0:
-        raise ValueError("cannot estimate: no variation within persons")
-    grand = float(multi["y"].mean())
-    msb = float((n_i * (mean_i - grand) ** 2).sum()) / (k - 1)
-    n0 = (total - float((n_i**2).sum()) / total) / (k - 1)
-    tau2 = max(0.0, (msb - sigma2) / n0)
-    precision = 1.0 / (tau2 + sigma2 / n_i)
-    mu = float((precision * mean_i).sum() / precision.sum())
+    x = units["y"].to_numpy(dtype=float)
+    k = units["k"].to_numpy(dtype=float)
+    if not len(x) or not np.isfinite(x).all():
+        raise ValueError("no finite member-month units")
+    member, people = pd.factorize(units["person_id"])
+    if len(people) < 2 or len(x) - len(people) < 1:
+        raise ValueError(f"cannot estimate: {len(people)} persons, {len(x)} member-months")
+    within_df = float((k - 1).sum())
+    episode_var = float(units["within_ss"].sum()) / within_df if within_df > 0 else 0.0
+    total_var = float(x.var(ddof=1))
+    if not total_var > 0:
+        raise ValueError("cannot estimate: member-month means do not vary")
+    # month_var stays strictly positive so every unit variance is, even for k -> infinity.
+    floor = 1e-6 * total_var
+    start = np.array(
+        [x.mean(), 0.1 * total_var, max(total_var - episode_var * float((1 / k).mean()), 0.1 * total_var)]
+    )
+    fit = minimize(
+        _negative_log_likelihood,
+        start,
+        args=(x, k, member, episode_var),
+        method="L-BFGS-B",
+        bounds=[(None, None), (0.0, None), (floor, None)],
+    )
+    mu, tau2, month_var = (float(value) for value in fit.x)
+    if not np.isfinite(fit.fun):
+        raise ValueError("cannot estimate: likelihood is not finite")
+    # A between-member variance below a millionth of the unit variance is zero.
+    if tau2 < floor:
+        tau2 = 0.0
     return {
         "mu": mu,
         "tau2": tau2,
-        "sigma2": sigma2,
-        "n_persons": k,
-        "n_units": total,
+        "month_var": month_var,
+        "episode_var": episode_var,
+        "outcome_var": month_var + episode_var,
+        "n_persons": len(people),
+        "n_units": len(x),
         "between_member_variance_detected": tau2 > 0,
     }
 
 
 def member_posteriors(units: pd.DataFrame, hyper: dict) -> pd.DataFrame:
-    """Posterior for theta_i of every person with >= 1 unit, indexed by person_id.
+    """Posterior of theta_i for every person with a unit, indexed by person_id.
 
-    Columns: n_units, n_episodes, ybar, posterior_mean (pp per 90d),
-    posterior_sd, p_informed = P(theta_i > 0 | data). With tau^2 == 0 every
-    posterior mean is mu and sd / p_informed are NaN.
+    Columns: n_months, n_episodes, ybar (precision-weighted mean of the
+    member's months), shrink (share of ybar - mu the posterior keeps),
+    posterior_mean (pp per horizon), posterior_sd, p_informed = P(theta_i > 0).
+    With tau^2 == 0 every posterior mean is mu and sd / p_informed are NaN.
     """
-    _require_finite(units)
-    table = units.groupby("person_id").agg(
-        n_units=("y", "size"), n_episodes=("n_episodes", "sum"), ybar=("y", "mean")
+    mu, tau2 = hyper["mu"], hyper["tau2"]
+    weight = 1.0 / (hyper["month_var"] + hyper["episode_var"] / units["k"].to_numpy(dtype=float))
+    frame = pd.DataFrame(
+        {
+            "person_id": units["person_id"].to_numpy(),
+            "w": weight,
+            "wr": weight * (units["y"].to_numpy(dtype=float) - mu),
+            "n_episodes": units["n_episodes"].to_numpy(),
+        }
     )
-    mu, tau2, sigma2 = hyper["mu"], hyper["tau2"], hyper["sigma2"]
+    grouped = frame.groupby("person_id")
+    table = grouped.agg(n_months=("w", "size"), n_episodes=("n_episodes", "sum"))
+    total_weight, weighted_sum = grouped["w"].sum(), grouped["wr"].sum()
+    table["ybar"] = mu + weighted_sum / total_weight
+    table["shrink"] = tau2 * total_weight / (1.0 + tau2 * total_weight)
+    table["posterior_mean"] = mu + table["shrink"] * (table["ybar"] - mu)
     if not hyper["between_member_variance_detected"]:
-        table["posterior_mean"] = mu
         table["posterior_sd"] = math.nan
         table["p_informed"] = math.nan
         return table
-    shrink = tau2 / (tau2 + sigma2 / table["n_units"])
-    table["posterior_mean"] = mu + shrink * (table["ybar"] - mu)
-    table["posterior_sd"] = np.sqrt(1.0 / (1.0 / tau2 + table["n_units"] / sigma2))
+    table["posterior_sd"] = np.sqrt(tau2 / (1.0 + tau2 * total_weight))
     table["p_informed"] = norm.cdf(table["posterior_mean"] / table["posterior_sd"])
     return table
 
 
-def month_model(history: pd.DataFrame, month_start) -> tuple[tuple[float, float], dict] | None:
-    """(winsor limits, hyperparameters) from units matured before ``month_start``.
+def fit_model(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
+    """(member-month units, hyperparameters incl. winsor limits) known at decision time ``t``.
 
-    None when the data cannot identify them yet.
+    Everything comes from episodes disclosed and matured strictly before ``t``.
+    Raises ValueError when there is nothing to estimate from.
     """
-    units = matured_units(history, month_start)
-    if units.empty:
-        return None
-    limits = winsor_limits(units)
-    try:
-        return limits, estimate_hyperparameters(winsorise(units, limits))
-    except ValueError:
-        return None
-
-
-_MODEL_COLUMNS = ["hyper_mu", "hyper_tau2", "hyper_sigma2", "winsor_low", "winsor_high"]
-
-
-def score_trades(trades: pd.DataFrame, as_of_dates: pd.Series) -> pd.DataFrame:
-    """Give trades their person's posterior as of a decision date each.
-
-    ``trades`` is the priced episode table (see ``add_returns``) and is the whole
-    history; ``as_of_dates`` (indexed like ``trades``) holds the decision time of
-    the trades to score, e.g. their disclosure date to weight a new disclosure,
-    or their transaction date to test persistence. A person's posterior uses only
-    units matured before that date. mu, tau^2, sigma^2 and the winsor limits are
-    re-estimated once per calendar month, from the units matured before the first
-    day of the month of the decision date. Returns the scored trades with the
-    posterior columns, the month's model columns and ``score_status``: scored,
-    hyperparameters_not_estimable or no_matured_history.
-    """
-    decided = pd.to_datetime(as_of_dates)
-    targets = trades.loc[decided.index]
-    pieces = []
-    for month, month_trades in targets.groupby(decided.dt.to_period("M")):
-        model = month_model(trades, month.start_time)
-        if model is None:
-            pieces.append(
-                month_trades.assign(
-                    score_status="hyperparameters_not_estimable",
-                    between_member_variance_detected=False,
-                    **{name: math.nan for name in _MODEL_COLUMNS},
-                )
-            )
-            continue
-        limits, hyper = model
-        for t, day_trades in month_trades.groupby(decided.loc[month_trades.index]):
-            history = trades.loc[trades["person_id"].isin(day_trades["person_id"])]
-            units = winsorise(matured_units(history, t), limits)
-            posterior = member_posteriors(units, hyper) if len(units) else None
-            scored = day_trades.join(posterior, on="person_id") if posterior is not None else day_trades.assign(n_units=math.nan)
-            scored["score_status"] = np.where(
-                scored["n_units"].notna(), "scored", "no_matured_history"
-            )
-            scored["between_member_variance_detected"] = hyper[
-                "between_member_variance_detected"
-            ]
-            scored["hyper_mu"] = hyper["mu"]
-            scored["hyper_tau2"] = hyper["tau2"]
-            scored["hyper_sigma2"] = hyper["sigma2"]
-            scored["winsor_low"], scored["winsor_high"] = limits
-            pieces.append(scored)
-    if not pieces:
-        raise ValueError(
-            "no months scored: the decision dates produced no calendar months "
-            "or no price-comparable episodes existed before the earliest decision date"
-        )
-    return pd.concat(pieces).loc[decided.index]
+    matured = matured_episodes(episodes, t)
+    if matured.empty:
+        raise ValueError(f"no matured episodes before {pd.Timestamp(t).date()}")
+    limits = winsor_limits(matured["q1"])
+    units = member_months(matured, limits)
+    hyper = estimate_hyperparameters(units) | {"winsor_low": limits[0], "winsor_high": limits[1]}
+    return units, hyper
 
 
 def episode_counts(episodes: pd.DataFrame, t) -> dict[str, int]:
     """Why episodes do not count at decision time ``t`` (mutually exclusive)."""
     t = pd.Timestamp(t)
     disclosed = episodes["disclosure_date"] < t
-    matured = _q1_outcomes_matured(episodes, t)
+    matured = episodes["q1_exit"] < t
     status = episodes["q1_status"]
     ok = status == ReturnStatus.OK.value
     window = disclosed & matured
@@ -434,61 +437,22 @@ INACTIVE_AFTER = pd.DateOffset(months=24)
 def score_as_of(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict, dict]:
     """Posterior table, hyperparameters and diagnostics at decision time ``t``.
 
-    Winsor limits, hyperparameters and posteriors all use the units matured
-    before ``t``. The table is ranked by posterior mean, best first, and carries
+    The table is ranked by posterior mean, best first, and carries
     ``last_disclosure`` and ``inactive`` (no purchase disclosed in the 24 months
-    before ``t``). Diagnostics: exclusion counts, ``units_top10_share`` (share of
-    units held by the 10 members with most units). Raises ValueError when no
-    hyperparameters can be estimated at ``t``.
+    before ``t``). Raises ValueError when no hyperparameters can be estimated.
     """
     t = pd.Timestamp(t)
-    units = matured_units(episodes, t)
-    if units.empty:
-        raise ValueError(f"no matured units before {t.date()}")
-    limits = winsor_limits(units)
-    units = winsorise(units, limits)
-    hyper = estimate_hyperparameters(units) | {"winsor_low": limits[0], "winsor_high": limits[1]}
+    units, hyper = fit_model(episodes, t)
     table = member_posteriors(units, hyper)
     last = episodes.loc[episodes["disclosure_date"] < t].groupby("person_id")["disclosure_date"].max()
     table["last_disclosure"] = last.reindex(table.index)
     table["inactive"] = table["last_disclosure"] < t - INACTIVE_AFTER
-    table = table.sort_values(["posterior_mean", "n_units"], ascending=False)
-    shares = table["n_units"].sort_values(ascending=False)
-    diagnostics = episode_counts(episodes, t) | {
-        "units": len(units),
-        "units_top10_share": float(shares.head(10).sum() / shares.sum()),
-    }
-    return table, hyper, diagnostics
-
-
-def raw_fallback(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
-    """Degenerate member table for when hyperparameters cannot be estimated.
-
-    Same winsorised units and posterior machinery as ``score_as_of`` with
-    tau^2 fixed at 0 (members cannot be told apart) and mu at the winsorised
-    grand mean. ``recommend`` prints the ranked list anyway and says why next
-    to it; this lives here so the score math stays in one module.
-    """
-    t = pd.Timestamp(t)
-    units = matured_units(episodes, t)
-    if units.empty:
-        raise ValueError(f"no matured units before {t.date()}")
-    limits = winsor_limits(units)
-    units = winsorise(units, limits)
-    hyper = {
-        "mu": float(units["y"].mean()),
-        "tau2": 0.0,
-        "sigma2": float(units["y"].var(ddof=1)) if len(units) > 1 else 0.0,
-        "between_member_variance_detected": False,
-        "winsor_low": limits[0],
-        "winsor_high": limits[1],
-    }
-    table = member_posteriors(units, hyper)
-    return table, hyper
+    table = table.sort_values(["posterior_mean", "n_months"], ascending=False)
+    return table, hyper, episode_counts(episodes, t) | {"units": len(units)}
 
 
 def active_purchases(episodes: pd.DataFrame, as_of) -> pd.DataFrame:
-    """Episodes disclosed by ``as_of`` and not more than 90 days before it.
+    """Episodes disclosed by ``as_of`` and not more than ACTIVE_DAYS before it.
 
     The window runs from the disclosure date (when the public could act), not
     from the transaction date. Works for purchases and sales alike.
@@ -496,7 +460,7 @@ def active_purchases(episodes: pd.DataFrame, as_of) -> pd.DataFrame:
     as_of = pd.Timestamp(as_of)
     return episodes.loc[
         (episodes["disclosure_date"] <= as_of)
-        & (as_of <= episodes["disclosure_date"] + pd.Timedelta(days=HORIZON_DAYS))
+        & (as_of <= episodes["disclosure_date"] + pd.Timedelta(days=ACTIVE_DAYS))
     ]
 
 
@@ -510,34 +474,44 @@ def _pair_matrix(pairs: pd.DataFrame, stocks: pd.Index, members: pd.Index) -> np
 
 def stock_signal(
     purchases: pd.DataFrame,
-    table: pd.DataFrame,
-    hyper: dict,
+    table: pd.DataFrame | None,
+    hyper: dict | None,
     sales: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Stock edge from buyers' and sellers' member posteriors (model in the module docstring).
 
-    ``purchases`` are active episodes (person_id, ticker, option, q1_entry_close);
+    ``purchases`` are active episodes (person_id, ticker, option, scanned, q1_entry_close);
     ``sales`` are active sale episodes (person_id, ticker; no price needed);
-    ``table`` is ``member_posteriors`` output for the decision time. Returns one
-    row per ticker with any active buyer or seller, best edge first: edge, edge_sd,
-    expected_excess, p_above_baseline (probability that alpha_k exceeds mu),
-    n_scored, n_unscored (buyers), n_sellers, buyers and sellers (lists of
-    (person id, m - mu, option) where option marks a buyer whose active
-    purchases of the stock are all call options) and entry_ref (mean over
-    buyers of their mean entry close).
+    ``table`` and ``hyper`` are ``score_as_of`` output for the decision time, or
+    None when no score could be estimated (every edge is then 0). A member counts
+    once per stock. Returns one row per ticker with any active buyer or seller,
+    ordered by edge, then number of buyers: edge, edge_sd, expected_excess,
+    p_above_baseline (probability that alpha_k exceeds mu), n_scored, n_unscored
+    (buyers), n_buyers, n_sellers, buyers and sellers (lists of (person id, m - mu,
+    option, scanned): option marks a buyer whose active purchases of the stock
+    are all call options, scanned one whose purchases all come from scanned
+    filings) and entry_ref (mean over buyers of their mean entry close).
     """
     sales = purchases.iloc[0:0] if sales is None else sales
-    buy_pairs = purchases.groupby(["person_id", "ticker"], as_index=False)["option"].all()
+    buy_pairs = purchases.groupby(["person_id", "ticker"], as_index=False).agg(
+        option=("option", "all"), scanned=("scanned", "all")
+    )
     sell_pairs = sales.drop_duplicates(["person_id", "ticker"])
     stocks = pd.Index(sorted(set(buy_pairs["ticker"]) | set(sell_pairs["ticker"])), name="ticker")
     members = pd.Index(sorted(set(buy_pairs["person_id"]) | set(sell_pairs["person_id"])))
     buy = _pair_matrix(buy_pairs, stocks, members)
     sell = _pair_matrix(sell_pairs, stocks, members)
-    known = table.reindex(members)
-    scored = known["posterior_mean"].notna().to_numpy()
-    informative = hyper["between_member_variance_detected"]
-    delta = np.where(scored, known["posterior_mean"] - hyper["mu"], 0.0)
-    variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
+    if table is None or hyper is None:
+        scored = np.zeros(len(members), dtype=bool)
+        delta = variance = np.zeros(len(members))
+        mu, outcome_var = math.nan, math.nan
+    else:
+        known = table.reindex(members)
+        scored = known["posterior_mean"].notna().to_numpy()
+        informative = hyper["between_member_variance_detected"]
+        mu, outcome_var = hyper["mu"], hyper["outcome_var"]
+        delta = np.where(scored, known["posterior_mean"] - mu, 0.0)
+        variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
     # A sale is evidence against the stock only when the seller is better than
     # average; a below-average member's sale carries no positive information.
     sell_delta = np.maximum(delta, 0.0)
@@ -547,27 +521,33 @@ def stock_signal(
     entry = (
         purchases.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()
     )
-    option = {(p, t): o for p, t, o in zip(buy_pairs["person_id"], buy_pairs["ticker"], buy_pairs["option"])}
+    marks = {
+        (p, t): (bool(o), bool(s))
+        for p, t, o, s in zip(
+            buy_pairs["person_id"], buy_pairs["ticker"], buy_pairs["option"], buy_pairs["scanned"]
+        )
+    }
 
-    def listing(matrix: np.ndarray, i: int) -> list[tuple[str, float, bool]]:
+    def listing(matrix: np.ndarray, i: int, pairs: dict) -> list[tuple[str, float, bool, bool]]:
         return [
-            (members[j], delta[j], bool(option.get((members[j], stocks[i]), False)))
-            for j in np.flatnonzero(matrix[i] * scored)
+            (members[j], delta[j], *pairs.get((members[j], stocks[i]), (False, False)))
+            for j in np.flatnonzero(matrix[i])
         ]
 
     out = pd.DataFrame(
         {
             "edge": edge,
             "edge_sd": np.sqrt(edge_var),
-            "expected_excess": hyper["mu"] + edge,
-            "p_above_baseline": norm.cdf(edge / np.sqrt(hyper["sigma2"] + edge_var)),
+            "expected_excess": mu + edge,
+            "p_above_baseline": norm.cdf(edge / np.sqrt(outcome_var + edge_var)),
             "n_scored": n_scored.astype(int),
             "n_unscored": (buy.sum(axis=1) - n_scored).astype(int),
+            "n_buyers": buy.sum(axis=1).astype(int),
             "n_sellers": sell.sum(axis=1).astype(int),
-            "buyers": [listing(buy, i) for i in range(len(stocks))],
-            "sellers": [listing(sell, i) for i in range(len(stocks))],
+            "buyers": [listing(buy, i, marks) for i in range(len(stocks))],
+            "sellers": [listing(sell, i, {}) for i in range(len(stocks))],
             "entry_ref": entry.reindex(stocks).to_numpy(),
         },
         index=stocks,
     )
-    return out.sort_values("edge", ascending=False)
+    return out.sort_values(["edge", "n_buyers"], ascending=False, kind="stable")

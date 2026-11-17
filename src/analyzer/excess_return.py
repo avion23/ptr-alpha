@@ -1,7 +1,7 @@
 """The one excess-return calculation, shared by every score and outcome.
 
 An excess return is the adjusted-close return of a ticker minus the adjusted-close
-return of SPY over the same two session closes, in percent. Adjusted closes
+return of a benchmark (SPY) over the same two session closes, in percent. Adjusted closes
 encode reinvested dividends and splits, so this is total-return excess. Both
 endpoints of a ticker (and both of SPY) must come from one known-comparable
 price generation; anything else is reported, not repaired.
@@ -24,7 +24,9 @@ from analyzer.persistence.price_repository import (
     previous_nyse_session,
 )
 
-HORIZON_DAYS = 90
+# Outcome horizon in calendar days. 180 chosen 2026-11-17 (docs/core-algorithm.md, "Horizon").
+HORIZON_DAYS = 180
+BENCHMARK = "SPY"
 
 
 class StartRule(Enum):
@@ -153,34 +155,19 @@ def endpoint_closes(
     }
 
 
-def excess_return(
-    closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
-    ticker: str,
-    start,
-    rule: StartRule,
-    horizon_days: int = HORIZON_DAYS,
-) -> tuple[float, ReturnStatus]:
-    """Excess return vs SPY in percent for one (TICKER, start date, rule, horizon).
-
-    ``closes`` comes from :func:`endpoint_closes`. The value is NaN unless the
-    status is OK. Callers decide maturity from :func:`return_window`; this
-    function only prices the window.
-    """
-    return excess_return_for_window(
-        closes, ticker, *return_window(start, rule, horizon_days)
-    )
-
-
 def excess_return_for_window(
     closes: Mapping[tuple[str, int], tuple[float, object, object, object]],
     ticker: str,
     entry,
     exit_date,
+    benchmark: str = BENCHMARK,
 ) -> tuple[float, ReturnStatus]:
-    """Price selected endpoint sessions using the shared Q1/Q2 calculation.
+    """Excess return in percent of ``ticker`` over ``benchmark`` between two sessions.
 
-    Window selection (including an evidenced terminal exit) belongs to the
-    caller; this function only prices the supplied sessions.
+    Window selection belongs to the caller (``return_window``); this function
+    only prices the supplied sessions. ``benchmark`` is any ticker present in
+    ``closes`` (SPY by default; a sector ETF per ticker can be passed once a
+    point-in-time sector map exists). The value is NaN unless the status is OK.
     """
     entry = pd.Timestamp(entry).normalize()
     exit_date = pd.Timestamp(exit_date).normalize()
@@ -189,8 +176,8 @@ def excess_return_for_window(
     keys = [
         (ticker, entry.value),
         (ticker, exit_date.value),
-        ("SPY", entry.value),
-        ("SPY", exit_date.value),
+        (benchmark, entry.value),
+        (benchmark, exit_date.value),
     ]
     states = [closes.get(key) for key in keys]
     if None in states:
@@ -200,9 +187,9 @@ def excess_return_for_window(
         return math.nan, ReturnStatus.NONCOMPARABLE
     if generation_ids[0] != generation_ids[1] or generation_ids[2] != generation_ids[3]:
         return math.nan, ReturnStatus.NONCOMPARABLE
-    security_entry, security_exit, spy_entry, spy_exit = (s[0] for s in states)
+    security_entry, security_exit, bench_entry, bench_exit = (s[0] for s in states)
     excess = (
-        (security_exit / security_entry - 1.0) - (spy_exit / spy_entry - 1.0)
+        (security_exit / security_entry - 1.0) - (bench_exit / bench_entry - 1.0)
     ) * 100.0
     if not math.isfinite(excess):
         return math.nan, ReturnStatus.MISSING_PRICE

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import logging
-import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -113,11 +112,6 @@ def main_callback(
         False, "--verbose", "-v", help="Enable verbose logging"
     ),
 ):
-    # Bulk commands avoid multi-GB Docling workers unless explicitly enabled.
-    # Click closes the context on success and failure, including CliRunner use.
-    if "PTR_SKIP_DOCLING" not in os.environ:
-        os.environ["PTR_SKIP_DOCLING"] = "1"
-        ctx.call_on_close(lambda: os.environ.pop("PTR_SKIP_DOCLING", None))
     setup_logging(verbose)
     ctx.meta["today"] = date.today()
 
@@ -521,13 +515,15 @@ def _replay_date(ctx: typer.Context, canonical_date: str | None) -> date:
     )
 
 
-def _load_member_score_inputs(data_dir: str, roster: str | None, replay_date: date):
+def _load_member_score_inputs(
+    data_dir: str, roster: str | None, replay_date: date, horizon_days: int
+):
     from analyzer.member_score_data import load_priced_episodes, load_roster
 
     people, roster_label = load_roster(Path(roster) if roster else None)
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
-        episodes, names, funnel = load_priced_episodes(db, people, replay_date)
+        episodes, names, funnel = load_priced_episodes(db, people, replay_date, horizon_days)
     except BaseException:
         db.close()
         raise
@@ -539,6 +535,35 @@ _DATA_DIR_OPTION = typer.Option("data", help="Data directory for the canonical d
 _CANONICAL_DATE_OPTION = typer.Option(
     None, help="Replay frame: rows promoted by this date (YYYY-MM-DD; default today)"
 )
+_SOURCES_OPTION = typer.Option(
+    "electronic",
+    "--sources",
+    help="Filings used: electronic (electronic House + Senate; default), scanned "
+    "(scanned House only) or all. Scanned rows are left out by default because a hand "
+    "audit found a wrong field in 51% of them (docs/core-algorithm.md, Data source)",
+)
+_HORIZON_OPTION = typer.Option(
+    None, "--horizon", help="Outcome horizon in calendar days (default 180)"
+)
+
+
+def _source_set(value: str):
+    from analyzer.member_score import SourceSet
+
+    try:
+        return SourceSet(value)
+    except ValueError:
+        _cli_exit(1, "Error: --sources must be electronic, scanned or all")
+
+
+def _horizon(value: int | None) -> int:
+    from analyzer.excess_return import HORIZON_DAYS
+
+    if value is None:
+        return HORIZON_DAYS
+    if value < 1:
+        _cli_exit(1, "Error: --horizon must be a positive number of days")
+    return value
 
 
 def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
@@ -549,31 +574,46 @@ def _print_header(snapshot_path: str, roster_label: str, funnel: dict) -> None:
         f"{funnel['purchase_rows']}: invalid dates {funnel['invalid_dates']}, "
         f"below PTR floor {funnel['below_ptr_floor']}, no person id {funnel['no_person_id']} "
         f"{funnel['no_person_id_by_reason']}, eligible {funnel['eligible_rows']} -> "
-        f"{funnel['episodes']} episodes"
+        f"{funnel['episodes']} episodes ({funnel['episodes_scanned']} only in scanned House filings)"
     )
     print(f"rows excluded as not a usable equity purchase, by reason: {funnel['excluded_by_reason']}")
+
+
+def _print_model(hyper: dict, horizon_days: int) -> None:
+    print(
+        f"outcome: {horizon_days}-day excess return vs SPY from the transaction date; "
+        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
+        f"member-month shock {hyper['month_var'] ** 0.5:.3f} pp  "
+        f"single purchase {hyper['episode_var'] ** 0.5:.3f} pp  "
+        f"winsor [{hyper['winsor_low']:.2f}, {hyper['winsor_high']:.2f}]"
+    )
 
 
 @app.command("member-score")
 def member_score(
     ctx: typer.Context,
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
+    sources: str = _SOURCES_OPTION,
+    horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
 ):
     """Rank Congress members by the posterior of their OWN past purchases' excess return.
 
-    Read-only. Q1 only: each member purchase from its transaction date, 90 days,
-    vs SPY. Units must be disclosed and matured strictly before --as-of.
+    Read-only. Each purchase is measured from its transaction date over the
+    horizon, vs SPY. Only purchases disclosed and matured strictly before
+    --as-of count.
     """
-    from analyzer.member_score import score_as_of
+    from analyzer.member_score import score_as_of, select_sources
 
     decision = _parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD")
+    source_set, horizon_days = _source_set(sources), _horizon(horizon)
     episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, _replay_date(ctx, canonical_date)
+        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days
     )
     db.close()
+    episodes = select_sources(episodes, source_set)
     try:
         table, hyper, counts = score_as_of(episodes, pd.Timestamp(decision))
     except ValueError as error:
@@ -582,23 +622,17 @@ def member_score(
     table.insert(1, "name", table["person_id"].map(names))
     table["last_disclosure"] = table["last_disclosure"].dt.date
     _print_header(snapshot_path, roster_label, funnel)
-    print(f"as of: {decision}")
+    print(f"as of: {decision}; sources: {source_set.value} ({len(episodes)} episodes)")
+    _print_model(hyper, horizon_days)
     print(
-        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
-        f"sigma {hyper['sigma2'] ** 0.5:.3f} pp  "
-        f"between_member_variance_detected {hyper['between_member_variance_detected']}"
-    )
-    print(
-        f"hyperparameters from {hyper['n_persons']} persons with >=2 units "
-        f"({hyper['n_units']} units); winsor [{hyper['winsor_low']:.2f}, {hyper['winsor_high']:.2f}]; "
-        f"persons scored {len(table)} ({int(table['inactive'].sum())} inactive: no purchase "
-        "disclosed in the last 24 months)"
+        f"between_member_variance_detected {hyper['between_member_variance_detected']}; "
+        f"{hyper['n_units']} member-months of {hyper['n_persons']} persons "
+        f"({int(table['inactive'].sum())} inactive: no purchase disclosed in the last 24 months)"
     )
     print(
         f"price attrition at --as-of: episodes {counts['episodes']}, not matured {counts['not_matured']}, "
-        f"no Q1 price {counts['no_price']} (missing {counts['no_price_missing']}, "
-        f"non-comparable {counts['no_price_noncomparable']}), usable {counts['usable']} -> "
-        f"{counts['units']} units; top-10 members hold {counts['units_top10_share']:.1%} of units"
+        f"no price {counts['no_price']} (missing {counts['no_price_missing']}, "
+        f"non-comparable {counts['no_price_noncomparable']}), usable {counts['usable']}"
     )
     print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
 
@@ -608,6 +642,8 @@ def recommend(
     ctx: typer.Context,
     as_of: str = typer.Option(..., "--as-of", help="Decision date YYYY-MM-DD"),
     top: int = typer.Option(25, "--top", help="Number of stocks to print"),
+    sources: str = _SOURCES_OPTION,
+    horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
@@ -615,44 +651,39 @@ def recommend(
     """Rank stocks by summed member edge (read-only).
 
     Purchases and sales are active from disclosure through disclosure
-    date + 90 days; a sale counts against the stock. Call-option purchases count as
-    purchases of the underlying, shown as (call). Puts are excluded.
-    entry_ref is the buyers' mean Q1 entry close (first close on or after the
-    transaction date); below_entry is current <= entry_ref. Ranking is by edge.
+    date + 90 days; a member counts once per stock; a sale counts against the
+    stock. Call-option purchases count as purchases of the underlying, shown as
+    (call). Puts are excluded. entry_ref is the buyers' mean entry close (first
+    close on or after the transaction date); below_entry is current <= entry_ref.
+    Ranking is by edge, then by number of buyers.
     """
     from analyzer.member_score import (
+        ACTIVE_DAYS,
         active_purchases,
-        raw_fallback,
         score_as_of,
+        select_sources,
         stock_signal,
     )
     from analyzer.member_score_data import latest_closes, load_roster, load_sale_episodes
 
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
     replay_date = _replay_date(ctx, canonical_date)
-    episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, replay_date
+    source_set, horizon_days = _source_set(sources), _horizon(horizon)
+    all_episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
+        data_dir, roster, replay_date, horizon_days
     )
-    raw_reason: str | None = None
+    episodes = select_sources(all_episodes, source_set)
+    no_score: str | None = None
     try:
         try:
             table, hyper, _ = score_as_of(episodes, decision)
         except ValueError as error:
-            # AGENTS.md:17: the ranked list is never withheld. An estimation
-            # failure degrades to the raw table from the same scoring module
-            # and the reason prints next to the list.
-            try:
-                table, hyper = raw_fallback(episodes, decision)
-            except ValueError:
-                _print_header(snapshot_path, roster_label, funnel)
-                print(
-                    f"as of: {as_of}; no matured units before this date; "
-                    "nothing to rank (empty list)"
-                )
-                return
-            raw_reason = f"posterior estimation failed ({error}); edge below is RAW"
+            # The ranked list is never withheld: without a score every edge
+            # is 0 and stocks are ordered by their number of buyers.
+            table, hyper, no_score = None, None, str(error)
         people, _ = load_roster(Path(roster) if roster else None)
         sale_episodes, sale_funnel = load_sale_episodes(db, people, replay_date)
+        sale_episodes = select_sources(sale_episodes, source_set)
         active = active_purchases(episodes, decision)
         active_sales = active_purchases(sale_episodes, decision)
         signal = stock_signal(active, table, hyper, active_sales)
@@ -660,57 +691,34 @@ def recommend(
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
-    print(f"as of: {as_of}; filings not yet in the canonical data are invisible")
     print(
-        f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  sigma {hyper['sigma2'] ** 0.5:.3f} pp"
+        f"as of: {as_of}; filings not yet in the canonical data are invisible; "
+        f"sources: {source_set.value} ({len(episodes)} of {len(all_episodes)} purchase episodes; "
+        f"active purchases in the other sources, not used: "
+        f"{len(active_purchases(all_episodes, decision)) - len(active)}; --sources all includes them)"
     )
+    if hyper is not None:
+        _print_model(hyper, horizon_days)
     print(
-        f"active purchases {len(active)} of {len(episodes)} episodes: "
-        f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}, "
-        f"disclosed more than 90 days ago {int((episodes['disclosure_date'] + pd.Timedelta(days=90) < decision).sum())}; "
+        f"active purchases {len(active)}: disclosed in the last {ACTIVE_DAYS} days; "
+        f"not yet disclosed {int((episodes['disclosure_date'] > decision).sum())}; "
         f"stocks with a buyer or seller {len(signal)}; buyers without a posterior (edge 0): "
-        f"{len(set(active['person_id']) - set(table.index))}"
+        f"{len(set(active['person_id']) - set(table.index if table is not None else []))}"
     )
     print(
         f"of the active purchases {int(active['option'].sum())} are call options; "
         f"put purchases excluded: {funnel['excluded_by_reason'].get('put_option', 0)} rows; "
-        f"active sales {len(active_sales)} of {sale_funnel['episodes']} sale episodes "
+        f"active sales {len(active_sales)} of {len(sale_episodes)} sale episodes "
         f"(sale rows excluded: {sale_funnel['excluded_by_reason']})"
     )
-    raw_ranking = raw_reason is not None or not hyper["between_member_variance_detected"]
-    if raw_ranking:
-        if raw_reason is None:
-            print(
-                "WARNING: tau^2 == 0, members cannot be told apart; every posterior equals mu. "
-                "edge below is RAW: unit-weighted mean ybar - mu with the seller floor, "
-                "no shrinkage; edge_sd and p_above_mu carry no information"
-            )
-        else:
-            print(f"WARNING: {raw_reason}; no shrinkage, seller floor applied")
-        buyers = active.drop_duplicates(["person_id", "ticker"]).join(
-            table[["n_units", "ybar"]], on="person_id", how="inner"
+    if no_score is not None:
+        print(f"WARNING: no member score ({no_score}); every edge is 0, order is by number of buyers")
+    elif not hyper["between_member_variance_detected"]:
+        print(
+            "WARNING: tau^2 == 0, members cannot be told apart; every edge is 0, "
+            "order is by number of buyers"
         )
-        sellers = active_sales.drop_duplicates(["person_id", "ticker"]).join(
-            table[["n_units", "ybar"]], on="person_id", how="inner"
-        )
-        buyers = buyers.assign(
-            weighted=buyers["n_units"] * (buyers["ybar"] - hyper["mu"])
-        )
-        # The shared formula counts a sale against the stock only when the
-        # seller beats the average (core-algorithm.md); the raw edge floors
-        # the same way instead of dropping sales on the floor.
-        sellers = sellers.assign(
-            weighted=-sellers["n_units"] * (sellers["ybar"] - hyper["mu"]).clip(lower=0.0)
-        )
-        grouped_b = buyers.groupby("ticker")
-        grouped_s = sellers.groupby("ticker")
-        buy_edge = grouped_b["weighted"].sum() / grouped_b["n_units"].sum()
-        sell_edge = grouped_s["weighted"].sum() / grouped_s["n_units"].sum()
-        signal["edge"] = (
-            buy_edge.sub(sell_edge, fill_value=0.0).reindex(signal.index).fillna(0.0)
-        )
-        signal = signal.sort_values("edge", ascending=False)
-    bought = (signal["n_scored"] + signal["n_unscored"]) > 0
+    bought = signal["n_buyers"] > 0
     print(
         f"{int((~bought).sum())} stocks with only active sellers are not listed (nothing to buy; "
         "their edge is still computed in stock_signal)"
@@ -725,8 +733,9 @@ def recommend(
 
     def members_text(entries) -> str:
         return " ".join(
-            f"{names.get(person, person).split(',')[0][:24]}{'(call)' if option else ''}({delta:+.2f})"
-            for person, delta, option in entries
+            f"{(names.get(person) or person).split(',')[0][:24]}{'(call)' if option else ''}"
+            f"{'(scan)' if scanned else ''}({delta:+.2f})"
+            for person, delta, option, scanned in entries
         )
 
     signal["buyers"] = [members_text(entries) for entries in signal["buyers"]]
@@ -741,9 +750,10 @@ def recommend(
         )
     )
     print(
-        "edge, edge_sd: pp over mu; p_above_mu: P(stock 90d excess return > mu); buyers and sellers show "
-        "(m - mu); a seller's (m - mu) counts against the stock; below_entry: current <= entry_ref "
-        "(no_current / no_entry when a price is missing)"
+        f"edge, edge_sd: pp over mu per {horizon_days} days; p_above_mu: P(stock excess return > mu); "
+        "buyers and sellers show (m - mu), each member once per stock; a seller's (m - mu) counts "
+        "against the stock; below_entry: current <= entry_ref (no_current / no_entry when a price is missing). "
+        "Validity of the score: run member-score-eval"
     )
     # Receipt failures remain visible, but never withhold the ranked list.
     from analyzer.decision_receipts import record_recommend_safely
@@ -753,10 +763,15 @@ def recommend(
         decision.date(),
         shown,
         {
-            "mu": float(hyper["mu"]),
-            "tau": float(hyper["tau2"] ** 0.5),
-            "sigma": float(hyper["sigma2"] ** 0.5),
-            "between_member_variance_detected": bool(hyper["between_member_variance_detected"]),
+            "sources": source_set.value,
+            "horizon_days": horizon_days,
+            "mu": None if hyper is None else float(hyper["mu"]),
+            "tau": None if hyper is None else float(hyper["tau2"] ** 0.5),
+            "month_sd": None if hyper is None else float(hyper["month_var"] ** 0.5),
+            "episode_sd": None if hyper is None else float(hyper["episode_var"] ** 0.5),
+            "between_member_variance_detected": bool(
+                hyper is not None and hyper["between_member_variance_detected"]
+            ),
             "funnel": funnel,
             "snapshot_path": str(snapshot_path),
             "roster_label": roster_label,
@@ -773,53 +788,81 @@ def recommend(
 @app.command("member-score-eval")
 def member_score_eval(
     ctx: typer.Context,
+    horizon: int | None = _HORIZON_OPTION,
     roster: str | None = _ROSTER_OPTION,
     data_dir: str = _DATA_DIR_OPTION,
     canonical_date: str | None = _CANONICAL_DATE_OPTION,
 ):
-    """Measure whether member scores carry forward (read-only; no verdict)."""
-    from analyzer.member_score_eval import fama_macbeth, persistence_units, split_half, stock_months
-
-    episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, _replay_date(ctx, canonical_date)
+    """Measure whether member scores carry forward, for every source set (read-only; no verdict)."""
+    from analyzer.member_score import SourceSet, select_sources
+    from analyzer.member_score_data import add_follower_returns
+    from analyzer.member_score_eval import (
+        fama_macbeth,
+        overlap_lag,
+        pooled_slope,
+        split_half,
+        walk_forward,
     )
-    db.close()
+
+    horizon_days = _horizon(horizon)
+    all_episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
+        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days
+    )
+    try:
+        all_episodes = add_follower_returns(db, all_episodes, horizon_days)
+    finally:
+        db.close()
     _print_header(snapshot_path, roster_label, funnel)
-    units = persistence_units(episodes)
-    stocks = stock_months(episodes)
-    checks = [
-        ("1 member persistence: unit Q1 on z-score of posterior mean, pp per SD",
-         fama_macbeth, units, "x_score", True),
-        ("2 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
-         fama_macbeth, stocks, "x", False),
-        ("2 stock adding-up, stocks with >= 2 distinct buyers",
-         fama_macbeth, stocks.loc[stocks["n_buyers"] >= 2], "x", False),
-    ]
-    print("Do the scores carry forward? Measurements, no verdict.")
-    for label, function, sample, column, standardise in checks:
+    lag = overlap_lag(horizon_days)
+    print(
+        f"Do the scores carry forward? Measurements, no verdict. Outcome: {horizon_days}-day excess "
+        f"return vs SPY; walk-forward by month; Newey-West lag {lag}."
+    )
+
+    def report(label: str, function, *args, **kwargs) -> None:
         try:
-            r = function(sample, column, standardise=standardise)
+            r = function(*args, **kwargs)
         except ValueError as error:
-            print(f"{label}: not estimable ({error})")
+            print(f"  {label}: not estimable ({error})")
+            return
+        skipped = (
+            f"  (months skipped: small {r['months_too_small']}, no score spread {r['months_without_spread']})"
+            if "months_too_small" in r
+            else ""
+        )
+        print(
+            f"  {label}\n      slope {r['slope']:.3f}  SE {r['se']:.3f}  t {r['t']:.2f}  "
+            f"months {r['months']}  n {r['n']}  95% [{r['ci_low']:.3f}, {r['ci_high']:.3f}]{skipped}"
+        )
+
+    for source_set in SourceSet:
+        episodes = select_sources(all_episodes, source_set)
+        print(f"sources: {source_set.value} ({len(episodes)} episodes)")
+        frames = walk_forward(episodes)
+        stocks = frames["stocks"]
+        report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
+               fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
+        report("2 follower capture: return from the session after disclosure on the same z-score, pp per SD",
+               fama_macbeth, frames["followers"], "x_score", standardise=True, lag=lag)
+        report("3 calibration: member-month Q1 on posterior mean, pp per pp (1 under the model)",
+               pooled_slope, frames["members"], "x_score")
+        report("3 stock adding-up, all stocks: mean Q1 on summed (m - mu), pp per pp (1 under the model)",
+               pooled_slope, stocks, "x")
+        report("3 stock adding-up, stocks with >= 2 distinct buyers",
+               pooled_slope, stocks.loc[stocks["n_buyers"] >= 2] if len(stocks) else stocks, "x")
+        try:
+            h = split_half(episodes)
+        except ValueError as error:
+            print(f"  4 split-half persistence: not estimable ({error})")
             continue
         print(
-            f"{label}\n    slope {r['slope']:.3f}  NW SE {r['se']:.3f}  t {r['t']:.2f}  "
-            f"months {r['months']}  n {r['n']}  95% [{r['ci_low']:.3f}, {r['ci_high']:.3f}]  "
-            f"MDE {r['mde']:.3f}  (months skipped: small {r['months_too_small']}, "
-            f"no score spread {r['months_without_spread']})"
+            f"  4 split-half persistence: {h['members']} members with >= 5 traded months in each half "
+            f"(tau {h['tau2'] ** 0.5:.3f} pp, member-month shock {h['month_var'] ** 0.5:.3f} pp, "
+            f"single purchase {h['episode_var'] ** 0.5:.3f} pp)\n"
+            f"      Pearson {h['pearson']:.3f} 95% [{h['pearson_ci_low']:.3f}, {h['pearson_ci_high']:.3f}]  "
+            f"Spearman {h['spearman']:.3f} 95% [{h['spearman_ci_low']:.3f}, {h['spearman_ci_high']:.3f}]  "
+            f"model-implied {h['implied']:.3f}"
         )
-    try:
-        h = split_half(episodes)
-    except ValueError as error:
-        print(f"3 split-half persistence: not estimable ({error})")
-        return
-    print(
-        f"3 split-half persistence: {h['members']} members with >= 5 units in each half "
-        f"(tau {h['tau2'] ** 0.5:.3f} pp, sigma {h['sigma2'] ** 0.5:.3f} pp)\n"
-        f"    Pearson {h['pearson']:.3f} 95% [{h['pearson_ci_low']:.3f}, {h['pearson_ci_high']:.3f}]  "
-        f"Spearman {h['spearman']:.3f} 95% [{h['spearman_ci_low']:.3f}, {h['spearman_ci_high']:.3f}]  "
-        f"model-implied {h['implied']:.3f}"
-    )
 
 
 def end_to_end_freshness(app_ctx: AppContext, today: date) -> list[FreshnessCheck]:

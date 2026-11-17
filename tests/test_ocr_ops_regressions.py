@@ -155,7 +155,7 @@ def _partial_transactions():
     parsed = common.parse_gemini_output(
         "MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\n"
         "Microsoft (MSFT) | Purchase | 01/15/24 | 01/20/24 | A\n"
-        "Bad date row (BAD) | Purchase | 02/05/24 | 02/10/24 | B"
+        "Bad date row (BAD) | Purchase | 02/20/24 | 02/25/24 | B"
     )
     return parsed.member, parsed.transactions
 
@@ -170,7 +170,7 @@ def test_partial_ocr_is_retained_but_canonical_commit_is_blocked(stored):
         pdf,
         "MEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\n"
         "Microsoft (MSFT) | Purchase | 01/15/24 | 01/20/24 | A\n"
-        "Bad date row (BAD) | Purchase | 02/05/24 | 02/10/24 | B",
+        "Bad date row (BAD) | Purchase | 02/20/24 | 02/25/24 | B",
         cache_dir,
     )
 

@@ -13,7 +13,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from analyzer.member_names import canonical_member_key, same_member_identity
@@ -43,6 +43,12 @@ AMOUNT_BAND_TEXT = {
     "J": "Over $50,000,000",
     "K": "Spouse/DC Over $1,000,000",
 }
+
+# The index filing date is the signature date; filers sign up to days before the
+# dates they list (measured: 9 electronic filings, trades 1-5 days after it,
+# source text verified). A trade further after the filing is a misread date
+# (scanned year errors measured at 150-800 days).
+FILING_DATE_SLACK_DAYS = 7
 
 PROMPT = """This is a US House Periodic Transaction Report (PTR). Skip printed demonstration/example rows and unused blank lines. Extract every real transaction from every page. Never copy values or checkbox marks from a printed example into a real row.
 
@@ -874,7 +880,7 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         if amount["amount_kind"] == "unknown":
             rejections["invalid_amount"] += 1
             continue
-        if filing and parsed_date > filing:
+        if filing and parsed_date > filing + timedelta(days=FILING_DATE_SLACK_DAYS):
             rejections["date_out_of_window"] += 1
             continue
         cleaned = dict(tx)

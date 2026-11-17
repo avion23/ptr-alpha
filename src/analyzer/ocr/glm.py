@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -185,7 +186,7 @@ class VisionBConfig:
                 timeout = float(raw_timeout)
             except ValueError:
                 timeout = 0.0
-            if timeout <= 0:
+            if not math.isfinite(timeout) or timeout <= 0:
                 raise VisionReadError(
                     ReadErrorKind.CONFIG, f"invalid {VISION_B_TIMEOUT_ENV}: {raw_timeout!r}"
                 )
@@ -223,7 +224,21 @@ def read_pages(
         prompt = PROMPT + _CHUNK_BINDING.format(
             chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total)
         text = _read_one_request(chunk, prompt, config, response_sink)
-        texts.append(_absolute_page_numbers(text, start))
+        text = _absolute_page_numbers(text, start)
+        try:
+            declared = [
+                int(line.split(":", 1)[1].strip()) for line in text.splitlines()
+                if line.strip().upper().startswith("PAGE:")
+            ]
+        except ValueError as exc:
+            raise VisionReadError(ReadErrorKind.PARSE, "visionb invalid chunk page marker") from exc
+        expected = list(range(start + 1, start + len(chunk) + 1))
+        if sorted(declared) != expected:
+            raise VisionReadError(
+                ReadErrorKind.PARSE,
+                f"visionb chunk page coverage mismatch: expected {expected}, got {declared}",
+            )
+        texts.append(text)
     return _merge_chunk_outputs(texts)
 
 

@@ -354,3 +354,22 @@ def test_q2_after_disclosure_start_rule_is_unchanged():
 
     assert status is ReturnStatus.OK
     assert value == pytest.approx(((121 / 100 - 1) - (420 / 400 - 1)) * 100)
+
+
+def test_latest_closes_requires_certified_adjusted_close_basis(monkeypatch):
+    rows = pd.DataFrame(
+        {
+            "ticker": ["AAA", "BBB"],
+            "date": pd.to_datetime(["2024-01-04", "2024-01-04"]),
+            "close": [10.0, 10.0],
+            "comparability_status": ["comparable", "comparable"],
+            "price_generation_basis": ["legacy-unverified", PRICE_BASIS],
+        }
+    )
+    monkeypatch.setattr(
+        member_score_data, "comparable_price_rows", lambda *args: rows.copy()
+    )
+
+    closes = member_score_data.latest_closes(object(), ["AAA", "BBB"], "2024-01-05")
+
+    assert closes.to_dict() == {"BBB": 10.0}

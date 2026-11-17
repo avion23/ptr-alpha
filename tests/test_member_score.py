@@ -297,6 +297,22 @@ def test_fama_macbeth_without_effect_is_centred_on_zero():
     assert abs(np.mean(slopes)) < 0.15
 
 
+def test_fama_macbeth_rejects_zero_standard_error():
+    rows = [
+        {
+            "month": month,
+            "between_member_variance_detected": True,
+            "x": float(x),
+            "y": 2.0 * x,
+        }
+        for month in pd.period_range("2020-01", periods=5, freq="M")
+        for x in range(10)
+    ]
+
+    with pytest.raises(ValueError, match="standard error is not positive"):
+        fama_macbeth(pd.DataFrame(rows), "x", standardise=False)
+
+
 def test_fama_macbeth_skips_months_without_between_member_variance():
     sample = _monthly(1.0, seed=0)
     flat = sample["month"] < pd.Period("2017-01", freq="M")
@@ -559,6 +575,30 @@ def test_split_half_correlates_member_early_and_late_means():
     assert result["pearson"] > 0.3 and result["spearman"] > 0.3
     assert result["pearson_ci_low"] < result["pearson"] < result["pearson_ci_high"]
     assert result["implied"] == pytest.approx(9.0 / (9.0 + 25.0 / 6), abs=0.12)
+
+
+def test_split_half_rejects_constant_half_means():
+    from analyzer.member_score_eval import split_half
+
+    rows = []
+    for person in range(4):
+        for index in range(10):
+            day = pd.Timestamp("2010-01-01") + pd.Timedelta(days=100 * index)
+            rows.append(
+                {
+                    "person_id": f"P{person}",
+                    "ticker": f"T{index}",
+                    "transaction_date": day,
+                    "disclosure_date": day + pd.Timedelta(days=5),
+                    "q1": 0.0 if index < 5 else float(index + person),
+                    "q1_exit": day + pd.Timedelta(days=90),
+                    "q1_outcome_available_date": day + pd.Timedelta(days=90),
+                    "q1_status": ReturnStatus.OK.value,
+                }
+            )
+
+    with pytest.raises(ValueError, match="undefined for constant half means"):
+        split_half(pd.DataFrame(rows))
 
 
 def test_a_below_average_seller_does_not_raise_the_stock():

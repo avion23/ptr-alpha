@@ -91,6 +91,8 @@ def fama_macbeth(sample: pd.DataFrame, x: str, *, standardise: bool) -> dict:
         raise ValueError(f"only {len(series)} usable months")
     slope = float(series.mean())
     se = newey_west_se(series)
+    if not np.isfinite(se) or se <= 0:
+        raise ValueError("Newey-West standard error is not positive and finite")
     return {
         "slope": slope,
         "se": se,
@@ -195,6 +197,8 @@ def split_half(episodes: pd.DataFrame) -> dict:
     members = len(first)
     if members < 4:
         raise ValueError(f"only {members} members with >= {MIN_HALF_UNITS} units in each half")
+    if not np.ptp(first) > 0 or not np.ptp(second) > 0:
+        raise ValueError("split-half correlation is undefined for constant half means")
     result = {"members": members, "implied": float(np.mean(implied)), "tau2": hyper["tau2"],
               "sigma2": hyper["sigma2"]}
     for name, function in (("pearson", pearsonr), ("spearman", spearmanr)):

@@ -8,15 +8,12 @@ import re
 import secrets
 import stat
 import time
-from collections import Counter
 from dataclasses import dataclass
-from datetime import date
 from functools import lru_cache
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from analyzer.ocr.paths import DATA_DIR
-from analyzer.ticker_resolver import TickerResolver, _normalize_trade_date
 
 _SEC_URL = "https://www.sec.gov/files/company_tickers.json"
 _SEC_CACHE = DATA_DIR / "ticker_cache" / "company_tickers.json"
@@ -385,54 +382,3 @@ def issuer_key(description: str) -> str:
     text = re.sub(r"\b(?:COMMON STOCK|COMMON SHARES|ORDINARY SHARES|COM STK|CMN|COMMON|STOCK)\b", " ", text)
     text = re.sub(r"\b(?:INCORPORATED|CORPORATION|COMPANY|INC|CORP|CO|LTD|LIMITED|PLC)\b", " ", text)
     return " ".join(text.split())
-
-
-class AssetNameResolver:
-    """Offline exact-name resolver fitted ONLY to supplied official pairs.
-
-    Support counts order the audit sample; they are not calibrated probabilities.
-    Known true renames are date-gated in both directions. Other conflicting
-    symbols (including acquisitions and multiple share classes) stay unresolved.
-    """
-
-    def __init__(self, pairs):
-        self.names: dict[str, Counter] = {}
-        for description, ticker in pairs:
-            if not description or not ticker or asset_reason(_without_account_metadata(description)):
-                continue
-            key = issuer_key(description)
-            if key and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", ticker):
-                self.names.setdefault(key, Counter())[ticker.replace(".", "-")] += 1
-
-    def resolve(self, description: str, trade_date: date | None, instrument_type: str = "") -> AssetResolution:
-        if not description or not description.strip():
-            return AssetResolution(None, "missing_description")
-        reason = asset_reason(_without_account_metadata(description), instrument_type or "")
-        if reason:
-            return AssetResolution(None, reason)
-        candidates = self.names.get(issuer_key(description))
-        if not candidates:
-            return AssetResolution(None, "unknown_issuer")
-        day = _normalize_trade_date(trade_date)
-        contemporaneous = set(candidates)
-        for old, (new, effective) in TickerResolver.RENAME_MAP.items():
-            if contemporaneous & {old, new}:
-                if day is None:
-                    return AssetResolution(None, "date_required")
-                contemporaneous -= {old, new}
-                contemporaneous.add(new if day >= date.fromisoformat(effective) else old)
-        if len(contemporaneous) != 1:
-            return AssetResolution(None, "ambiguous_symbol", sum(candidates.values()))
-        ticker = next(iter(contemporaneous))
-        if ticker in TickerResolver.ACQUISITION_MAP:
-            _, end = TickerResolver.ACQUISITION_MAP[ticker]
-            if day is None:
-                return AssetResolution(None, "date_required")
-            if day > date.fromisoformat(end):
-                return AssetResolution(None, "acquired")
-        if ticker in TickerResolver.LISTING_START_MAP:
-            if day is None:
-                return AssetResolution(None, "date_required")
-            if day < date.fromisoformat(TickerResolver.LISTING_START_MAP[ticker]):
-                return AssetResolution(None, "pre_listing")
-        return AssetResolution(ticker, "exact_official_issuer", sum(candidates.values()))

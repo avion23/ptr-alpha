@@ -133,6 +133,27 @@ def test_occ_symbol_type_letter_decides_direction():
     assert _classify("AAPL241220P00100000.0") == "put"
 
 
+@pytest.mark.parametrize(
+    ("description", "instrument", "expected"),
+    [
+        ("Apple [OP] put options (see note)", None, "put"),
+        ("Apple [OT] put options (see note)", None, "put"),
+        ("Apple [OP] Option Type: UnknownStrike price:100", "option", "unclassifiable"),
+        ("Apple call and put options", None, "unclassifiable"),
+        ("spy160219p00180000", None, "put"),
+        ("SPY160219C00180000 SPY160219P00180000", None, "unclassifiable"),
+        ("Apple employee stock option plan (call options)", None, "none"),
+    ],
+)
+def test_direction_is_not_guessed_or_hidden_by_word_guards(description, instrument, expected):
+    assert _classify(description, instrument) == expected
+
+
+def test_marked_put_with_guard_never_reaches_eligible_frame():
+    rows = _frame(["Buyer"], ["Apple [OP] put options (see note)"], ["AAPL"])
+    assert prepare_trades(rows, options=True).empty
+
+
 def test_structured_option_type_is_read_through_flattened_fields():
     # The House form flattens field labels together; the value run ends at the
     # next field name, not at a word boundary.

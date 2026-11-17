@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from enum import StrEnum
 
 import pandas as pd
 
@@ -231,7 +232,7 @@ def prepare_trades(
                 instrument_type, raw_asset_class, asset_description, raw_asset_description
             )
             if options
-            else _OPTION_CLASS_NONE
+            else OptionClass.NONE
         )
         reason = _equity_rejection_reason(
             ticker_origin,
@@ -244,13 +245,13 @@ def prepare_trades(
             options=options,
         )
         if options:
-            option_flags.append(option_class == _OPTION_CLASS_CALL)
+            option_flags.append(option_class == OptionClass.CALL)
         if reason is not None:
             resolved_symbols.append(None)
             exclusion_reasons.append(reason)
         else:
             ticker = _normalize_ticker_text(ticker_value)
-            if ticker is None and option_class == _OPTION_CLASS_CALL:
+            if ticker is None and option_class == OptionClass.CALL:
                 # R5: the underlying stated in the description (CALL/{SYM},
                 # PUT/{SYM}, OCC root) feeds the existing resolver when the
                 # ticker column is empty; resolution failure stays no_ticker.
@@ -261,7 +262,7 @@ def prepare_trades(
                 )
             if (
                 ticker is not None
-                and option_class == _OPTION_CLASS_CALL
+                and option_class == OptionClass.CALL
                 and ticker in _OPTION_INDEX_UNDERLYINGS
             ):
                 # R6: an option on an index/aggregate underlying has no share
@@ -351,11 +352,13 @@ def _transaction_date(value):
 # Order inside classify_option is normative: [ST] wins, then guard suppression of
 # the word rule, then marker matching, then direction resolution. Every terminal
 # state is a named outcome; nothing defaults silently.
-_OPTION_CLASS_CALL = "call"
-_OPTION_CLASS_PUT = "put"
-_OPTION_CLASS_SHORT_SALE_AMBIGUOUS = "short_sale_ambiguous"
-_OPTION_CLASS_UNCLASSIFIABLE = "unclassifiable"
-_OPTION_CLASS_NONE = "none"
+class OptionClass(StrEnum):
+    CALL = "call"
+    PUT = "put"
+    SHORT_SALE_AMBIGUOUS = "short_sale_ambiguous"
+    UNCLASSIFIABLE = "unclassifiable"
+    NONE = "none"
+
 
 _OPTION_INSTRUMENT_TYPES = frozenset(
     {
@@ -397,7 +400,8 @@ _PUT_WORD_RE = re.compile(r"\bputs?\b", re.IGNORECASE)
 _OPTION_GUARD_RE = re.compile(
     r"\bmake\s+whole\b|\brev\.?\s*call\b|\bcapital\s+call\b|\bcovered\s+call\b|"
     r"\boptions?\s+fund\b|\bnotes?\b|\bbonds?\b|\bmtn\b|\bdebenture\b|"
-    r"\[(?:cs|gs|hn)\]|\bpartial\s+call\b|\bexercis",
+    r"\[(?:cs|gs|hn)\]|\bpartial\s+call\b|\bexercis|"
+    r"\bstock\s+options?\s+plans?\b",
     re.IGNORECASE,
 )
 # House structured field; values are flattened against the next field label
@@ -407,11 +411,12 @@ _OPTION_TYPE_FIELD_RE = re.compile(
     r"option\s*type\s*:\s*(.*?)(?=strike\s*price|expir|exp\b|$)",
     re.IGNORECASE | re.DOTALL,
 )
-_OCC_SYMBOL_RE = re.compile(r"\b([A-Z]{1,5})\d{6}([CP])\d{1,8}(?:\.\d+)?\b")
+_OCC_SYMBOL_RE = re.compile(
+    r"\b([A-Z]{1,5})\d{6}([CP])\d{1,8}(?:\.\d+)?\b", re.IGNORECASE
+)
 _OPTION_SLASH_SYMBOL_RE = re.compile(
     r"\b(?:calls?|puts?)\s*/\s*([A-Z]{1,5}(?:[.\-][A-Z]{1,2})?)\b", re.IGNORECASE
 )
-_OCC_ROOT_RE = re.compile(r"\b([A-Z]{1,5})\d{6}[CP]\d{1,8}(?:\.\d+)?\b", re.IGNORECASE)
 _OPTION_BRACKET_RE = re.compile(r"\[op\]", re.IGNORECASE)
 _STOCK_BRACKET_RE = re.compile(r"\[st\]", re.IGNORECASE)
 _OTHER_BRACKET_RE = re.compile(r"\[ot\]", re.IGNORECASE)
@@ -426,35 +431,27 @@ def _joined_option_text(raw_asset_class, asset_description, raw_asset_descriptio
 
 
 def _normalized_option_instrument(value) -> str:
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        try:
-            if pd.isna(value):
-                return ""
-        except (TypeError, ValueError):
-            return ""
-    return re.sub(r"\s+", " ", value.strip().lower())
+    return re.sub(r"\s+", " ", (_normalize_ticker_text(value) or "").lower())
 
 
-def _structured_option_type(description: str) -> str | None:
-    """'call' | 'put' | 'short_sale' | 'unknown' | None (no structured field)."""
+def _structured_option_type(description: str) -> OptionClass | None:
+    """Structured direction, or None when no Option Type field is present."""
     match = _OPTION_TYPE_FIELD_RE.search(description)
     if match is None:
         return None
     value = re.sub(r"\s+", "", match.group(1)).lower()
     if value.startswith("shortsale"):
-        return "short_sale"
+        return OptionClass.SHORT_SALE_AMBIGUOUS
     if value.startswith("put"):
-        return "put"
+        return OptionClass.PUT
     if value.startswith("call"):
-        return "call"
-    return "unknown"
+        return OptionClass.CALL
+    return OptionClass.UNCLASSIFIABLE
 
 
 def classify_option(
     instrument_type, raw_asset_class, asset_description, raw_asset_description
-) -> str:
+) -> OptionClass:
     """Classify one disclosed row as an option trade (docs/option-scoring-spec.md R1).
 
     Returns one of: ``call``, ``put``, ``short_sale_ambiguous``,
@@ -468,47 +465,50 @@ def classify_option(
     # Step 1: [ST] is authoritative stock; exercises stay stock even when the
     # text mentions options.
     if _STOCK_BRACKET_RE.search(description):
-        return _OPTION_CLASS_NONE
+        return OptionClass.NONE
     instrument = _normalized_option_instrument(instrument_type)
     structured = _structured_option_type(description)
     guarded = bool(_OPTION_GUARD_RE.search(description))
-    call_word = not guarded and bool(_CALL_WORD_RE.search(description))
-    put_word = not guarded and bool(_PUT_WORD_RE.search(description))
-    option_word = not guarded and bool(_OPTION_WORD_RE.search(description))
-    occ = _OCC_SYMBOL_RE.search(description)
+    call_word = bool(_CALL_WORD_RE.search(description))
+    put_word = bool(_PUT_WORD_RE.search(description))
+    option_word = bool(_OPTION_WORD_RE.search(description))
+    occ_types = {match.group(2).upper() for match in _OCC_SYMBOL_RE.finditer(description)}
     # Step 3: marker/token rule plus the unguarded word rule.
     matched = bool(
         _OPTION_BRACKET_RE.search(description)
         or (_OTHER_BRACKET_RE.search(description) and option_word)
         or instrument in _OPTION_INSTRUMENT_TYPES
-        or occ is not None
+        or occ_types
         or structured is not None
-        or call_word
-        or put_word
+        or (not guarded and (call_word or put_word))
     )
     if not matched:
-        return _OPTION_CLASS_NONE
+        return OptionClass.NONE
     # Step 4: direction resolution, first hit wins, exhaustive.
-    if structured == "short_sale":
-        return _OPTION_CLASS_SHORT_SALE_AMBIGUOUS
+    if structured == OptionClass.SHORT_SALE_AMBIGUOUS:
+        return OptionClass.SHORT_SALE_AMBIGUOUS
+    if len(occ_types) > 1:
+        return OptionClass.UNCLASSIFIABLE
     if (
-        structured == "put"
+        structured == OptionClass.PUT
         or instrument.startswith("put")
-        or (occ is not None and occ.group(2) == "P")
+        or "P" in occ_types
         or (put_word and not call_word)
     ):
-        return _OPTION_CLASS_PUT
+        return OptionClass.PUT
+    if structured == OptionClass.UNCLASSIFIABLE or (call_word and put_word):
+        return OptionClass.UNCLASSIFIABLE
     if (
-        structured == "call"
+        structured == OptionClass.CALL
         or instrument.startswith("call")
         or instrument == "option"
         or bool(_OPTION_BRACKET_RE.search(description))
-        or (occ is not None and occ.group(2) == "C")
+        or "C" in occ_types
         or call_word
         or (bool(_OTHER_BRACKET_RE.search(description)) and option_word)
     ):
-        return _OPTION_CLASS_CALL
-    return _OPTION_CLASS_UNCLASSIFIABLE
+        return OptionClass.CALL
+    return OptionClass.UNCLASSIFIABLE
 
 
 def extract_underlying_symbol(description) -> str | None:
@@ -518,18 +518,13 @@ def extract_underlying_symbol(description) -> str | None:
     Output is uppercase and feeds the existing TickerResolver; it is not a
     second resolver.
     """
-    if description is None:
+    if description is None or pd.isna(description):
         return None
-    if not isinstance(description, str):
-        try:
-            if pd.isna(description):
-                return None
-        except (TypeError, ValueError):
-            return None
+    description = str(description)
     slash = _OPTION_SLASH_SYMBOL_RE.search(description)
     if slash is not None:
         return slash.group(1).upper()
-    occ = _OCC_ROOT_RE.search(description)
+    occ = _OCC_SYMBOL_RE.search(description)
     if occ is not None:
         return occ.group(1).upper()
     return None
@@ -552,7 +547,7 @@ def equity_rejection_reason(
     option_class = (
         classify_option(instrument_type, raw_asset_class, asset_description, raw_asset_description)
         if options
-        else _OPTION_CLASS_NONE
+        else OptionClass.NONE
     )
     return _equity_rejection_reason(
         ticker_origin, source, raw_asset_class, asset_description,
@@ -569,13 +564,13 @@ def _equity_rejection_reason(
     if options:
         # Direction first: puts and unresolvable directions never reach the
         # ticker/asset checks, so no unrelated reason can hide them (R2, R4).
-        if option_class == _OPTION_CLASS_PUT:
+        if option_class == OptionClass.PUT:
             return "put_option"
-        if option_class == _OPTION_CLASS_SHORT_SALE_AMBIGUOUS:
+        if option_class == OptionClass.SHORT_SALE_AMBIGUOUS:
             return "option_short_sale_type"
-        if option_class == _OPTION_CLASS_UNCLASSIFIABLE:
+        if option_class == OptionClass.UNCLASSIFIABLE:
             return "option_unclassifiable"
-        if option_class == _OPTION_CLASS_CALL:
+        if option_class == OptionClass.CALL:
             options_ok = True
     origin = _normalize_ticker_text(ticker_origin)
     if origin is not None and origin.lower() in _REJECTED_TICKER_ORIGINS:
@@ -633,7 +628,6 @@ def _canonical_member_or_blank(value) -> str:
     if not isinstance(value, str):
         return ""
     return member_identity_key(value)
-
 
 
 

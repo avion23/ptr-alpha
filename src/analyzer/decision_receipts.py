@@ -1,10 +1,6 @@
 """Append-only decision receipts for the ``recommend`` serving boundary.
 
-Restored from the pre-descope ``decision_snapshot`` module (commit 6d39eb9b
-removed it as collateral of the analyze/setups de-scope): the generic
-hash-chain ledger is kept verbatim; the setups replay layer is dropped
-because the recommend scorer needs the database and claims no offline
-replay. Receipts are integrity-anchored: a content-addressed
+Receipts are integrity-anchored, not offline scorer replays: a content-addressed
 ``decision_id``, one receipt file per distinct decision, and an append-only
 ``receipts.log`` hash chain (``prev_line_hash`` links to the previous
 line's canonical hash) written with O_APPEND + fsync under an exclusive
@@ -158,9 +154,11 @@ def _load_ledger(recommendations):
         return entries
     except OSError as exc:
         raise LedgerError(f"ledger unreadable: {exc}") from None
+    if text and not text.endswith("\n"):
+        raise LedgerError("ledger ends with an unterminated line")
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
-            continue
+            raise LedgerError(f"ledger line {number} is blank")
         try:
             entry = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -198,7 +196,12 @@ def _append_ledger_entry(recommendations, ledger, manifest, decision_id):
         0o600,
     )
     try:
-        os.write(fd, line)
+        remaining = memoryview(line)
+        while remaining:
+            written = os.write(fd, remaining)
+            if written == 0:
+                raise LedgerError("ledger append wrote no bytes")
+            remaining = remaining[written:]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -217,6 +220,7 @@ def _fsync_directory(path):
 def _write_receipt(path, content):
     """Hard-link a complete, fsynced temporary file; never replace a receipt."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    _fsync_directory(path.parent.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".decision-")
     try:
         with os.fdopen(fd, "w") as stream:
@@ -245,11 +249,13 @@ def _publish(data_dir, manifest):
     ledger lock, because O_APPEND does not serialize predecessor selection
     between writers.
     """
-    decision_id = _hash(manifest)
-    manifest["manifest_hash"] = decision_id
+    payload = {key: value for key, value in manifest.items() if key != "manifest_hash"}
+    decision_id = _hash(payload)
+    manifest = {**payload, "manifest_hash": decision_id}
     content = _json(manifest)
     recommendations = Path(data_dir) / "recommendations"
     recommendations.mkdir(parents=True, exist_ok=True)
+    _fsync_directory(recommendations.parent)
     with _ledger_lock(recommendations):
         ledger = _load_ledger(recommendations)
         already = [

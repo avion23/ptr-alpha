@@ -36,7 +36,7 @@ Made checkable by four mechanisms, none of which rely on vigilance:
 Scheduling offsets are not a concurrency guarantee. Every writable `Database`
 uses the same exclusive owner lease as raw maintenance tools. A scheduled
 repair or price merge must refuse when the coordinator owns canonical; an
-operator must arrange an explicit maintenance handoff before retrying. Do not
+operator waits until the lock is released and retries. Never bypass it; do not
 use `fuser`, process-name scans, or removal of the lock file to claim ownership.
 This change does not install cron entries or stop an existing process.
 

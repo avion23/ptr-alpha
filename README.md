@@ -160,10 +160,9 @@ remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tick
 The database is single-owner, not a collection of independent writer services.
 Writable `Database` instances acquire ownership before connecting. Raw repair
 and promotion tools acquire the same maintenance lease, including filesystem
-replacement. If an owner is running, request an explicit maintenance handoff:
-let that owner finish and release ownership before running the repair, then
-resume the coordinator and publish a fresh snapshot. Do not bypass the lease
-or infer permission from a process-name scan. Maintenance edits to a working
+replacement. One writer at a time: if the lock is busy, wait until it is released and
+retry, then publish a fresh snapshot. Never bypass the lease or infer
+permission from a process-name scan. Maintenance edits to a working
 database do not by themselves replace an already published read version.
 
 `scripts/certify_price_generations.py` dry-runs on a pinned published snapshot.
@@ -171,8 +170,8 @@ Its `--apply` mode instead acquires the maintenance lease, makes a reflink copy 
 the database under `data/backups/`, then computes, validates, and applies its plan
 using one working-database connection. A plan
 computed from an older published version is never reused for mutation. If
-ownership is busy, request a handoff; do not retry against a snapshot as a
-write substitute.
+the lock is busy, wait until it is released and retry; do not retry against a
+snapshot as a write substitute.
 
 ## Data quality and validation status
 

@@ -124,9 +124,9 @@ published version and keep it pinned for the read. Missing publication while
 an owner is active is an explicit error.
 
 Repair and ingestion tools acquire the same exclusive maintenance lease.
-If the coordinator is active, arrange a handoff and wait for it to release
-ownership; do not start another writer, remove its lease file, or guess from
-process names. Resume the owner and publish after maintenance: changing the
+One writer at a time: if the lock is busy, wait until it is released and
+retry; never bypass it, remove its lease file, or guess from process names.
+Publish after maintenance: changing the
 working file alone does not advance an existing publication pointer.
 
 Ownership and publication do not replace source binding or row validation. The retired document-review, sampler, verdict and promotion machinery is not an admission prerequisite. Publish one snapshot after a completed batch, never one per filing. Normal replay never replaces an already-canonical filing's rows, and withdrawn admissions remain blocked.

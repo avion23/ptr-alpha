@@ -437,14 +437,22 @@ def test_withdrawn_admission_decision_does_not_block_a_later_read(tmp_path):
 
 
 def test_canonical_rows_block_regardless_of_generation_binding():
+    """Automatic replay always blocks; explicit fresh intake may repair a
+    document whose only canonical rows are legacy first-gen reads (the
+    2026-11-08 exception); a non-legacy canonical document blocks in both
+    modes, whichever ingestion generation produced its rows."""
     from analyzer.ocr.coordinator import _stored_result_blocker
 
     with ParentDatabase() as db:
         db.conn.execute(
             "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', NULL, NULL)"
         )
-        assert "canonical rows" in _stored_result_blocker(db, "1")
+        # Automatic replay: a normal pipeline run never changes canonical rows.
+        assert "canonical rows" in _stored_result_blocker(db, "1", allow_legacy=False)
+        # Explicit fresh intake retains the historical legacy repair exception.
+        assert _stored_result_blocker(db, "1") is None
         db.conn.execute(
             "INSERT INTO canonical_transactions VALUES ('1', 'house_pdf', 'house', 'g1')"
         )
         assert "canonical rows" in _stored_result_blocker(db, "1")
+        assert "canonical rows" in _stored_result_blocker(db, "1", allow_legacy=False)

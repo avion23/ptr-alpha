@@ -51,7 +51,7 @@ EXEMPT = {
     "src/analyzer/ocr/ingestion.py:record_parse_run": 1,  # Ingestion provenance.
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
     "scripts/reread_targets.py:reread_targets": 3,  # Read-only selection of filings that need a fresh vision read.
-    "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 1,  # Stored results never replace a document that already has canonical rows.
+    "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 2,  # Stored results never replace a document that already has canonical rows; second read determines whether only legacy first-gen rows are present.
     "scripts/rebuild_staged.py:_canonical_view_diff_counts": 1,  # View-equivalence audit.
     "scripts/rebuild_staged.py:_house_inventory_rows": 1,  # Ingestion inventory.
     "scripts/rebuild_staged.py:finalize": 2,  # Ingestion finalization counts.

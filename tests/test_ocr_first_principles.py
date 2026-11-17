@@ -41,9 +41,8 @@ def test_timeout_boundary_rejects_nonfinite_or_nonpositive_values(timeout):
 
 @pytest.mark.parametrize("invalid,reason", [
     ({"expiry_date": "not a date"}, "invalid final date: expiry_date"),
-    ({"amount_raw": "9" * 400}, "nonfinite final number: amount_midpoint"),
 ])
-def test_invalid_final_sql_value_drops_only_its_row(invalid, reason):
+def test_invalid_final_sql_date_drops_only_its_row(invalid, reason):
     work = SimpleNamespace(doc_id="1", member="Jane Doe", filing_date="2025-01-20",
                            artifact_sha256="a" * 64, generation_id="g")
     normalized, _ = normalization.normalize_rows(
@@ -53,6 +52,25 @@ def test_invalid_final_sql_value_drops_only_its_row(invalid, reason):
     assert [r["source_occurrence"] for r in admitted] == [1]
     assert projection[0]["expiry_date"] == "2025-02-21"
     assert findings == [{"source_occurrence": 2, "reason": reason}]
+
+
+def test_nonfinite_amount_midpoint_is_neutralized_upstream():
+    """normalize_amount nulls a nonfinite midpoint (defense at the transform);
+    validate_transactions then rejects the amount-less row with a finding, so
+    the projection never sees the invalid value and its siblings survive."""
+    work = SimpleNamespace(doc_id="1", member="Jane Doe", filing_date="2025-01-20",
+                           artifact_sha256="a" * 64, generation_id="g")
+    normalized, findings = normalization.normalize_rows(
+        work.doc_id, work.member, [row(expiry_date="02/21/25"),
+                                   row(amount_raw="9" * 400)],
+        work.filing_date, work.member, work.artifact_sha256)
+    assert [r["source_occurrence"] for r in normalized] == [1]
+    assert findings["invalid_amount"] == 1
+    admitted, projection, proj_findings = ingestion.final_ocr_projection(
+        work, normalized)
+    assert [r["source_occurrence"] for r in admitted] == [1]
+    assert projection[0]["expiry_date"] == "2025-02-21"
+    assert proj_findings == []
 
 
 def chunk(pages, total=9):

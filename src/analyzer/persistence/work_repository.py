@@ -158,11 +158,13 @@ class WorkRepository:
         return identity
 
     def is_finished(self, receipt: dict) -> bool:
-        row = self.conn.execute("""SELECT finished_at FROM extraction_results
+        row = self.conn.execute("""SELECT finished_at, path FROM extraction_results
             WHERE result_id = ? AND task_id = ? AND attempt_id = ?""",
             [receipt["result_id"], receipt["task_id"], receipt["attempt_id"]]).fetchone()
         if row is None:
             raise ValueError("Unknown result receipt")
+        if "path" in receipt and str(receipt["path"]) != row[1]:
+            raise ValueError("Result receipt path does not match its immutable delivery")
         return row[0] is not None
 
     def validate_receipt(self, receipt: dict) -> WorkEnvelope:

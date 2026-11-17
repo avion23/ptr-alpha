@@ -149,14 +149,15 @@ def _load_ledger(recommendations):
     entries = []
     previous = GENESIS_HASH
     try:
-        text = path.read_text()
+        # Do not normalize CR to LF: only a physical LF terminates an append.
+        text = path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         return entries
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise LedgerError(f"ledger unreadable: {exc}") from None
     if text and not text.endswith("\n"):
         raise LedgerError("ledger ends with an unterminated line")
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n")[:-1], 1):
         if not line.strip():
             raise LedgerError(f"ledger line {number} is blank")
         try:

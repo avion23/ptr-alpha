@@ -1,6 +1,6 @@
 # PTR Alpha
 
-PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. `recommend` defaults to summing posterior member edges and also exposes two positive-only legacy ranking rules. These are research signals, not claims that any member used inside information or that a recommendation will be profitable.
+PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. `recommend` has one stock-edge ranking; when tau² is zero or posterior estimation fails, it prints the reason and uses the raw fallback with the seller floor rather than withholding the list. With no matured units, it reports an empty list. These are research signals, not claims that any member used inside information or that a recommendation will be profitable.
 
 ## What the project is for
 
@@ -24,7 +24,7 @@ The stock signal combines member scores for purchases active at a public decisio
 | --- | --- |
 | `src/analyzer/download.py` | House metadata/PDF acquisition and parse orchestration |
 | `src/analyzer/senate_efd.py` | Official Senate eFD ingestion |
-| `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table/OCR extraction |
+| `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table text extraction |
 | `src/analyzer/persistence/` | `database.py` (connection, writer lock, snapshot publishing), `schema.py` (tables and migrations), `canonical_view.py` (the as-of canonical view), and one repository per table family |
 | `src/analyzer/price_source.py`, `persistence/price_repository.py` | Price fetch, the generation store (the only price store), the one scale-agreement check and merge |
 | `src/analyzer/excess_return.py` | The one return calculation (Q1, Q2) |
@@ -67,7 +67,7 @@ For `recommend --as-of t`, a purchase (or sale) is active when it was disclosed 
 edge = A_buy (m - mu) - A_sell max(m - mu, 0)
 ```
 
-where `A_buy` and `A_sell` mark active member-stock purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). `recommend` ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 (members cannot be told apart) `recommend` prints a warning and ranks by the buyers' unit-weighted raw mean excess over `mu`. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
+where `A_buy` and `A_sell` mark active member-stock purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). `recommend` ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 or posterior estimation fails but matured units exist, `recommend` prints a warning and ranks by its raw edge: buyers' unit-weighted mean excess over `mu`, with the seller floor applied. With no matured units, it reports an empty list. The signal assumes conditionally independent buyers, rare purchases, and a linear propensity model; herding can cause it to overcount.
 
 ## Return math and first-principles boundary
 
@@ -115,15 +115,15 @@ Text-layer extraction is relatively cheap and deterministic:
 3. Camelot stream
 4. `pdftotext`
 
-All text engines are compared. `pdftotext` and Docling aggregate transactions from **all** returned tables instead of stopping at the first non-empty table. Parser debug logs include per-engine row count, quality, and elapsed time.
+All four text engines are compared, and each aggregates transactions from **all** returned tables. Parser debug logs include per-engine row count, quality, and elapsed time.
 
-When pdfplumber and pdftotext agree by multiset containment, the more complete trusted result can return without OCR.
+When pdfplumber and `pdftotext` candidates nest by identity, the cascade requires page-text coverage and candidate-row checks before trusting the more complete result. Unproven coverage raises `ParserCascadeError`; the local parser does not fall back to image OCR.
 
 ### Scanned filings
 
-Scanned House filings are images and may require a vision model. Transcription is started explicitly; there is no scheduled transcription job. A remaining scanned filing is read once by one Luna reader, and its rows go through the same row-level validators as other transcriptions.
+Scanned House filings are images and use the explicitly enabled Z.AI vision lane (`glm` in code); there is no scheduled transcription job, and its provider worker count defaults to zero. Start it with `pipeline --glm-workers N`. Transcribed rows go through the same row-level validators as other filings.
 
-Local OCR and optional Gemini recovery are available for bounded parsing work. See [`docs/house-data-parsing.md`](docs/house-data-parsing.md) for the current parser flow and [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md) for known ingestion limitations.
+The local deterministic cascade does not perform image OCR. See [`docs/house-data-parsing.md`](docs/house-data-parsing.md) for the current parser flow and [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md) for known ingestion limitations.
 
 ## CLI
 

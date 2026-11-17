@@ -1,6 +1,6 @@
 # Option scoring: requirements derived from first principles
 
-Status: requirements only. No code, no pipeline run, no database write is part of this document.
+Status: implementation and the pre-registered evaluation are complete. This document preserves the requirements, measurements and validity rule as a record; it does not itself run code or write to the database.
 Derived 2026-11-16 through the nine-step first-principles directive
 (`~/.config/opencode/skills/first-principles-implementation/SKILL.md`), applied as
 requirements (what must exist, what must be deleted, what cannot be measured).
@@ -104,13 +104,15 @@ no-ticker population is concentrated in Judy Chu (~113 rows) and Rohit Khanna (~
 
 ### (d) Sample-size change and measurement power
 
-Status quo: 132 option episodes (0.35% of 38,013). Grammar-corrected admission adds at
+Status quo at registration: 132 option episodes (0.35% of 38,013). Grammar-corrected admission was projected to add at
 most ~194 structured rows currently excluded as `unsupported_asset` (section 1, defect
 D2) plus ~70 `CALL/{SYM}` unlocks, minus 36 misclassified put-as-stock rows and ~10
 index rows. Upper bound ≈ 250 newly priced rows ≈ 90 episodes ≈ 60–90 units on the
-latest published 19,862 units — **unverified until an evaluation run** (this document
-does not run one). Effect on universe-level power: Fama-MacBeth SE moves as ~1/√N, so
-< ~0.5% — the re-run is not powered to flip the persistence verdict by sample size.
+latest published 19,862 units. The pre-run power estimate used Fama-MacBeth SE scaling
+as ~1/√N and projected a change under ~0.5%, so sample size alone was not expected to
+flip the persistence verdict. The completed evaluation covered 234 option episodes in
+a 38,078-episode frame and found that options did not change the verdict: persistence
+remains NOT CONFIRMED (CI contains 0; MDE 0.382; worklog `option_scoring_impl`).
 The relevant change is member-level: Chu, Khanna and Tuberville gain first-time or
 materially larger unit counts; a member's shrink factor is
 tau²/(tau²+sigma²/n) = 2.07/(2.07+206/n) at the published hyperparameters (tau
@@ -361,32 +363,39 @@ Tests are written from this contract, not from the implementation. Required evid
 - **T7 Determinism.** Same snapshot + same as-of → byte-identical table on repeated
   runs (core is pure; no clock).
 
-## Pre-registered validity rule (written before any option-inclusive result exists)
+## Pre-registered validity rule (executed; outcome: options did not change the verdict)
 
 The persistence hypothesis is measured NOT CONFIRMED on the stock-only universe (two
 independent specs agree; worklog `scoring_verdict_powered`, `persistence_v2`, 2026-11-08,
 slope −0.137 pp per SD, SE 0.167, CI [−0.463, +0.190]; log/no-winsor form CI
 [−0.889, +0.662]).
 
-1. At the first evaluation run after this spec is implemented, re-run **both existing
-   persistence forms (winsorised v1 and log/no-winsor v2) and the split-half check**
-   on the option-inclusive universe, at that run's `as_of`, with the same estimators,
-   monthly cross-sections, Newey-West lag 3 and CI construction as today. No new
-   estimator, no option-specific estimator, no threshold.
-2. Both the option-inclusive and the stock-only slopes are printed side by side on
-   every evaluation run. Validity measurements inform and never suppress: `recommend`
-   prints its ranked list regardless of any of these numbers.
-3. Decision rule, fixed now: if the option-inclusive CI still contains 0 in both
-   forms, the persistence hypothesis stays not-confirmed on the enlarged universe and
-   this is recorded as "options did not change the verdict". If a CI excludes 0 in
-   either direction, the universe change is what moved the measurement; the follow-up
-   is to identify which members' units drive it (prior expectation from the measured
-   concentrations: Chu, Khanna, Tuberville, Langevin, Gottheimer, Pelosi) before any
-   further spec change. Either outcome is reported, not acted on by suppression.
-4. Power honesty, stated in advance: the corrected universe adds ≤ ~90 episodes
-   (unverified upper bound, section 0d) on a 38,013-episode frame; the slope SE moves
-   < ~0.5%. The re-run is powered to detect a *universe* change, not a sample-size
-   change; it is not expected to flip the verdict on volume alone.
+The rule below was registered before option-inclusive results existed and was executed
+for the completed evaluation. Its outcome was that options did not change the verdict:
+the persistence hypothesis remains NOT CONFIRMED, with a reported CI containing 0 and
+MDE 0.382 (worklog `option_scoring_impl`).
+
+1. The evaluation re-ran **both existing persistence forms (winsorised v1 and
+   log/no-winsor v2) and the split-half check** on the option-inclusive universe at
+   that run's `as_of`, with the existing estimators, monthly cross-sections,
+   Newey-West lag 3 and CI construction. No new estimator, option-specific estimator,
+   or threshold was introduced.
+2. The registered reporting rule put the option-inclusive and stock-only slopes side
+   by side on every evaluation run; the completed evaluation made that comparison.
+   Validity measurements inform and never suppress: `recommend` prints its ranked list
+   regardless of any of these numbers.
+3. The fixed decision rule was: if the option-inclusive CI contains 0 in both forms,
+   the persistence hypothesis stays not-confirmed on the enlarged universe and the
+   result is recorded as "options did not change the verdict". If a CI excludes 0 in
+   either direction, the universe change is what moved the measurement; identify which
+   members' units drive it (prior expectation from the measured concentrations: Chu,
+   Khanna, Tuberville, Langevin, Gottheimer, Pelosi) before any further spec change.
+   Either outcome is reported, not acted on by suppression. The evaluation recorded
+   "options did not change the verdict".
+4. The pre-registered power note projected that the corrected universe would add
+   ≤ ~90 episodes on a 38,013-episode frame and that the slope SE would move < ~0.5%.
+   This was a pre-run estimate about a *universe* change, not a measured post-change
+   count. The completed evaluation did not change the verdict on volume alone.
 
 ## Requirements
 
@@ -460,11 +469,12 @@ failure it prevents. All are testable against a snapshot.
     ranking, `(call)` markers from the episode flag, the `below_entry` owner rule on
     the underlying's price, and the put-exclusion printout. Prevents: the owner's
     entry rule being applied to a price the member never paid (option premium).
-13. **R13 — Pre-registered validity re-run.** Execute section "Pre-registered
-    validity rule" verbatim: both persistence forms + split-half on the
-    option-inclusive universe at the first post-implementation evaluation run, both
-    slopes printed, decision rule fixed as written there. Prevents: post-hoc universe
-    shopping and goalpost moving after results exist.
+13. **R13 — Pre-registered validity re-run (completed).** The evaluation executed
+    section "Pre-registered validity rule": both persistence forms + split-half on the
+    option-inclusive universe, with the registered decision rule. Outcome: options did
+    not change the persistence verdict (NOT CONFIRMED; CI contains 0; MDE 0.382;
+    worklog `option_scoring_impl`). Prevents: post-hoc universe shopping and goalpost
+    moving after results exist.
 14. **R14 — Replay determinism and no stock-row regression.** Transform: none —
     required evidence per T5/T7: stock-only admission/flags/episodes/Q1 identical
     bit-for-bit on the same snapshot; repeated runs byte-identical. Prevents: silent
@@ -489,6 +499,6 @@ failure it prevents. All are testable against a snapshot.
   else.
 - The brief's option-holder counts for Gottheimer/Langevin/Pelosi/Van Taylor
   (96/74/63/29) — not reproduced on this snapshot (section 0a).
-- The exact post-change unit count and persistence slope — requires the
-  post-implementation evaluation run (R13); upper bound only, marked unverified in
-  section 0d.
+- The exact post-change unit count and persistence slope are not reported in this
+  specification. The completed R13 outcome is recorded above and in worklog
+  `option_scoring_impl`.

@@ -45,22 +45,29 @@ def canonical_row_projection(row):
 
 
 def normalize_amount(value):
-    from analyzer.ocr.common import AMOUNT_MIDPOINTS
+    """One amount rule for every lane.
+
+    A band letter is read through the printed legend (AMOUNT_BAND_TEXT) and
+    stored as its range text. Midpoint: exact amount -> itself; closed range ->
+    midpoint of its bounds; open ("Over $X", "Spouse/DC Over $X") -> its lower
+    bound, the same convention as the Senate rows. Anything else is unknown.
+    """
+    from analyzer.ocr.common import AMOUNT_BAND_TEXT
 
     raw = str(value).strip() if value is not None else None
     result = dict(amount_raw=raw, amount_kind="unknown", amount_lower=None,
                   amount_upper=None, amount_exact=None, amount_midpoint=None)
     if not raw:
         return result
-    if raw.upper() in AMOUNT_MIDPOINTS:
-        result.update(amount_kind="band", amount_letter=raw.upper(),
-                      amount_midpoint=AMOUNT_MIDPOINTS[raw.upper()])
-        return result
+    letter = raw.upper() if raw.upper() in AMOUNT_BAND_TEXT else None
+    if letter:
+        raw = AMOUNT_BAND_TEXT[letter]
+        result["amount_raw"] = raw
     number = r"\$?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
     text = raw.replace("–", "-").replace("—", "-")
     exact = re.fullmatch(number, text)
     bounds = re.fullmatch(number + r"\s*(?:-|to)\s*" + number, text, re.I)
-    opened = re.fullmatch(r"(?:over|greater than|>)\s*" + number, text, re.I)
+    opened = re.fullmatch(r"(?:spouse/dc\s*)?(?:over|greater than|>)\s*" + number, text, re.I)
     if exact:
         amount = str(Decimal(exact[1].replace(",", "")))
         result.update(amount_kind="exact", amount_exact=amount, amount_lower=amount,
@@ -71,7 +78,10 @@ def normalize_amount(value):
             result.update(amount_kind="range", amount_lower=str(low), amount_upper=str(high),
                           amount_midpoint=float((low + high) / 2))
     elif opened:
-        result.update(amount_kind="open", amount_lower=str(Decimal(opened[1].replace(",", ""))))
+        low = Decimal(opened[1].replace(",", ""))
+        result.update(amount_kind="open", amount_lower=str(low), amount_midpoint=float(low))
+    if letter and result["amount_kind"] != "unknown":
+        result.update(amount_kind="band", amount_letter=letter)
     if result["amount_midpoint"] is not None and not math.isfinite(result["amount_midpoint"]):
         result.update(amount_kind="unknown", amount_lower=None, amount_upper=None,
                       amount_exact=None, amount_midpoint=None)

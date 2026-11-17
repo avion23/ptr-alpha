@@ -606,7 +606,7 @@ def test_schema_accepts_explicit_partial_sale_direction(sale_type):
             "date": "01/15/24",
             "notif_date": "01/20/24",
             "amount_letter": "A",
-            "amount_midpoint": gemini_ocr_common.AMOUNT_MIDPOINTS["A"],
+            "amount_midpoint": 8000.5,
             "page_number": 1,
         }
     ]

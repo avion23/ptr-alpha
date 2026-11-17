@@ -26,18 +26,22 @@ GEMINI_35_PARSER_VERSION = "v6-gemini-3.5-flash"
 CACHE_ENVELOPE_VERSION = 1
 OUTPUT_SCHEMA_VERSION = 4
 CACHE_DIR = str(DATA_DIR / "gemini_cache")
-AMOUNT_MIDPOINTS = {
-    "A": 8000,
-    "B": 32500,
-    "C": 75000,
-    "D": 175000,
-    "E": 375000,
-    "F": 750000,
-    "G": 3000000,
-    "H": 15000000,
-    "I": 37500000,
-    "J": 50000000,
-    "K": 1000000,
+# The House PTR amount legend (verified against the printed form, 2015-2026):
+# each band letter is a printed range. Stored amounts are always the range text,
+# never the letter, so one parser (normalize_amount) yields one midpoint rule:
+# closed range -> midpoint of its bounds; open ("Over $X") -> its lower bound.
+AMOUNT_BAND_TEXT = {
+    "A": "$1,001 - $15,000",
+    "B": "$15,001 - $50,000",
+    "C": "$50,001 - $100,000",
+    "D": "$100,001 - $250,000",
+    "E": "$250,001 - $500,000",
+    "F": "$500,001 - $1,000,000",
+    "G": "$1,000,001 - $5,000,000",
+    "H": "$5,000,001 - $25,000,000",
+    "I": "$25,000,001 - $50,000,000",
+    "J": "Over $50,000,000",
+    "K": "Spouse/DC Over $1,000,000",
 }
 
 PROMPT = """This is a US House Periodic Transaction Report (PTR). Skip printed demonstration/example rows and unused blank lines. Extract every real transaction from every page. Never copy values or checkbox marks from a printed example into a real row.
@@ -374,8 +378,9 @@ def parse_gemini_output(
             notification_date_raw
         ):
             raise GeminiOutputError(f"line {line_number}: invalid notification date")
+        from analyzer.ocr.normalization import normalize_amount
         amount_letter = amount_raw.upper()
-        if amount_letter not in AMOUNT_MIDPOINTS:
+        if amount_letter not in AMOUNT_BAND_TEXT:
             raise GeminiOutputError(f"line {line_number}: invalid amount range")
         transactions.append(
             {
@@ -388,7 +393,7 @@ def parse_gemini_output(
                     else notification_date_raw
                 ),
                 "amount_letter": amount_letter,
-                "amount_midpoint": AMOUNT_MIDPOINTS[amount_letter],
+                "amount_midpoint": normalize_amount(amount_letter)["amount_midpoint"],
                 "page_number": current_page,
             }
         )
@@ -771,7 +776,7 @@ def apply_verified_house_corrections(doc_id, artifact_sha256, transactions):
             tx.get("page_number") == 2
             and _tx_asset(tx) in purchases
             and _strict_date(_tx_date(tx)) == date(2023, 10, 20)
-            and _tx_amount(tx) == "A"
+            and _tx_amount(tx) in {"A", AMOUNT_BAND_TEXT["A"]}
             and _normalize_tx_type(_tx_type(tx)) in {"Sale", "Purchase"}
         ):
             row["type"] = "Purchase"
@@ -859,8 +864,13 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
             rejections["invalid_notification_date"] += 1
             continue
         from analyzer.ocr.normalization import normalize_amount
-        amount = normalize_amount(_tx_amount(tx))
-        amount_letter = str(tx.get("amount_letter") or "").strip().upper()
+        letter = str(tx.get("amount_letter") or "").strip().upper()
+        # A letter row keeps its letter after its first validation, when
+        # amount_raw already holds the legend text: revalidation is idempotent.
+        amount = normalize_amount(
+            letter if letter in AMOUNT_BAND_TEXT and _tx_amount(tx) in {None, "", letter, AMOUNT_BAND_TEXT[letter]}
+            else _tx_amount(tx)
+        )
         if amount["amount_kind"] == "unknown":
             rejections["invalid_amount"] += 1
             continue

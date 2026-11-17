@@ -198,7 +198,12 @@ def _append_ledger_entry(recommendations, ledger, manifest, decision_id):
         0o600,
     )
     try:
-        os.write(fd, line)
+        remaining = memoryview(line)
+        while remaining:
+            written = os.write(fd, remaining)
+            if written <= 0:
+                raise OSError("ledger write made no progress")
+            remaining = remaining[written:]
         os.fsync(fd)
     finally:
         os.close(fd)

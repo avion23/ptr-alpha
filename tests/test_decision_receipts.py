@@ -61,6 +61,35 @@ def test_first_receipt_creates_chain_and_verifies(tmp_path: Path):
     assert result["agreement"] and result["replay"]["status"] == "integrity-only"
 
 
+def test_short_ledger_write_completes_line_and_publication(tmp_path, monkeypatch):
+    import analyzer.decision_receipts as receipts
+
+    real_write = receipts.os.write
+    buffers = []
+
+    def short_first_write(fd, buffer):
+        buffers.append(bytes(buffer))
+        return real_write(fd, buffer[:7] if len(buffers) == 1 else buffer)
+
+    monkeypatch.setattr(receipts.os, "write", short_first_write)
+    first = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+    log = tmp_path / "recommendations" / "receipts.log"
+    assert len(buffers) >= 2
+    assert log.read_bytes() == buffers[0]
+    assert log.read_bytes().endswith(b"\n")
+    assert verify_decision(first)["agreement"]
+    second = record_recommend_decision(tmp_path, "2026-11-17", ranked_frame(2), header(2))
+    assert verify_decision(second)["agreement"]
+
+
+def test_zero_progress_ledger_write_raises(tmp_path, monkeypatch):
+    import analyzer.decision_receipts as receipts
+
+    monkeypatch.setattr(receipts.os, "write", lambda fd, buffer: 0)
+    with pytest.raises(OSError, match="no progress"):
+        record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
+
+
 def test_identical_rerun_is_idempotent_no_op(tmp_path: Path):
     first = record_recommend_decision(tmp_path, "2026-11-16", ranked_frame(1), header(1))
     before = (tmp_path / "recommendations" / "receipts.log").read_text()

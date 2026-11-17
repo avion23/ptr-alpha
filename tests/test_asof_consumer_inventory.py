@@ -64,7 +64,8 @@ EXEMPT = {
     "src/analyzer/persistence/canonical_view.py:terminal_run_exists": 2,  # Shared acceptance predicate of the view and the readiness check.
     "src/analyzer/persistence/ticker_overlay_repository.py:TickerOverlayRepository.apply_ticker_fills": 2,  # Caller-owned scope: Database.apply_ticker_fills binds the date.
     "src/analyzer/persistence/database.py:Database.mark_house_generation_parse_complete": 2,  # Ingestion reconciliation.
-    "src/analyzer/persistence/database.py:Database.promote_house_archive": 3,  # Current generation promotion.
+    "src/analyzer/persistence/database.py:Database.promote_house_archive": 2,  # Current generation promotion.
+    "src/analyzer/persistence/database.py:Database._carry_forward_house_rowsets": 4,  # Promotion binds stored rowsets to the new generation.
     "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 6,  # Persistence/history maintenance.
     "src/analyzer/download.py:preserve_existing_fields": 1,  # Reparse repair preserves existing fields.
     "src/analyzer/freshness.py:house_ingestion_freshness": 1,  # Monitoring aggregate: newest House disclosure date, not decision selection.

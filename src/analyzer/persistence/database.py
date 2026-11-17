@@ -583,110 +583,186 @@ class Database:
                         artifact.get("content_length"),
                     ],
                 )
-            previous = self.conn.execute(
-                """
-                SELECT generation_id FROM house_archive_generations
-                WHERE archive_year = ? AND parse_status = 'complete'
-                  AND generation_id <> ?
-                ORDER BY promoted_at DESC, generation_id DESC LIMIT 1
-                """,
-                [archive_year, generation_id],
-            ).fetchone()
-            if previous:
-                previous_generation = str(previous[0])
-                self.conn.execute(
-                    """
-                    INSERT INTO transactions BY NAME
-                    SELECT
-                        t.* EXCLUDE (
-                            id, ingestion_generation, artifact_sha256
-                        ),
-                        nextval('tx_id_seq') AS id,
-                        ? AS ingestion_generation,
-                        new_artifact.artifact_sha256 AS artifact_sha256
-                    FROM transactions t
-                    JOIN house_pdf_artifacts old_artifact
-                      ON old_artifact.doc_id = t.doc_id
-                     AND old_artifact.generation_id = ?
-                    JOIN house_pdf_artifacts new_artifact
-                      ON new_artifact.doc_id = old_artifact.doc_id
-                     AND new_artifact.generation_id = ?
-                     AND new_artifact.artifact_sha256 = old_artifact.artifact_sha256
-                    JOIN house_generation_metadata old_metadata
-                      ON old_metadata.doc_id = old_artifact.doc_id
-                     AND old_metadata.archive_year = ?
-                     AND old_metadata.generation_id = ?
-                    JOIN house_generation_metadata new_metadata
-                      ON new_metadata.doc_id = new_artifact.doc_id
-                     AND new_metadata.archive_year = old_metadata.archive_year
-                     AND new_metadata.generation_id = ?
-                     AND new_metadata.first_name IS NOT DISTINCT FROM old_metadata.first_name
-                     AND new_metadata.last_name IS NOT DISTINCT FROM old_metadata.last_name
-                     AND new_metadata.filing_date IS NOT DISTINCT FROM old_metadata.filing_date
-                     AND new_metadata.filing_type IS NOT DISTINCT FROM old_metadata.filing_type
-                    WHERE t.source IN ('house_pdf', 'gemini_ocr')
-                      AND t.ingestion_generation = ?
-                    """,
-                    [
-                        generation_id,
-                        previous_generation,
-                        generation_id,
-                        archive_year,
-                        previous_generation,
-                        generation_id,
-                        previous_generation,
-                    ],
-                )
-                self.conn.execute(
-                    """
-                    INSERT INTO pdf_parse_runs (
-                        doc_id, year, parser_version, status, engines_attempted,
-                        raw_row_count, transaction_count, error_message,
-                        artifact_sha256, ingestion_generation, source
-                    )
-                    SELECT
-                        p.doc_id, p.year, p.parser_version, p.status,
-                        p.engines_attempted, p.raw_row_count,
-                        p.transaction_count, p.error_message,
-                        p.artifact_sha256, ?, p.source
-                    FROM pdf_parse_runs p
-                    JOIN house_pdf_artifacts old_artifact
-                      ON old_artifact.doc_id = p.doc_id
-                     AND old_artifact.generation_id = ?
-                     AND old_artifact.artifact_sha256 = p.artifact_sha256
-                    JOIN house_pdf_artifacts new_artifact
-                      ON new_artifact.doc_id = old_artifact.doc_id
-                     AND new_artifact.generation_id = ?
-                     AND new_artifact.artifact_sha256 = old_artifact.artifact_sha256
-                    JOIN house_generation_metadata old_metadata
-                      ON old_metadata.doc_id = old_artifact.doc_id
-                     AND old_metadata.archive_year = ?
-                     AND old_metadata.generation_id = ?
-                    JOIN house_generation_metadata new_metadata
-                      ON new_metadata.doc_id = new_artifact.doc_id
-                     AND new_metadata.archive_year = old_metadata.archive_year
-                     AND new_metadata.generation_id = ?
-                     AND new_metadata.first_name IS NOT DISTINCT FROM old_metadata.first_name
-                     AND new_metadata.last_name IS NOT DISTINCT FROM old_metadata.last_name
-                     AND new_metadata.filing_date IS NOT DISTINCT FROM old_metadata.filing_date
-                     AND new_metadata.filing_type IS NOT DISTINCT FROM old_metadata.filing_type
-                    WHERE p.ingestion_generation = ?
-                    """,
-                    [
-                        generation_id,
-                        previous_generation,
-                        generation_id,
-                        archive_year,
-                        previous_generation,
-                        generation_id,
-                        previous_generation,
-                    ],
-                )
+            self._carry_forward_house_rowsets(archive_year, generation_id)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
         return removed_counts
+
+    def _carry_forward_house_rowsets(self, archive_year: int, generation_id: str) -> None:
+        """Bind unchanged filings' stored rows and parse runs to the new generation.
+
+        The source is chosen per filing and source family: the latest earlier
+        generation that holds rows for the same artifact bytes and the same
+        metadata. A generation's ``parse_status`` plays no part, so rows read
+        under a generation that never completed are carried too. A ``success``
+        run is copied only together with its rows, from the same generation.
+        Runs without rows (``no_txs``, ``invalid``, ``zero_rows``) come from
+        their latest earlier generation; failed attempts are not carried: an
+        ``error`` run records an attempt in the generation where it happened.
+        The caller owns the transaction.
+        """
+        earlier = """
+            FROM house_pdf_artifacts new_artifact
+            JOIN house_generation_metadata new_metadata
+              ON new_metadata.archive_year = new_artifact.archive_year
+             AND new_metadata.generation_id = new_artifact.generation_id
+             AND new_metadata.doc_id = new_artifact.doc_id
+            JOIN house_pdf_artifacts old_artifact
+              ON old_artifact.archive_year = new_artifact.archive_year
+             AND old_artifact.doc_id = new_artifact.doc_id
+             AND old_artifact.generation_id <> new_artifact.generation_id
+             AND old_artifact.artifact_sha256 = new_artifact.artifact_sha256
+            JOIN house_archive_generations old_generation
+              ON old_generation.archive_year = old_artifact.archive_year
+             AND old_generation.generation_id = old_artifact.generation_id
+            JOIN house_generation_metadata old_metadata
+              ON old_metadata.archive_year = old_artifact.archive_year
+             AND old_metadata.generation_id = old_artifact.generation_id
+             AND old_metadata.doc_id = old_artifact.doc_id
+             AND old_metadata.first_name IS NOT DISTINCT FROM new_metadata.first_name
+             AND old_metadata.last_name IS NOT DISTINCT FROM new_metadata.last_name
+             AND old_metadata.filing_date IS NOT DISTINCT FROM new_metadata.filing_date
+             AND old_metadata.filing_type IS NOT DISTINCT FROM new_metadata.filing_type
+        """
+        scope = "new_artifact.archive_year = ? AND new_artifact.generation_id = ?"
+        latest = "old_generation.promoted_at DESC, old_generation.generation_id DESC"
+        self.conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE carried_house_rowsets AS
+            SELECT new_artifact.doc_id, new_artifact.artifact_sha256, held.source,
+                   old_artifact.generation_id AS source_generation
+            {earlier}
+            JOIN (
+                SELECT DISTINCT doc_id, ingestion_generation, source
+                FROM transactions
+                WHERE source IN ('house_pdf', 'gemini_ocr')
+            ) held
+              ON held.doc_id = old_artifact.doc_id
+             AND held.ingestion_generation = old_artifact.generation_id
+            WHERE {scope}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY new_artifact.doc_id, held.source ORDER BY {latest}
+            ) = 1
+            """,  # nosec B608
+            [archive_year, generation_id],
+        )
+        self.conn.execute(
+            """
+            INSERT INTO transactions BY NAME
+            SELECT
+                t.* EXCLUDE (id, ingestion_generation, artifact_sha256),
+                nextval('tx_id_seq') AS id,
+                ? AS ingestion_generation,
+                carried.artifact_sha256 AS artifact_sha256
+            FROM transactions t
+            JOIN carried_house_rowsets carried
+              ON carried.doc_id = t.doc_id
+             AND carried.source = t.source
+             AND carried.source_generation = t.ingestion_generation
+            """,
+            [generation_id],
+        )
+        # A carried row is a new row id; its resolver ticker fill comes with it,
+        # with the original knowledge time. Without this every promotion
+        # dropped the fills of the year's rows until fill-tickers ran again.
+        identity = " AND ".join(
+            f"fill.{column} IS NOT DISTINCT FROM old_row.{column}"
+            for column in (
+                "doc_id", "source", "chamber", "source_record_id", "source_row_id",
+                "ingestion_generation", "artifact_sha256", "transaction_date",
+                "asset_description", "raw_asset_description", "instrument_type",
+            )
+        )
+        self.conn.execute(
+            f"""
+            INSERT INTO ticker_overlay (
+                transaction_id, doc_id, source, chamber, source_record_id,
+                source_row_id, ingestion_generation, artifact_sha256,
+                transaction_date, asset_description, raw_asset_description,
+                instrument_type, ticker, resolver_provenance,
+                resolution_reason, resolution_support, applied_at
+            )
+            SELECT new_row.id, new_row.doc_id, new_row.source, new_row.chamber,
+                   new_row.source_record_id, new_row.source_row_id,
+                   new_row.ingestion_generation, new_row.artifact_sha256,
+                   new_row.transaction_date, new_row.asset_description,
+                   new_row.raw_asset_description, new_row.instrument_type,
+                   fill.ticker, fill.resolver_provenance, fill.resolution_reason,
+                   fill.resolution_support, fill.applied_at
+            FROM (
+                SELECT * FROM ticker_overlay
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY transaction_id ORDER BY applied_at DESC, overlay_id DESC
+                ) = 1
+            ) fill
+            JOIN transactions old_row ON old_row.id = fill.transaction_id AND {identity}
+            JOIN carried_house_rowsets carried
+              ON carried.doc_id = old_row.doc_id
+             AND carried.source = old_row.source
+             AND carried.source_generation = old_row.ingestion_generation
+            JOIN transactions new_row
+              ON new_row.ingestion_generation = ?
+             AND new_row.doc_id = old_row.doc_id
+             AND new_row.source = old_row.source
+             AND new_row.source_row_id = old_row.source_row_id
+             AND new_row.chamber IS NOT DISTINCT FROM old_row.chamber
+             AND new_row.source_record_id IS NOT DISTINCT FROM old_row.source_record_id
+            WHERE old_row.ticker IS NULL
+            """,  # nosec B608
+            [generation_id],
+        )
+        run_columns = """
+            INSERT INTO pdf_parse_runs (
+                doc_id, year, parser_version, status, engines_attempted,
+                raw_row_count, transaction_count, error_message,
+                artifact_sha256, ingestion_generation, source
+            )
+        """
+        self.conn.execute(
+            f"""
+            {run_columns}
+            SELECT p.doc_id, p.year, p.parser_version, p.status,
+                   p.engines_attempted, p.raw_row_count,
+                   (SELECT COUNT(*) FROM transactions t
+                    WHERE t.doc_id = p.doc_id AND t.source = p.source
+                      AND t.ingestion_generation = ?),
+                   p.error_message, p.artifact_sha256, ?, p.source
+            FROM pdf_parse_runs p
+            JOIN carried_house_rowsets carried
+              ON carried.doc_id = p.doc_id
+             AND carried.source = p.source
+             AND carried.source_generation = p.ingestion_generation
+             AND carried.artifact_sha256 = p.artifact_sha256
+            WHERE p.status = 'success'
+            """,  # nosec B608
+            [generation_id, generation_id],
+        )
+        self.conn.execute(
+            f"""
+            {run_columns}
+            SELECT doc_id, year, parser_version, status, engines_attempted,
+                   raw_row_count, transaction_count, error_message,
+                   artifact_sha256, ?, source
+            FROM (
+                SELECT p.*
+                {earlier}
+                JOIN pdf_parse_runs p
+                  ON p.doc_id = old_artifact.doc_id
+                 AND p.ingestion_generation = old_artifact.generation_id
+                 AND p.artifact_sha256 = old_artifact.artifact_sha256
+                WHERE {scope}
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY p.doc_id, p.parser_version
+                    ORDER BY {latest}, p.parsed_at DESC
+                ) = 1
+            )
+            WHERE status IN ('no_txs', 'invalid', 'zero_rows')
+            """,  # nosec B608
+            [generation_id, archive_year, generation_id],
+        )
+        self.conn.execute("DROP TABLE carried_house_rowsets")
 
     def upsert_transactions(self, df: pd.DataFrame, *, source: str) -> int:
         return self.transactions.upsert(df, source=source)

@@ -133,14 +133,18 @@ Ownership and publication do not replace source binding or row validation. The r
 
 `consolidate_transactions()` joins parsed document IDs to House metadata, assigns member/disclosure identity, normalizes dates, and rejects impossible rows.
 
-Canonical admission is per row. A row is canonical when its filing has an
-accepted parse run of the row's source family whose `transaction_count` matches
-the stored rowset, and the row's own dates are possible (both dates present,
+Canonical admission is per row. A row is canonical when its filing has a
+successful parse run of the row's source family for the same artifact and
+generation, and the row's own dates are possible (both dates present,
 transaction on or before disclosure; OCR rows also carry `official_filing_date`).
 A sibling row with an impossible date hides that row only. A notification date
 earlier than the trade, or after the filing, is a filer or reader typo in a field
 nothing downstream uses: the claim is cleared and the row kept. A filing is
-resolved by any accepted run with a matching count; a filing whose only read
+resolved by a `success` run with at least one stored row of its source, a
+`no_txs` run with none, or an `invalid` run with no rows at all. The rule reads
+the stored rows; `transaction_count` is a write-time receipt and never decides
+admission (a repair that removed rows without re-counting hid 13,090 canonical
+rows on 2026-11-17). A filing whose only read
 failed stays `needs_review` until it is named again
 (`pipeline --refresh-recipe --extract-doc-id ...`, selection in
 `scripts/reread_targets.py`), which queues one more attempt. A fresh validated
@@ -168,6 +172,13 @@ known document, artifact hash, and generation. Its admitted row subset is select
 the two producers are not merged, and repeated occurrences are retained.
 Raw observations and parse history remain stored. Failed, unaccepted, empty, or
 unbound results do not gain priority. This rule does not establish that a model extracted every transaction correctly; existing canonical rows remain protected from stored-result replacement.
+
+A row version is valid from `created_at` until the `retired_at` of its copy
+in `transaction_versions`. A past-date view shows, for each row id, the one
+version valid at the end of that day. A repair must archive the old version
+before it changes or deletes a row (`row_history.preserve_repair_history` does
+both and re-stamps `created_at`); a bare `UPDATE` leaves no old version, and
+past dates then show the repaired value.
 
 Past-date recomputations apply this current preference with the existing
 availability cutoffs. They are counterfactuals, not replacements for published

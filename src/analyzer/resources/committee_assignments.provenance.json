@@ -1,0 +1,271 @@
+{
+ "csv_sha256": "c6430af64c70c14c36b42b9edd2502658f4f3f83cd1a83e0db6d6ae8e9f7038a",
+ "file": "committee-membership-current.yaml",
+ "license": "CC0 1.0 (public domain dedication, see upstream LICENSE)",
+ "quarters": {
+  "2014-01-01": {
+   "commit": "7a27281edffbc6342c25c8ddb1442744c563b095",
+   "committed": "2013-12-15T17:15:00-05:00",
+   "rows": 3785
+  },
+  "2014-04-01": {
+   "commit": "8747877e866507c61b6e105bee9e4a0e1fbd6c80",
+   "committed": "2014-03-29T16:27:32-04:00",
+   "rows": 3772
+  },
+  "2014-07-01": {
+   "commit": "8747877e866507c61b6e105bee9e4a0e1fbd6c80",
+   "committed": "2014-03-29T16:27:32-04:00",
+   "rows": 3772
+  },
+  "2014-10-01": {
+   "commit": "00079cefc0b9fbce34c13d20a55202f315492403",
+   "committed": "2014-09-12T11:16:56-04:00",
+   "rows": 3784
+  },
+  "2015-01-01": {
+   "commit": "b095f5fdd35963965926714fdb5c8c77b9a20312",
+   "committed": "2014-11-13T09:46:32-05:00",
+   "rows": 3815
+  },
+  "2015-04-01": {
+   "commit": "45b839588217572dc9b5236ad2f992a06ad43333",
+   "committed": "2015-03-16T11:39:18-04:00",
+   "rows": 3359
+  },
+  "2015-07-01": {
+   "commit": "45b839588217572dc9b5236ad2f992a06ad43333",
+   "committed": "2015-03-16T11:39:18-04:00",
+   "rows": 3359
+  },
+  "2015-10-01": {
+   "commit": "3d776d971f4d9fed751ddbff9eca8f0206bd7a8b",
+   "committed": "2015-07-26T18:30:01-04:00",
+   "rows": 3753
+  },
+  "2016-01-01": {
+   "commit": "3d776d971f4d9fed751ddbff9eca8f0206bd7a8b",
+   "committed": "2015-07-26T18:30:01-04:00",
+   "rows": 3753
+  },
+  "2016-04-01": {
+   "commit": "7508010057b907d8f831675ea6f324c2d59b81e8",
+   "committed": "2016-01-20T16:27:46-05:00",
+   "rows": 3777
+  },
+  "2016-07-01": {
+   "commit": "06111da8f0376fd3ba65a0553ac1a494ba88fa27",
+   "committed": "2016-06-27T08:07:23-04:00",
+   "rows": 3772
+  },
+  "2016-10-01": {
+   "commit": "73ea4885119660125b2791396d6f00ac23529b54",
+   "committed": "2016-09-29T08:38:12-04:00",
+   "rows": 3762
+  },
+  "2017-01-01": {
+   "commit": "13f965402b317a33b63d84d1b47dfeeac7a16915",
+   "committed": "2016-12-17T17:48:40-05:00",
+   "rows": 3751
+  },
+  "2017-04-01": {
+   "commit": "aa933544dc63d5a7284eff68e3e128c61e9a0d4f",
+   "committed": "2017-03-01T15:40:06-05:00",
+   "rows": 3552
+  },
+  "2017-07-01": {
+   "commit": "d1a52b5050862afa237a5279dca23cc4b8bb3c42",
+   "committed": "2017-05-26T19:30:54-04:00",
+   "rows": 3840
+  },
+  "2017-10-01": {
+   "commit": "af65cd2f54e396e9eab342eaa69dfc306945bc75",
+   "committed": "2017-09-28T18:00:05-04:00",
+   "rows": 3859
+  },
+  "2018-01-01": {
+   "commit": "9b7d378b73ed9f4551ae4beee0ffa9fb1f6f280f",
+   "committed": "2017-12-08T15:37:40-05:00",
+   "rows": 3843
+  },
+  "2018-04-01": {
+   "commit": "a2d97bec932b55d27d5e4e72e42055c371427b6f",
+   "committed": "2018-03-16T11:49:52-04:00",
+   "rows": 3850
+  },
+  "2018-07-01": {
+   "commit": "fcf7859d6613b147e3ad2944c7bf417ebfa15a75",
+   "committed": "2018-05-12T09:02:18-04:00",
+   "rows": 3840
+  },
+  "2018-10-01": {
+   "commit": "a92517933a5ee1ce13cefe287f1769ae12eb9927",
+   "committed": "2018-09-19T16:46:34-04:00",
+   "rows": 3852
+  },
+  "2019-01-01": {
+   "commit": "090c28a7ee24e544f683f240314615c41d91d54e",
+   "committed": "2018-10-03T07:44:41-04:00",
+   "rows": 3848
+  },
+  "2019-04-01": {
+   "commit": "61fe47d377c66cf71f6f77a623de9eca1faf3264",
+   "committed": "2019-03-27T14:36:17-04:00",
+   "rows": 3843
+  },
+  "2019-07-01": {
+   "commit": "2579cea09991d24a121ae6a5c5ad613077f3945f",
+   "committed": "2019-05-03T13:13:57-04:00",
+   "rows": 3851
+  },
+  "2019-10-01": {
+   "commit": "02022164b8b7d0e45aeb5778cdf0052364e80cd3",
+   "committed": "2019-09-26T11:25:13+00:00",
+   "rows": 3872
+  },
+  "2020-01-01": {
+   "commit": "0a83460adcf718d5e7ad694ba45616600902a631",
+   "committed": "2019-12-31T15:29:59-05:00",
+   "rows": 3848
+  },
+  "2020-04-01": {
+   "commit": "01b8833e2f7770429206cecc2bfc07992a15ed70",
+   "committed": "2020-03-30T16:35:44-04:00",
+   "rows": 3852
+  },
+  "2020-07-01": {
+   "commit": "d254b1a7f847a4e6387d2f25a6323c1cd31129be",
+   "committed": "2020-05-22T11:24:11-04:00",
+   "rows": 3873
+  },
+  "2020-10-01": {
+   "commit": "44c81c78b1b64ee92139ca9927e9090a999b8c8e",
+   "committed": "2020-08-30T11:35:43-04:00",
+   "rows": 3871
+  },
+  "2021-01-01": {
+   "commit": "47223a5a7b96976f2eadfdbbb9646ca0da2b5927",
+   "committed": "2020-12-07T12:27:00-05:00",
+   "rows": 3846
+  },
+  "2021-04-01": {
+   "commit": "489e28480a0f58f0f057b0bcb642667b91c96896",
+   "committed": "2021-03-07T09:45:14-05:00",
+   "rows": 1514
+  },
+  "2021-07-01": {
+   "commit": "0d87f6bb8f3afffb23fa34d8dd6d0487ad535571",
+   "committed": "2021-05-15T06:24:22-04:00",
+   "rows": 1988
+  },
+  "2021-10-01": {
+   "commit": "feb302476e301dcab66d29bf5e9843549c178b99",
+   "committed": "2021-08-15T08:10:51-04:00",
+   "rows": 3988
+  },
+  "2022-01-01": {
+   "commit": "a2e3840ad5107fe273774759df38093502c1e446",
+   "committed": "2021-11-17T16:43:01-05:00",
+   "rows": 4009
+  },
+  "2022-04-01": {
+   "commit": "2d48c1cfacb9f809e6cd21f73d5b447a41b55f74",
+   "committed": "2022-03-27T08:19:00-04:00",
+   "rows": 3989
+  },
+  "2022-07-01": {
+   "commit": "bde6163b1328b372bf7fde15e6ba8c3eb2c0e95b",
+   "committed": "2022-06-23T07:01:25-04:00",
+   "rows": 3979
+  },
+  "2022-10-01": {
+   "commit": "878dc077ee10624617a7839a449ca6bad21bd1ed",
+   "committed": "2022-09-01T06:31:19-04:00",
+   "rows": 3968
+  },
+  "2023-01-01": {
+   "commit": "5817772bd4aa6556f655de406f13aa7218a73e79",
+   "committed": "2022-12-25T09:53:04-05:00",
+   "rows": 0
+  },
+  "2023-04-01": {
+   "commit": "9533789731bd5f6746a08544ce193df83d187ed6",
+   "committed": "2023-03-12T09:47:48-04:00",
+   "rows": 2271
+  },
+  "2023-07-01": {
+   "commit": "98e8dceb1a11f11efec77b616e6bc344d38e2233",
+   "committed": "2023-06-06T06:46:43-04:00",
+   "rows": 3901
+  },
+  "2023-10-01": {
+   "commit": "c3c139d10625ca39e6f86b7be20646b0394e7489",
+   "committed": "2023-09-29T09:32:43-04:00",
+   "rows": 3887
+  },
+  "2024-01-01": {
+   "commit": "95cd8a7567360353479af71902241e6ed2ddbf2f",
+   "committed": "2023-11-14T10:20:36-05:00",
+   "rows": 3870
+  },
+  "2024-04-01": {
+   "commit": "4ce03d29fa876c573f9515a41c2e8c0e41591a38",
+   "committed": "2024-03-06T16:07:34-05:00",
+   "rows": 3872
+  },
+  "2024-07-01": {
+   "commit": "c22da268b57fe3a392a142674b78c5e7a21acb49",
+   "committed": "2024-06-28T16:29:16-04:00",
+   "rows": 3885
+  },
+  "2024-10-01": {
+   "commit": "de5e1820e675951a65ec1f9b3f1e97398ab44b69",
+   "committed": "2024-09-12T13:48:21-04:00",
+   "rows": 3877
+  },
+  "2025-01-01": {
+   "commit": "c3843a3e83e5b00e33f4140a977af546514396e2",
+   "committed": "2024-12-17T15:46:43-05:00",
+   "rows": 3870
+  },
+  "2025-04-01": {
+   "commit": "7a88eb0e712704f6cefae88973711098d5926ae9",
+   "committed": "2025-03-13T20:58:06-04:00",
+   "rows": 1885
+  },
+  "2025-07-01": {
+   "commit": "65259e46abc0b11f9e643f06a021b1d5dd5dbdc2",
+   "committed": "2025-06-17T16:49:20-04:00",
+   "rows": 3890
+  },
+  "2025-10-01": {
+   "commit": "5de69ba81bafaabf91c91adeddee44777ea09817",
+   "committed": "2025-09-11T08:50:33-04:00",
+   "rows": 3893
+  },
+  "2026-01-01": {
+   "commit": "c003379a48f8c7ac0b3370c87c0c1c4abaa4d572",
+   "committed": "2025-11-14T06:31:56-05:00",
+   "rows": 3907
+  },
+  "2026-04-01": {
+   "commit": "f1166e1120ec37987b27cf77923e7e113838571c",
+   "committed": "2026-03-25T17:24:35-04:00",
+   "rows": 3891
+  },
+  "2026-07-01": {
+   "commit": "a9ee69e4d2e6a59547e019c78290d3ec07d9ddac",
+   "committed": "2026-04-22T13:48:27-04:00",
+   "rows": 3879
+  },
+  "2026-10-01": {
+   "commit": "46b3d1480d8987b31761df9968d67400191e99d7",
+   "committed": "2026-09-02T13:40:14-04:00",
+   "rows": 3895
+  }
+ },
+ "rule": "file content at the last commit strictly before each quarter start (UTC)",
+ "semantics": "a quarter with no row for a member means no assignment was listed; a quarter mapped to null had no upstream file yet",
+ "source": "https://github.com/unitedstates/congress-legislators",
+ "upstream_head": "a263880e99a78b8cfaf0a2487e05558be389de3d"
+}

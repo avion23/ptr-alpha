@@ -35,3 +35,38 @@ def test_anchor_count_is_the_printed_transactions(monkeypatch):
     assert parser.count_transaction_anchors(Path("x.pdf")) == 3
     monkeypatch.setattr(parser, "_run_pdftotext", lambda path: None)
     assert parser.count_transaction_anchors(Path("x.pdf")) == 0
+
+
+# Filing 20016402 (2020): Cap. Gains glyphs (c..g) sit between the row and its wrapped asset name.
+WRAPPED_AFTER_GLYPHS = """
+           Live Nation Entertainment, Inc.       P                 03/18/2020 04/15/2020   $1,001 - $15,000      c
+                                                                                                                 d
+                                                                                                                 e
+                                                                                                                 f
+                                                                                                                 g
+           (LYV) [ST]
+           FILING STaTUS: New
+           SUbHoLdING oF: 150 Main Street Trust > U.S. Trust Holdings
+""".splitlines()
+
+# Filing 20012318 (2019): the band's upper bound is the first line after a page break.
+BAND_ACROSS_PAGE_BREAK = """
+           Walmart Inc. (WMT) [ST]               S          08/06/2019 08/08/2019   $15,001 -             b
+                                                                                                          c
+ID       Owner Asset                                          Transaction Date                 Notification Amount                  Cap.
+                                                              Type                             Date                                 Gains >
+                                                                                                                                    $200?
+                                                                                                                                       b
+                                                                                                                 $50,000
+                    FILINg STaTUS: New
+""".splitlines()
+
+
+def test_asset_name_wrapped_after_cap_gains_glyphs_is_kept_whole():
+    rows = parser._parse_pdftotext_lines(WRAPPED_AFTER_GLYPHS)
+    assert [r[0] for r in rows] == ["Live Nation Entertainment, Inc. (LYV) [ST]"]
+
+
+def test_band_upper_bound_after_a_page_break_completes_the_amount():
+    rows = parser._parse_pdftotext_lines(BAND_ACROSS_PAGE_BREAK)
+    assert [r[4] for r in rows] == ["$15,001 - $50,000"]

@@ -272,7 +272,7 @@ def test_worker_publishes_one_classified_result_per_read(
     record = result.evidence["staging_record"]
     assert record["error_kind"] == error_kind
     assert (record["doc_id"], record["pdf_sha256"], record["model"], record["render_dpi"]) == (
-        "8200001", work.artifact_sha256, "glm-5.3-flash", 150)
+        "8200001", work.artifact_sha256, "glm-5.3-flash", glm.RENDER_DPI)
     assert record["parser_version"] == "v1-glm53-vision" and record["extraction_recipe"] == work.extraction_recipe
     assert json.loads(Path(result.evidence["staging_path"]).read_text()) == record
     if outcome is ExtractionOutcome.CANDIDATE:
@@ -346,7 +346,7 @@ def test_long_low_effort_reads_are_chunked_and_merged(post, monkeypatch):
     sink: list[str] = []
     pages = [DATA_URL] * 20
     text = glm.read_pages(
-        pages, VisionBConfig.from_env(ENV), response_sink=sink.append)
+        pages, VisionBConfig.from_env({**ENV, "VISION_B_PAGES_PER_REQUEST": "8"}), response_sink=sink.append)
 
     assert len(calls) == 3
     image_counts = [len([p for p in call["payload"]["messages"][0]["content"] if "image_url" in p])
@@ -371,7 +371,7 @@ def test_chunk_answering_with_one_based_pages_is_renumbered(post, monkeypatch):
     calls = post([_chunk_response(range(1, 9), total=20),
                   _chunk_response(range(1, 9), total=20),  # model ignores the binding
                   _chunk_response(range(1, 5), total=20)])
-    text = glm.read_pages([DATA_URL] * 20, VisionBConfig.from_env(ENV))
+    text = glm.read_pages([DATA_URL] * 20, VisionBConfig.from_env({**ENV, "VISION_B_PAGES_PER_REQUEST": "8"}))
 
     parsed = common.parse_gemini_output(text, expected_page_count=20)
     assert parsed.covered_pages == frozenset(range(1, 21))
@@ -381,4 +381,4 @@ def test_eight_or_fewer_pages_stay_one_request(post):
     calls = post([_Response()])
     glm.read_pages([DATA_URL] * glm.MAX_PAGES_PER_REQUEST, VisionBConfig.from_env(ENV))
     assert len(calls) == 1
-    assert "exactly 8 page images" in calls[0]["payload"]["messages"][0]["content"][-1]["text"]
+    assert f"exactly {glm.MAX_PAGES_PER_REQUEST} page images" in calls[0]["payload"]["messages"][0]["content"][-1]["text"]

@@ -92,7 +92,7 @@ def test_chunk_cannot_claim_a_page_whose_image_was_not_supplied(monkeypatch):
 def test_chunk_header_whitespace_preserves_all_prior_pages(monkeypatch):
     answers = iter([chunk(range(1, 9)), "\n  " + chunk([1]).replace("\n", "\n  ")])
     monkeypatch.setattr(glm, "_read_one_request", lambda *args: next(answers))
-    raw = glm.read_pages(["image"] * 9, glm.VisionBConfig("https://example.invalid", "glm-5.3-flash"))
+    raw = glm.read_pages(["image"] * 9, glm.VisionBConfig("https://example.invalid", "glm-5.3-flash", pages_per_request=8))
     assert common.parse_gemini_output(raw, expected_page_count=9).covered_pages == frozenset(range(1, 10))
 
 

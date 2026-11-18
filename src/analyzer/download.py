@@ -95,23 +95,31 @@ def prepare_house_parse_batch(
     not block its siblings; ``findings`` lists every reason found, also for
     documents that keep rows. A document with no admitted row stays unresolved.
     """
-    df = consolidate_transactions(pdf_transactions, member_lookup)
+    findings: dict[str, set[str]] = {}
+    readable: dict[Path, list[dict]] = {}
+    for path, rows in pdf_transactions.items():
+        # Consolidation coerces an unreadable notification date to a missing
+        # one; the row is left out here, before the evidence is lost.
+        keep = [
+            row for row in rows
+            if row.get("notification_date") is None
+            or not pd.isna(pd.to_datetime(row["notification_date"], errors="coerce"))
+        ]
+        if len(keep) < len(rows):
+            findings.setdefault(path.stem, set()).add("invalid notification date")
+        readable[path] = keep
+    df = consolidate_transactions(readable, member_lookup)
     bad, found = _row_findings(df)
-    findings = {doc_id: set(reasons) for doc_id, reasons in found.items()}
+    for doc_id, reasons in found.items():
+        findings.setdefault(doc_id, set()).update(reasons)
     batch_failure = findings.pop("<batch>", None)
     if batch_failure:
         findings = {path.stem: set(batch_failure) for path in pdf_transactions}
     counts = df["doc_id"].astype(str).value_counts().to_dict() if not df.empty else {}
     df = df.loc[~bad].copy()
-    for path, rows in pdf_transactions.items():
+    for path, rows in readable.items():
         if counts.get(path.stem, 0) < len(rows):
             findings.setdefault(path.stem, set()).add("rows lost during consolidation")
-        if any(
-            row.get("notification_date") is not None
-            and pd.isna(pd.to_datetime(row["notification_date"], errors="coerce"))
-            for row in rows
-        ):
-            findings.setdefault(path.stem, set()).add("invalid notification date")
     if not df.empty:
         df["chamber"] = "house"
         df["ingestion_generation"] = ingestion_generation

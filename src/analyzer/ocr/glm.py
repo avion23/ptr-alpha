@@ -1,12 +1,12 @@
 """Z.AI vision lane (internal name ``glm``): client, page renders, staging record.
 
 OpenAI-compatible chat-completions requests read one document, in chunks of at
-most eight pages for the Z.AI low-effort model. Settings come from the environment:
+most four pages (measured 2026-11-18). Settings come from the environment:
 
 * ``VISION_B_BASE_URL``, ``VISION_B_MODEL`` (required)
 * ``VISION_B_API_KEY`` (optional bearer token)
 * ``VISION_B_TIMEOUT`` (optional read-timeout seconds; default 120s + 60s per page, capped at 600s)
-* ``VISION_B_DPI`` (optional render resolution; default 150), ``VISION_B_PAGES_PER_REQUEST`` (default 8)
+* ``VISION_B_DPI`` (optional render resolution; default 200), ``VISION_B_PAGES_PER_REQUEST`` (default 4)
 
 Nothing here retries or sleeps: a failed read is classified and returned, and
 the coordinator's queue decides whether the document is read again.
@@ -47,7 +47,7 @@ from analyzer.ocr.common import (
 # them as gemini_ocr from the ``visionb`` prefix.
 GLM_PARSER_VERSION = "v1-glm53-vision"
 ENGINE_PREFIX = "visionb/"
-RENDER_DPI = 150
+RENDER_DPI = 200
 
 VISION_B_BASE_URL_ENV = "VISION_B_BASE_URL"
 VISION_B_MODEL_ENV = "VISION_B_MODEL"
@@ -69,7 +69,7 @@ LOW_EFFORT_MODEL = "glm-5.3-flash"
 # requests cannot finish inside the request timeout cap (TIMEOUT_MAX_SECONDS)
 # on this endpoint: measured 2026-11-14/15, <=8-page reads complete while
 # 9+-page uploads die on the connection or the read timeout every retry.
-MAX_PAGES_PER_REQUEST = 8
+MAX_PAGES_PER_REQUEST = 4
 
 # The Z.AI account serves about four requests at once (measured 2026-11-17: 16 of 16 requests
 # succeed at concurrency 4; at 5 and 6, a quarter get HTTP 429 code 1302). Every request of every

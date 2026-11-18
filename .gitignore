@@ -66,3 +66,5 @@ staging/
 # Local scratch
 scorecard.png
 .worktrees/
+.desloppify/
+scripts/blotter_reconcile_output.json

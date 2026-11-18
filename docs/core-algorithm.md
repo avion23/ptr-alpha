@@ -243,6 +243,80 @@ What the variants say:
 - Price loss: 3,517 of 38,084 purchase episodes are in tickers with no price series at all (delisted names such as WBA, UTX, TWTR, AGN, CELG, ATVI; acquisition targets are exactly where information would pay); 87 episodes fail price-generation certification although both closes exist. Snapshot `b411cf63`, after the delisted series were imported and with terminal exits: 3,367 of 44,067 episodes have a missing price and 128 are non-comparable at 180 days.
 - Row loss before scoring: 21,025 of 70,720 purchase rows have no ticker (about 19,000 are named companies in scanned filings); 371 Senate rows carry the ticker in the asset name and are rejected as `rejected_ticker_origin`; 131 purchases are rejected by the `real estate` token although they are listed REITs (ARE, CLNC, ACRE); 138 rows have the parser token `STATUS` as ticker.
 
+## Hunt: per-member search with a frozen confirmation (2026-11-18)
+
+Question: are there individual members whose trades are informed, hidden from the pooled tests above by about 400 uninformed members and by long horizons? And if the search finds some, is that more than the same search finds in noise? This is a measurement. It decides nothing about what `recommend` prints.
+
+Code: `scripts/hunt_extract.py` (snapshot to flat files), `scripts/hunt_fetch_8k.py` (EDGAR 8-K dates and items for 2,221 issuers, 270,282 filings; 76% of electronic trades are in a covered ticker), `scripts/hunt.py` (`discover`, `placebo`, `calibrate`, `plant`, `freeze`, `confirm`). Snapshot `e7a1e9db` throughout. Outputs: `/home/ubuntu/worktrees/scratch-20261117/hunt/`; the frozen file and the two result files are in `docs/hunt/`.
+
+### Protocol
+
+1. Split by disclosure date. Discovery: disclosed before 2023-01-01 (electronic House and Senate: 29,668 priced trades, 146 members with at least 10). Confirmation: disclosed on or after (17,001 priced trades). `discover` and `placebo` never load a confirmation trade.
+2. Freeze: `docs/hunt/frozen.json`, sha256 `10359a52…4f6c`, committed as `62164bfb` (`8ba2576c` before a rebase onto main; same file) before `confirm` was run. It holds the statistics, the member list with discovery evidence, three tests and their alphas (family 0.05).
+3. `confirm` was run once. Nothing was re-tuned afterwards.
+4. Placebo for the search: the whole discovery search, unchanged, on 60 data sets in which every member's trades are moved together by a random 3 to 24 months, and on 40 in which every (member, stock) is replaced by a random stock of the same sector priced on the same dates.
+5. Controls: documented cases looked up without tuning, and planted informed members.
+
+### Statistics
+
+- Trade score X, per horizon h = 5, 10, 20, 60 sessions: the stock's return in excess of its sector ETF from the entry close, divided by the stock's trailing 120-session volatility, turned into a normal score among all priced stocks of the same sector on the same session. A random same-sector stock on the same date has X ~ N(0, 1). Signed +1 for a purchase, -1 for a sale or a purchased put. Sales count (as avoidance).
+- Member statistic T: weighted mean of signed X (`mean`), or the weighted share of trades in the top 5% (`hit`, for a few large wins among many trades). A member-month with k trades weighs k / (1 + 0.1 (k - 1)).
+- Null: all the member's trades moved together by k sessions, h < |k| <= 504 (same stocks, other dates; dependence between the member's trades is kept). Z = (T(0) - max(c0, mean over moves)) / sd over moves, c0 the random-stock centre (0, or 0.05 for `hit`). A member must beat both nulls.
+- Cells per member (up to 41): `mean` and `hit` for purchases, sales and both at the four horizons; at 20 sessions the subsets large (at least $50k and above the member's median), first position in the stock, filed later than 45 days, options, spouse or child, committee jurisdiction (mapping of the committee test above), day with at most two tickers; trades followed within 10 sessions by an 8-K with item 1.01/2.01, within 5 by item 2.02 (earnings), within 10 by 7.01/8.01; the share of purchases followed by a 1.01/2.01 8-K; and market timing (`mkt`: the signed normal score of SPY's own return over 20 and 60 sessions, which the sector-adjusted score removes; a sale before a market fall counts here).
+- Member p-value, calibrated on the placebo runs because the normal approximation fails in the tail (hit rates on 10 trades): a cell's p is the share of placebo cells of the same statistic and month-count bin with a Z at least as large; a member's p is the share of placebo members with a similar number of cells whose best cell is at least as extreme. Benjamini-Hochberg across the 146 members at q = 0.10.
+- The same cells pooled over all members (174 cells, also split into members with 100 or more trades a year, 20 of 146, and the rest).
+
+Not searched: FDA decisions and contract awards as such (no free dated source; they are inside 8-K 7.01/8.01), premiums or strikes of options.
+
+### Discovery and placebo
+
+| Count | Real data | Date-move placebo, 60 runs | Random-stock placebo, 40 runs |
+|---|---|---|---|
+| Members flagged at q 0.10 (calibrated) | 0 | 0 in 56 runs, 1 in 3, 2 in 1 | 0 in 37 runs, 1 in 1, 2 in 2 |
+| Members with p < 0.05 | 14 (7 without market-timing cells) | mean 7.1, 95th percentile 11, max 13 | mean 7.2, max 13 (no market-timing cells) |
+| Members with p < 0.01 | 4 (3) | mean 1.4, max 5 | mean 1.4, max 5 |
+| Uncalibrated: members with a cell at q 0.10 (normal p, BH over 3,700 cells) | 9 | mean 4.7, max 13 | mean 5.8, max 17 |
+| Uncalibrated: largest Z | 5.28 | mean 5.10, max 7.70 | mean 4.74, max 7.81 |
+| SD across members of Z, both sides, 20 sessions | 1.10 | mean 0.99, max 1.19 | mean 1.02, max 1.14 |
+
+No member is flagged. The naive version of this search (normal p-values) names 9 members in the real data and 5 to 6 on average, up to 17, in data that cannot hold information: that is the overfitting the owner's counterargument describes, measured. The smallest member p-values: Peter Welch 0.003 (13 trades inside his committees' sectors; he also has the third-smallest p in the scanned set on different rows), Kathy Manning 0.007, Kathy Castor 0.009, Jim Banks 0.010; with 146 members 1.5 values below 0.01 are expected.
+
+One count is above every placebo run: 14 members below 0.05 against at most 13 in 60 runs. All of the excess is in market-timing cells (7 members without them, placebo mean 7.2). Those cells are not independent across members: many members bought in March and April 2020. The pooled market-timing cell, whose null moves all members together, has Z 1.2 (purchases, 20 sessions) to 1.6 (both sides, 60 sessions). It is a common date, not a set of informed members.
+
+Pooled cells: none of 174 below 0.01; 4 below 0.05 (8.7 expected). The smallest: sales and purchases followed within 10 sessions by a 1.01/2.01 8-K (4.6% against 4.0% on moved dates, Z 2.0 each), trades inside committee jurisdiction at 20 sessions (score +0.061, Z 1.85), option sales at 10 sessions. All members pooled, the score is slightly below both nulls at every horizon (Z -1.0 to -2.5): on average the trades are timed a little worse than the same stocks on other dates. Large trades, first positions, late filings, family owners, single-ticker days, high- and low-volume members: nothing (all p > 0.18).
+
+Scanned filings, separately (23,888 discovery trades, 35 members, uncalibrated): 2 members with a cell at q 0.10, largest Z 3.61; placebo runs on the same rows (15 of each kind) average 1.4 to 1.7 members, largest Z 6.5.
+
+### Confirmation (run once, frozen file `10359a52`)
+
+| Test | Result | Decision at the frozen alpha |
+|---|---|---|
+| 1. The 10 members with the smallest discovery p that have confirmation trades, each in its best cell; Stouffer Z over the 6 with at least 10 trades in the cell | Z +0.39; p 0.35 (normal), 0.41 (400 placebo moves) | not confirmed (alpha 0.015) |
+| 2. Continuity: Spearman correlation across 47 members of the discovery and confirmation Z (both sides, 20 sessions) | +0.011; permutation p 0.48 | not confirmed (alpha 0.015) |
+| 3a. Pooled: purchases followed within 10 sessions by a 1.01/2.01 8-K | 4.11% against 3.56% on moved dates, Z 1.81; p 0.035 | not confirmed (alpha 0.0067) |
+| 3b. Pooled: sales followed by such an 8-K | Z 0.55; p 0.29 | not confirmed |
+| 3c. Pooled: committee jurisdiction, 20 sessions | score +0.060, Z 1.20; p 0.115 | not confirmed |
+
+Per member in test 1 (discovery Z, confirmation Z): Manning market timing 3.72, -0.92; Keating hit rate of purchases 4.58, +0.81; Hern large trades 2.85, -1.57; Franklin 3.26, +0.12; Carol Miller sales at 5 sessions 2.71, +1.17; Doggett 2.42, +1.34; Mark Green, Dingell, Lee, Tuberville: fewer than 10 confirmation trades in the cell.
+
+Power: had the six members kept their discovery effect, the expected Stouffer Z was 9.6, and 4.8 at half of it; the test would have passed with probability above 0.99 in both cases. The discovery effects did not carry forward at all, which is what selection from noise looks like. Test 2 has 47 members and detects a rank correlation of about 0.4 with 80% probability; a correlation below that is not excluded. Tests 3a and 3c point the same way in both periods (Z 2.0 then 1.8; 1.85 then 1.2) and fail the frozen alphas; there is no third period to test them on, so they stay hints. A later look at them is a new frozen round with this one counted.
+
+### Controls
+
+Documented cases, discovery set (member p; best cell): Kevin Hern 0.07, Mark Green 0.10, Tommy Tuberville 0.21, David Perdue 0.30, Kelly Loeffler 0.33 (her sales of January and February 2020: market timing at 20 sessions Z 1.2, at 60 sessions -0.2, the rebound is inside the window), Brian Mast 0.33, Josh Gottheimer 0.34, Dan Crenshaw 0.50 (purchases of March 2020: market timing Z 2.0), Pat Fallon 0.68, Tom Malinowski 0.74, Nancy Pelosi 0.76 (options alone Z -0.9), James Inhofe 0.92, Marjorie Taylor Greene 0.96. None is flagged and none is below 0.05: sensitivity 0 of 13. Not testable: Richard Burr and Dianne Feinstein have no rows in the database at all (a capture gap in the Senate data: 61 senators are present); Chris Collins (4 rows) and Tom Price (108 rows) are only in scanned filings, and Innate Immunotherapeutics has no price series; Steve Buyer left Congress in 2011, before the data starts.
+
+Planted members (`plant`, 6 runs per level, 10 members per run in random-stock placebo data; an informed trade is a same-sector stock from the top decile of the next 20 sessions, median +17 pp against its sector):
+
+| Share of the member's trades that are informed | Flagged at q 0.10 | By number of trades: 30-60 / 61-150 / 151-400 / over 400 |
+|---|---|---|
+| 10% | 10% | 0% / 6% / 11% / 30% |
+| 20% | 57% | 7% / 38% / 82% / 100% |
+| 40% | 100% | 100% in every group |
+
+### Reading
+
+The search finds no member whose record differs from noise, the best candidates did not repeat after 2022, and across members the timing of trades before 2023 says nothing about the timing after (correlation 0.01). A member who trades on information in two of five trades would have been found every time; one in five, more often than not if the member has over 150 trades. What this cannot exclude: a member with a handful of informed trades inside a small or uninformed record (10% of trades, or 20% of fewer than 60), trades that were never disclosed or are in the 25% of rows without ticker or price, market-wide timing on a single date (Loeffler's kind: one event is one observation), and members missing from the data (Burr, Feinstein). The owner's hypothesis as written, that an informed member trades on information continuously, is the version this test has power against, and the data does not show it. Nothing is added to the member score or the stock signal.
+
 ## Earlier results (previous design, 90 days, units per person, ticker and 90-day block)
 
 - 2026-11-17, snapshot `9639346a`: persistence -0.025 pp/SD, SE 0.137, CI [-0.29, +0.24], 135 months; adding-up -0.10, CI [-0.75, +0.55]; split-half Pearson 0.07 (implied 0.26).

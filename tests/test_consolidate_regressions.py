@@ -36,7 +36,7 @@ def test_notification_survives_consolidation_and_normalization_without_fallback(
 
 
 @pytest.mark.parametrize("partial", [True, False])
-def test_dropped_rows_fail_closed(tmp_path, partial):
+def test_dropped_rows_leave_out_only_themselves(tmp_path, partial):
     source, db = _source(tmp_path)
     path = tmp_path / "doc.pdf"
     path.write_bytes(b"%PDF-test\n%%EOF")
@@ -47,11 +47,19 @@ def test_dropped_rows_fail_closed(tmp_path, partial):
     try:
         source._save_parse_results(2021, [(path, rows, ["pdfplumber"])], LOOKUP, "legacy-untracked-2021")
         run = db.conn.execute("SELECT status, raw_row_count FROM pdf_parse_runs WHERE doc_id='doc'").fetchone()
-        assert run == ("error", len(rows))
-        assert db.get_transactions_for_doc("doc")["ticker"].tolist() == ["MSFT"]
+        if partial:
+            # Admission is per row: the row with an invalid date is left out, its sibling is kept.
+            assert run == ("success", len(rows))
+            assert db.conn.execute(
+                "SELECT COUNT(*) FROM transactions WHERE doc_id='doc' AND ingestion_generation='legacy-untracked-2021'"
+                " AND source='house_pdf'"
+            ).fetchone()[0] == 1
+        else:
+            assert run == ("error", len(rows))
+            assert db.get_transactions_for_doc("doc")["ticker"].tolist() == ["MSFT"]
         artifact_hash = validated_pdf_sha256(path)
         assert artifact_hash is not None
-        assert not db.parse_runs.get_cached_doc_ids(
+        assert partial or not db.parse_runs.get_cached_doc_ids(
             year=2021, parser_version=PARSE_VERSION,
             artifact_hashes={"doc": artifact_hash},
             ingestion_generation="legacy-untracked-2021",

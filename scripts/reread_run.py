@@ -44,7 +44,7 @@ def ticker_coverage(db: Database, doc_ids: list[str]) -> tuple[int, int]:
         WHERE doc_id IN (SELECT UNNEST(?))""", [doc_ids]).fetchone()
 
 
-def fill_batch_tickers(db: Database, data_dir: Path, doc_ids: list[str], manifest: Path) -> dict:
+def fill_batch_tickers(db: Database, data_dir: Path, doc_ids: list[str], manifest: Path, sec_file: Path) -> dict:
     """The `fill-tickers` code path (cli.fill_tickers), restricted to this batch's filings.
 
     Re-read rows carry no fill (fills are bound to the old row contents); they must not be
@@ -53,8 +53,7 @@ def fill_batch_tickers(db: Database, data_dir: Path, doc_ids: list[str], manifes
     from analyzer.ticker_fill_model import load_filler
 
     today = datetime.now().date()
-    filler, provenance = load_filler(resolve_read_path(data_dir / "congress.duckdb"),
-                                     data_dir / "ticker_cache" / "company_tickers.json")
+    filler, provenance = load_filler(resolve_read_path(data_dir / "congress.duckdb"), sec_file)
     with db.canonical_as_of(today):
         cursor = db.conn.execute("""
             SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
@@ -96,11 +95,13 @@ def main() -> int:
     ap.add_argument("docs_file")
     ap.add_argument("--log", required=True)
     ap.add_argument("--stats-csv")
+    ap.add_argument("--sec-file", help="SEC company_tickers.json (default DATA_DIR/ticker_cache/company_tickers.json)")
     ap.add_argument("--batch", type=int, default=40)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--wait-seconds", type=float, default=600.0)
     args = ap.parse_args()
     data_dir = Path(args.data_dir)
+    sec_file = Path(args.sec_file) if args.sec_file else data_dir / "ticker_cache" / "company_tickers.json"
     docs = [line.strip() for line in Path(args.docs_file).read_text().split() if line.strip()]
     log_file = open(args.log, "a", buffering=1)
 
@@ -134,7 +135,7 @@ def main() -> int:
                 after = canonical_counts(db, batch)
                 details = task_details(db, batch)
                 cov_reread = ticker_coverage(db, session_docs)
-                fill = fill_batch_tickers(db, data_dir, sorted(finished), manifests / f"fill-{now().replace(':', '')}.json")
+                fill = fill_batch_tickers(db, data_dir, sorted(finished), manifests / f"fill-{now().replace(':', '')}.json", sec_file)
                 cov_after = ticker_coverage(db, session_docs)
                 snapshot = db.publish_snapshot()
             remaining = [d for d in remaining if d not in finished]

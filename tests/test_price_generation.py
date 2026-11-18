@@ -381,10 +381,11 @@ def test_scale_equivalent_fetch_extends_the_served_history_on_the_served_level()
 
     assert merge.action is MergeAction.EXTENDED
     assert merge.added.tolist() == [102.0]
-    (_, generation, closes, _, basis), = merge.generations
-    assert closes.tolist() == [100.0, 101.0, 102.0]
-    assert basis == PRICE_BASIS
-    assert merge.state[:3] == ("AAPL", generation, Comparability.COMPARABLE)
+    assert merge.generations == ()
+    ticker, generation, closes, _ = merge.extension
+    assert (ticker, generation) == ("AAPL", served.generation)
+    assert closes.tolist() == [102.0]  # the new session only, on the served level
+    assert merge.state[:3] == ("AAPL", served.generation, Comparability.COMPARABLE)
 
 
 def test_fetch_that_adds_no_session_changes_nothing():
@@ -488,3 +489,26 @@ def test_latest_closes_excludes_noncomparable_tickers(tmp_path):
         closes = latest_closes(db, ["AAA", "BBB", "OLD"], "2024-01-05")
 
         assert closes.to_dict() == {"AAA": 12.0}
+
+
+def test_weekly_extension_stores_only_new_sessions_and_serves_identical_history(tmp_path):
+    dates = pd.date_range("2024-01-02", periods=4, freq="B")
+    first = pd.DataFrame({"AAPL": [100.0, 101.0]}, index=dates[:2])
+    factors = pd.DataFrame({"AAPL": 0.5}, index=dates)
+    with Database(tmp_path / "extend.duckdb") as db:
+        _merge_fetched_generations(
+            db, first * 0.5, factors, pd.DataFrame(index=pd.DatetimeIndex([])), persist=True
+        )
+        before = db.conn.execute(
+            "SELECT v.date, v.close FROM price_generation_values v JOIN price_generation_state s "
+            "ON s.ticker=v.ticker AND s.served_generation=v.generation ORDER BY 1"
+        ).fetchall()
+        later = pd.DataFrame({"AAPL": [50.0, 50.5, 51.0, 51.5]}, index=dates)
+        _merge_fetched_generations(db, later, factors, pd.DataFrame(index=dates[:2]), persist=True)
+        after = db.conn.execute(
+            "SELECT v.date, v.close FROM price_generation_values v JOIN price_generation_state s "
+            "ON s.ticker=v.ticker AND s.served_generation=v.generation ORDER BY 1"
+        ).fetchall()
+        assert after[: len(before)] == before and len(after) == 4
+        # one generation, each session stored once
+        assert db.conn.execute("SELECT COUNT(*), COUNT(DISTINCT generation) FROM price_generation_values").fetchone() == (4, 1)

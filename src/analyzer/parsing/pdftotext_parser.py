@@ -46,7 +46,7 @@ _SKIP_EXACT = {"ID", "F", "I", "P", "T", "R", "Cap.", "Gains", "CERTIFY"}
 _TX_TYPE = r"(?:S|P|E)(?:\s*\(partial\))?"
 # Amount pattern (handles split amounts and House's unbounded spouse/DC band).
 _AMOUNT = (
-    r"(?:\$[\d,]+(?:\s*-\s*(?:\$[\d,]+)?)?|[\-]+\$[\d,]+|"
+    r"(?:\$[\d,]*\.?\d+(?:\s*-\s*(?:\$[\d,]+)?)?|[\-]+\$[\d,]+|"
     r"Spouse/DC\s+Over(?:\s*\$[\d,]+)?)"
 )
 
@@ -57,7 +57,8 @@ _TX_WITH_OWNER = re.compile(
     rf"({_TX_TYPE})\s+"  # type
     r"(\d{1,2}/\d{1,2}/\d{4})\s+"  # tx date (single-digit months/days occur)
     r"(\d{1,2}/\d{1,2}/\d{4})\s+"  # notif date
-    rf"({_AMOUNT})"  # amount
+    rf"({_AMOUNT})",  # amount
+    re.IGNORECASE,  # some filings print the form in a mixed-case font: "sP", "s", "p"
 )
 
 _TX_NO_OWNER = re.compile(
@@ -66,7 +67,8 @@ _TX_NO_OWNER = re.compile(
     rf"({_TX_TYPE})\s+"  # type
     r"(\d{1,2}/\d{1,2}/\d{4})\s+"  # tx date (single-digit months/days occur)
     r"(\d{1,2}/\d{1,2}/\d{4})\s+"  # notif date
-    rf"({_AMOUNT})"  # amount
+    rf"({_AMOUNT})",  # amount
+    re.IGNORECASE,
 )
 
 _TX_CODE_INLINE = re.compile(r"\b(?:S|P|E)(?:\s*\(partial\))?\b")
@@ -109,6 +111,23 @@ def extract_tables_with_pdftotext(pdf_path: Path) -> list[list[list[str]]]:
         ]
     ] + transactions
     return [table]
+
+
+# One printed transaction: transaction date, notification date, then an amount.
+_ANCHOR = re.compile(
+    r"\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}/\d{1,2}/\d{4}\s+(?:\$|[-\u2013]|Over\b|Spouse)", re.IGNORECASE
+)
+
+
+def count_transaction_anchors(pdf_path: Path) -> int:
+    """Transactions printed in the text layer, counted without parsing them.
+
+    Every printed transaction carries its two dates followed by the amount
+    band; wrapped asset or band text does not repeat that pattern. A parse
+    that returns this many rows has accounted for every printed transaction.
+    """
+    text = _run_pdftotext(pdf_path)
+    return 0 if text is None else len(_ANCHOR.findall(text))
 
 
 def _run_pdftotext(pdf_path: Path) -> str | None:
@@ -187,6 +206,11 @@ def _is_skip_line(line: str) -> bool:
     return False
 
 
+def _type_code(printed: str) -> str:
+    """``s`` -> ``S``, ``P (PARTIAL)`` -> ``P (partial)``: the form's type code, however it is cased."""
+    return printed[0].upper() + printed[1:].lower()
+
+
 def _try_match_with_owner(
     line: str, i: int, lines: list[str]
 ) -> tuple[str, str, str, str, str, str, int] | None:
@@ -194,6 +218,7 @@ def _try_match_with_owner(
     if not m:
         return None
     owner, asset, tx_type, tx_date, notif_date, amount = m.groups()
+    owner, tx_type = owner.upper(), _type_code(tx_type)
     asset = asset.strip()
     asset, amount, j = _collect_transaction_continuations(asset, amount, i + 1, lines)
     return asset, owner, tx_type, tx_date, amount, notif_date, j
@@ -206,6 +231,7 @@ def _try_match_no_owner(
     if not m:
         return None
     asset, tx_type, tx_date, notif_date, amount = m.groups()
+    tx_type = _type_code(tx_type)
     asset = asset.strip()
     # Skip lines where "asset" is actually a header/metadata
     if asset in _SKIP_EXACT:

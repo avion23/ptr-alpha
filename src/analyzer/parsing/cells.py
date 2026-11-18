@@ -6,6 +6,7 @@ details. Used by row-level processing in `rows.py` after column mapping.
 """
 
 import re
+from datetime import date
 
 from analyzer.models import TransactionType
 
@@ -666,7 +667,10 @@ def _extract_option_details(asset_cell: str | None) -> dict:
         month, day, year = exp_match.group(1).split("/")
         if len(year) == 2:
             year = ("19" if int(year) >= 50 else "20") + year
-        details["expiry_date"] = f"{int(month):02d}/{int(day):02d}/{year}"
+        try:
+            details["expiry_date"] = date(int(year), int(month), int(day)).isoformat()
+        except ValueError:
+            pass  # not a calendar date (e.g. 02/30/2020): no expiry rather than a wrong one
     return details
 
 

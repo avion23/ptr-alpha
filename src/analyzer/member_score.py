@@ -175,7 +175,7 @@ def assign_benchmarks(episodes: pd.DataFrame, benchmark: Benchmark) -> pd.DataFr
             )
 
 
-def _benchmarks(episodes: pd.DataFrame) -> pd.Series:
+def episode_benchmarks(episodes: pd.DataFrame) -> pd.Series:
     """Per-episode benchmark ticker; a frame without the column is measured against SPY."""
     if "benchmark" in episodes.columns:
         return episodes["benchmark"]
@@ -198,7 +198,7 @@ def return_keys(
     windows = _windows(episodes["transaction_date"], horizon_days, rule)
     keys: set[tuple[str, pd.Timestamp]] = set()
     for ticker, benchmark, day in zip(
-        episodes["ticker"], _benchmarks(episodes), episodes["transaction_date"]
+        episodes["ticker"], episode_benchmarks(episodes), episodes["transaction_date"]
     ):
         for session in windows[day]:
             keys.add((ticker, session))
@@ -234,7 +234,7 @@ def add_returns(
     windows = _windows(out["transaction_date"], horizon_days, rule)
     results, entries, exits, selected_closes = [], [], [], []
     window_statuses, exclusion_reasons, terminal_exits, priced_exits = [], [], [], []
-    for (index, row), benchmark in zip(out.iterrows(), _benchmarks(out)):
+    for (index, row), benchmark in zip(out.iterrows(), episode_benchmarks(out)):
         selection = selections.get(index, {})
         scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
         entry = pd.Timestamp(selection.get("entry_date", scheduled_entry)).normalize()

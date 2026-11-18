@@ -172,7 +172,7 @@ class DoctorIntegrationTest(TestCase):
         bin_dir.mkdir()
         crontab = bin_dir / "crontab"
         contract = (
-            (REPO / "cron" / "crontab.txt").read_text().replace("@REPO@", str(REPO))
+            (REPO / "cron" / "crontab.txt").read_text().replace("@REPO@", str(doctor_mod.installed_checkout(REPO)))
         )
         crontab.write_text("#!/bin/sh\ncat <<'CRONTAB_FIXTURE'\n" + contract + "\nCRONTAB_FIXTURE\n")
         crontab.chmod(0o700)
@@ -237,7 +237,7 @@ class CrontabContractTest(TestCase):
 
     def test_matching_crontab_passes(self):
         contract = doctor_mod.CRONTAB_CONTRACT.read_text().replace(
-            "@REPO@", str(doctor_mod.REPO)
+            "@REPO@", str(doctor_mod.installed_checkout(doctor_mod.REPO))
         )
         with patch.object(
             doctor_mod.subprocess,

@@ -168,6 +168,7 @@ class VisionBConfig:
     timeout: float | None = None
     dpi: int = RENDER_DPI
     pages_per_request: int = MAX_PAGES_PER_REQUEST
+    rotate: bool = False
 
     def __post_init__(self) -> None:
         if self.pages_per_request < 1 or self.dpi < 1:
@@ -201,7 +202,8 @@ class VisionBConfig:
         except ValueError:
             dpi = pages = 0
         return cls(base_url=base_url, model=model, api_key=api_key, timeout=timeout,
-                   dpi=dpi, pages_per_request=pages)
+                   dpi=dpi, pages_per_request=pages,
+                   rotate=str(source.get("VISION_B_ROTATE") or "") == "1")
 
 
 def read_pages(
@@ -371,8 +373,27 @@ def classify_http_error(status_code: int, snippet: str) -> VisionReadError:
     return VisionReadError(ReadErrorKind.TRANSIENT, f"visionb http {status_code}: {snippet}")
 
 
-def rasterize_page_data_urls(pdf_path: str | Path, dpi: int = RENDER_DPI) -> list[str]:
-    """Every page as a base64 PNG data URL, in page order (``pdftoppm -r dpi -png``)."""
+OSD_MIN_CONFIDENCE = 2.0
+
+
+def osd_rotation(png: Path) -> int:
+    """Clockwise degrees (0/90/180/270) tesseract's orientation detection says would make the page upright.
+
+    0 when detection fails or is not confident: a page is never rotated on a guess.
+    """
+    result = subprocess.run(["tesseract", str(png), "-", "--psm", "0"],
+                            capture_output=True, text=True, timeout=120)
+    rotate = re.search(r"^Rotate:\s*(\d+)", result.stdout, re.M)
+    confidence = re.search(r"^Orientation confidence:\s*([\d.]+)", result.stdout, re.M)
+    if result.returncode != 0 or not rotate or not confidence or float(confidence.group(1)) < OSD_MIN_CONFIDENCE:
+        return 0
+    return int(rotate.group(1)) % 360
+
+
+def rasterize_page_data_urls(pdf_path: str | Path, dpi: int = RENDER_DPI, *, rotate: bool = False) -> list[str]:
+    """Every page as a base64 PNG data URL, in page order (``pdftoppm -r dpi -png``).
+
+    ``rotate`` turns a sideways page upright first (scanned forms often carry landscape tables)."""
     with tempfile.TemporaryDirectory(prefix="glm_render_") as directory:
         result = subprocess.run(
             ["pdftoppm", "-r", str(dpi), "-png", str(pdf_path), str(Path(directory) / "page")],
@@ -385,6 +406,14 @@ def rasterize_page_data_urls(pdf_path: str | Path, dpi: int = RENDER_DPI) -> lis
                        for png in Path(directory).glob("page-*.png"))
         if not pages:
             raise RuntimeError("pdftoppm produced no page images")
+        if rotate:
+            from PIL import Image
+
+            for _, png in pages:
+                degrees = osd_rotation(png)
+                if degrees:
+                    with Image.open(png) as image:
+                        image.rotate(-degrees, expand=True).save(png)  # PIL turns counterclockwise
         return ["data:image/png;base64," + base64.b64encode(png.read_bytes()).decode("ascii")
                 for _, png in pages]
 
@@ -448,7 +477,7 @@ def read_to_staging_record(
         record["model"] = config.model
         record["render_dpi"] = config.dpi
         record["raw_output"] = read_pages(
-            rasterize_page_data_urls(pdf_path, config.dpi), config, response_sink=response_sink)
+            rasterize_page_data_urls(pdf_path, config.dpi, rotate=config.rotate), config, response_sink=response_sink)
         parsed = parse_gemini_output(record["raw_output"], expected_page_count=work.page_count)
     except VisionReadError as exc:
         record.update(error=str(exc), error_kind=exc.kind.value)

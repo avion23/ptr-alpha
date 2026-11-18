@@ -166,12 +166,18 @@ For reparses, `preserve_existing_fields()` can carry forward an existing ticker 
 
 ### Canonical producer priority
 
-After existing artifact selection and source-family admission checks, an
-accepted vision rowset takes priority over invalid/noncanonical House rows for the same
-known document, artifact hash, and generation. Its admitted row subset is selected;
-the two producers are not merged, and repeated occurrences are retained.
-Raw observations and parse history remain stored. Failed, unaccepted, empty, or
-unbound results do not gain priority. This rule does not establish that a model extracted every transaction correctly; existing canonical rows remain protected from stored-result replacement.
+After artifact selection and source-family admission, deterministic rows win:
+when the deterministic parser has admitted rows for an artifact, they are the
+filing's canonical rows, and an accepted vision rowset of the same document,
+artifact hash and generation is not canonical. The two producers are not
+merged. A filing with no admitted deterministic rows (every scanned filing) is
+served from its accepted vision rowset. Raw observations and parse history of
+both stay stored.
+
+Why: the deterministic parser reads the text layer of an electronic filing.
+The 2026-11-17 hand audit found those parses exact (5 of 5 filings) and about
+half of the vision rows wrong. Before that date the preference ran the other
+way, and vision rows replaced deterministic rows on 321 electronic filings.
 
 A row version is valid from `created_at` until the `retired_at` of its copy
 in `transaction_versions`. A past-date view shows, for each row id, the one

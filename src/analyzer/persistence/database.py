@@ -591,17 +591,20 @@ class Database:
         return removed_counts
 
     def _carry_forward_house_rowsets(self, archive_year: int, generation_id: str) -> None:
-        """Bind unchanged filings' stored rows and parse runs to the new generation.
+        """Bind unchanged filings' canonical rowsets to the new generation.
 
-        The source is chosen per filing and source family: the latest earlier
-        generation that holds rows for the same artifact bytes and the same
-        metadata. A generation's ``parse_status`` plays no part, so rows read
-        under a generation that never completed are carried too. A ``success``
-        run is copied only together with its rows, from the same generation.
-        Runs without rows (``no_txs``, ``invalid``, ``zero_rows``) come from
-        their latest earlier generation; failed attempts are not carried: an
-        ``error`` run records an attempt in the generation where it happened.
-        The caller owns the transaction.
+        Promotion must not change which rows are canonical for a filing whose
+        artifact bytes and metadata did not change. The source is chosen per
+        filing: the latest earlier generation in which the same artifact is
+        accepted (``terminal_run_exists``), which is the generation the
+        canonical view serves the filing from. A generation's ``parse_status``
+        plays no part, so rows read under a generation that never completed
+        are carried too. A ``success`` run is copied only together with its
+        rows, from the same generation, and a carried row keeps its resolver
+        ticker fill. Runs without rows (``no_txs``, ``invalid``,
+        ``zero_rows``) come from their latest earlier generation; failed
+        attempts are not carried: an ``error`` run records an attempt in the
+        generation where it happened. The caller owns the transaction.
         """
         earlier = """
             FROM house_pdf_artifacts new_artifact
@@ -631,20 +634,25 @@ class Database:
         self.conn.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE carried_house_rowsets AS
-            SELECT new_artifact.doc_id, new_artifact.artifact_sha256, held.source,
-                   old_artifact.generation_id AS source_generation
-            {earlier}
+            SELECT accepted.doc_id, accepted.artifact_sha256, held.source,
+                   accepted.source_generation
+            FROM (
+                SELECT new_artifact.doc_id, new_artifact.artifact_sha256,
+                       old_artifact.generation_id AS source_generation
+                {earlier}
+                WHERE {scope}
+                  AND {terminal_run_exists("old_artifact")}
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY new_artifact.doc_id ORDER BY {latest}
+                ) = 1
+            ) accepted
             JOIN (
                 SELECT DISTINCT doc_id, ingestion_generation, source
                 FROM transactions
                 WHERE source IN ('house_pdf', 'gemini_ocr')
             ) held
-              ON held.doc_id = old_artifact.doc_id
-             AND held.ingestion_generation = old_artifact.generation_id
-            WHERE {scope}
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY new_artifact.doc_id, held.source ORDER BY {latest}
-            ) = 1
+              ON held.doc_id = accepted.doc_id
+             AND held.ingestion_generation = accepted.source_generation
             """,  # nosec B608
             [archive_year, generation_id],
         )

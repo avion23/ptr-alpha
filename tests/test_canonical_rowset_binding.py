@@ -214,6 +214,7 @@ def test_removing_one_row_of_an_accepted_rowset_hides_only_that_row(tmp_path):
     db = Database(tmp_path / "db.duckdb")
     try:
         seed_accepted_deterministic(db)
+        db.conn.execute("DELETE FROM transactions WHERE source = 'house_pdf'")
         insert_gemini_interpretation(db, row_count=3)
         assert sorted(db.get_transactions(2026).ticker) == ["G1", "G2", "G3"]
         db.conn.execute("DELETE FROM transactions WHERE ticker = 'G2'")
@@ -244,9 +245,11 @@ def test_success_run_without_rows_of_its_source_does_not_resolve_the_filing(tmp_
         db.close()
 
 
-def test_dual_validated_gemini_rows_prefer_whole_house_document(tmp_path):
-    """An eligible Gemini interpretation wins as a complete rowset for the
-    same accepted artifact; raw House evidence remains available for audit."""
+def test_deterministic_rowset_wins_over_vision_rowset_of_same_artifact(tmp_path):
+    """When the deterministic parser has admitted rows for an artifact, they
+    are canonical and an accepted vision rowset of the same artifact is not
+    (2026-11-17 audit: deterministic parses of electronic filings exact, about
+    half of the vision rows wrong). The vision rows stay stored for audit."""
     db = Database(tmp_path / "db.duckdb")
     try:
         seed_accepted_deterministic(db, ticker=None)
@@ -288,15 +291,11 @@ def test_dual_validated_gemini_rows_prefer_whole_house_document(tmp_path):
             "UPDATE pdf_parse_runs SET parsed_at = '2026-10-01' "
             "WHERE parser_version = 'v6-dual-validated'"
         )
-        def gemini_rowset_selected(frame):
-            assert frame.source.tolist() == ["gemini_ocr", "gemini_ocr"]
-            assert frame.ticker.tolist() == ["JPM", "JPM"]
-            assert sorted(frame.source_row_id.tolist()) == [
-                "dual-row-1",
-                "dual-row-2",
-            ]
+        def deterministic_rowset_selected(frame):
+            assert frame.source.tolist() == ["house_pdf"]
+            assert frame.source_row_id.tolist() == ["pdftotext:l26"]
 
-        gemini_rowset_selected(db.get_transactions(2026))
+        deterministic_rowset_selected(db.get_transactions(2026))
         assert db.conn.execute(
             "SELECT source, COUNT(*) FROM transactions GROUP BY source ORDER BY source"
         ).fetchall() == [("gemini_ocr", 2), ("house_pdf", 1)]
@@ -305,12 +304,14 @@ def test_dual_validated_gemini_rows_prefer_whole_house_document(tmp_path):
         ).fetchall()] == [
             row[1] for row in db.conn.execute("PRAGMA table_info('transactions')").fetchall()
         ]
-        with db.canonical_as_of(date(2026, 9, 21)):
-            # Before Gemini acceptance, the accepted House interpretation wins.
-            frame = db.get_transactions(2026)
-            assert frame.source.tolist() == ["house_pdf"]
-        with db.canonical_as_of(date(2026, 10, 2)):
-            gemini_rowset_selected(db.get_transactions(2026))
+        for day in (date(2026, 9, 21), date(2026, 10, 2)):
+            with db.canonical_as_of(day):
+                deterministic_rowset_selected(db.get_transactions(2026))
+        # Without admitted deterministic rows the vision rowset is the filing.
+        db.conn.execute("DELETE FROM transactions WHERE source = 'house_pdf'")
+        frame = db.get_transactions(2026)
+        assert frame.source.tolist() == ["gemini_ocr", "gemini_ocr"]
+        assert sorted(frame.source_row_id) == ["dual-row-1", "dual-row-2"]
     finally:
         db.close()
 

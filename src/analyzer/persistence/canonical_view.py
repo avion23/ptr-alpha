@@ -325,7 +325,15 @@ def create_canonical_view(
         body += row_acceptance
         sql = head + "accepted_house_artifacts AS (" + body
 
-    # Apply producer preference after all canonical admission predicates.
+    # Producer preference, applied after all admission predicates: when the
+    # deterministic parser has admitted rows for an artifact, they are the
+    # filing's rows and a vision rowset of the same artifact and generation is
+    # not canonical. The deterministic parser reads the text layer of an
+    # electronic filing; the 2026-11-17 hand audit found those parses exact
+    # (5 of 5 filings) and about half of the vision rows wrong. Until then the
+    # preference ran the other way and vision rows replaced deterministic rows
+    # on 321 electronic filings. A scanned filing has no deterministic rowset,
+    # so its vision rows are unaffected.
     marker = "\n        SELECT t.* FROM "
     if sql.count(marker) != 1:
         raise AssertionError("Canonical admission SQL shape changed")
@@ -375,8 +383,8 @@ def create_canonical_view(
               ON a.doc_id = g.doc_id
              AND a.generation_id = g.ingestion_generation
              AND a.artifact_sha256 IS NOT DISTINCT FROM g.artifact_sha256
-            WHERE t.source = 'house_pdf'
-              AND g.source = 'gemini_ocr'
+            WHERE t.source = 'gemini_ocr'
+              AND g.source = 'house_pdf'
               AND t.doc_id IS NOT NULL
               AND t.ingestion_generation IS NOT NULL
               AND t.artifact_sha256 IS NOT NULL

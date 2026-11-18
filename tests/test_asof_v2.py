@@ -126,8 +126,15 @@ def test_one_parser_cannot_accept_another_parsers_delayed_rowset(tmp_path):
                              engines_attempted="gemini/v1", raw_row_count=1, transaction_count=1,
                              artifact_sha256="sha", ingestion_generation="delayed")
         db.conn.execute("UPDATE pdf_parse_runs SET parsed_at='2026-10-01' WHERE parser_version='gemini-v1'")
+        # The deterministic rowset stays the filing before and after the
+        # vision run is accepted.
+        for day in (date(2026, 9, 21), date(2026, 10, 1)):
+            with db.canonical_as_of(day):
+                assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+        # A vision rowset is admitted only from its own run's acceptance day.
+        db.conn.execute("DELETE FROM transactions WHERE source='house_pdf'")
         with db.canonical_as_of(date(2026, 9, 21)):
-            assert db.get_transactions(2026).ticker.tolist() == ["JPM"]
+            assert db.get_transactions(2026).empty
         with db.canonical_as_of(date(2026, 10, 1)):
             frame = db.get_transactions(2026)
             assert frame.ticker.tolist() == ["MSFT"]

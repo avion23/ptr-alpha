@@ -417,9 +417,7 @@ def pipeline(
     """Run the durable document coordinator, or inspect its published status.
 
     Scanned filings are read by the Z.AI vision lane (--glm-workers). With
-    --status and --year, ``scope``, ``unresolved``, ``resolved`` and
-    ``documents`` cover the named years; ``work`` counts the work queue of
-    every year and is printed as ``work_all_years``.
+    --status and --year, every count covers the named years.
     """
     import json
     from analyzer.ocr.coordinator import pipeline_status, run_pipeline
@@ -429,10 +427,6 @@ def pipeline(
         if extract_doc_id is not None:
             _cli_exit(1, "--extract-doc-id applies only when running the pipeline")
         result = pipeline_status(data_dir, years=year, **routed_scope)
-        if year is not None and doc_id is None:
-            # pipeline_status limits the work queue by --doc-id only; under
-            # --year its counts are global, so the key says so.
-            result = {("work_all_years" if key == "work" else key): value for key, value in result.items()}
     elif replay_stored:
         if extract_doc_id is not None or gemini_workers or glm_workers or refresh_recipe:
             _cli_exit(1, "--replay-stored takes no extraction options")

@@ -68,14 +68,6 @@ class TestCliApp(unittest.TestCase):
         status.assert_called_once_with("fixture-data", years=None)
         run.assert_not_called()
         self.assertEqual(json.loads(result.output), summary)
-        # Under --year the document counts are scoped but the work queue is not: the key says so.
-        scoped = {"scope": 3, "unresolved": 1, "work": {"total": 99}, "documents": {"total": 3}}
-        with patch("analyzer.ocr.coordinator.pipeline_status", return_value=scoped):
-            result = self.runner.invoke(app, ["pipeline", "--status", "--year", "2026"])
-        self.assertEqual(
-            json.loads(result.output),
-            {"scope": 3, "unresolved": 1, "work_all_years": {"total": 99}, "documents": {"total": 3}},
-        )
 
     def test_help_names_the_zai_vision_lane_and_the_receipt(self):
         parse_help = self.runner.invoke(app, ["parse", "--help"]).output

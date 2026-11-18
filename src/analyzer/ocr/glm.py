@@ -55,7 +55,6 @@ VISION_B_API_KEY_ENV = "VISION_B_API_KEY"
 VISION_B_TIMEOUT_ENV = "VISION_B_TIMEOUT"
 VISION_B_DPI_ENV = "VISION_B_DPI"
 VISION_B_PAGES_ENV = "VISION_B_PAGES_PER_REQUEST"
-VISION_B_LEAN_ENV = "VISION_B_LEAN"
 SNIPPET_LIMIT = 300  # bounded non-200/partial body retained in error messages
 
 # Output budget (docs.z.ai chat-completion: max_tokens 1..131072). Reasoning
@@ -88,43 +87,17 @@ TIMEOUT_BASE_SECONDS = 120.0
 TIMEOUT_PER_PAGE_SECONDS = 60.0
 TIMEOUT_MAX_SECONDS = 600.0
 
-# The prompt is shared with the Gemini lane; this lane adds the physical page
-# binding and the compact raw_cells transport for LOW_EFFORT_MODEL.
+# The prompt is shared with the Gemini lane minus its raw_cells transport (measured
+# 2026-11-17: 2.4x fewer output tokens, same rows; the cell cross-check it fed dropped
+# whole filings for column-label variance). This lane adds the physical page binding.
 _PAGE_BINDING = (
     "\nInput binding: exactly {pages} page images are supplied in physical PDF order. "
     "Output PAGES: {pages} and PAGE: 1 through PAGE: {pages}, each once. "
     "Use image positions, not printed page numbers; copied sheets still have distinct physical positions. "
     "Every ROW must be one complete valid JSON object on one line. Escape quotes and newlines "
     "inside strings; no trailing commas, Markdown, or prose outside the required format."
-    "\nCompact raw_cells transport (schema 4): preserve all named ROW fields and source values. "
-    "COLUMNS is page-local, never global or reusable across pages. For every transaction page, "
-    "put one COLUMNS declaration before the first ROW that uses it: preferably after PAGE, or "
-    "immediately before PAGE as a prelude for that next page only. Never use a document-wide "
-    "schema or let a declaration carry across PAGE. Repeat COLUMNS for each page "
-    "with rows, even when its headings are identical to the previous page. For another table on "
-    "the same page, emit its COLUMNS before the first ROW from that table. Each COLUMNS value is "
-    "an ordered JSON list with exactly one entry per physical source column. Use a string for one "
-    "literal heading or a JSON array of exact literal heading components from top level to "
-    "subheading; repeat merged parent headings in each column path. Never join path components "
-    "or infer missing labels from neighboring columns. If a source path is truly blank/unreadable "
-    "or duplicated, preserve that exact blank/duplicate path and all cell positions instead of "
-    "inventing a unique label; the strict decoder will reject that table. Still emit all rows, "
-    "cells, and page markers for review; do not omit the table or claim NO_TRANSACTIONS. Emit each "
-    "ROW.raw_cells as an ordered JSON list with "
-    "exactly one cell per COLUMNS entry, in the same physical left-to-right order. Preserve every "
-    "cell, including genuinely blank cells, nulls, marks, cents, and unreadable values; use empty "
-    "string/null only for a genuinely blank cell and `unknown` for unreadable nonblank text. "
-    "Never omit, add, pad, truncate, reorder, or shift cells to fit the declared width. Before "
-    "output, verify every row's cell count equals its active COLUMNS count; if alignment is "
-    "uncertain, do not repair it by guessing. All other ROW fields remain named, including extra "
-    "source fields. This overrides only the raw_cells object transport instruction; decoding must "
-    "preserve every position and value without inference."
 )
 
-# The raw_cells transport tail is shared verbatim by the whole-document and
-# chunk bindings.
-_RAW_CELLS_TRANSPORT = _PAGE_BINDING[_PAGE_BINDING.index("\nCompact raw_cells transport"):]
-_LEAN_BINDING_TAIL = ""
 _CHUNK_BINDING_HEAD = (
     "\nInput binding: this request supplies {chunk} page images: physical PDF pages {first} "
     "through {last} of a {total}-page document, in physical PDF order. Output PAGES: {total} "
@@ -195,7 +168,6 @@ class VisionBConfig:
     timeout: float | None = None
     dpi: int = RENDER_DPI
     pages_per_request: int = MAX_PAGES_PER_REQUEST
-    lean: bool = False
 
     def __post_init__(self) -> None:
         if self.pages_per_request < 1 or self.dpi < 1:
@@ -229,8 +201,7 @@ class VisionBConfig:
         except ValueError:
             dpi = pages = 0
         return cls(base_url=base_url, model=model, api_key=api_key, timeout=timeout,
-                   dpi=dpi, pages_per_request=pages,
-                   lean=str(source.get(VISION_B_LEAN_ENV) or "") == "1")
+                   dpi=dpi, pages_per_request=pages)
 
 
 def read_pages(
@@ -252,17 +223,16 @@ def read_pages(
     if not page_data_urls:
         raise VisionReadError(ReadErrorKind.PERMANENT, "visionb requires at least one page image")
     total = len(page_data_urls)
-    base = lean_prompt(PROMPT) if config.lean else PROMPT
-    tail = _LEAN_BINDING_TAIL if config.lean else _RAW_CELLS_TRANSPORT
+    base = lean_prompt(PROMPT)
     if total <= config.pages_per_request:
-        prompt = base + _PAGE_BINDING[:_PAGE_BINDING.index("\nCompact raw_cells transport")].format(pages=total) + tail
+        prompt = base + _PAGE_BINDING.format(pages=total)
         return _read_one_request(page_data_urls, prompt, config, response_sink)
     starts = list(range(0, total, config.pages_per_request))
 
     def read_chunk(start: int) -> str:
         chunk = page_data_urls[start:start + config.pages_per_request]
         prompt = base + _CHUNK_BINDING_HEAD.format(
-            chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total) + tail
+            chunk=len(chunk), first=start + 1, last=start + len(chunk), total=total)
         return _absolute_page_numbers(
             _read_one_request(chunk, prompt, config, response_sink), start, len(chunk))
 

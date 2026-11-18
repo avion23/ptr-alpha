@@ -112,7 +112,7 @@ def test_request_sends_pages_in_order_prompt_last_with_low_effort_budget(post):
     assert payload["max_tokens"] == 131072
     content = payload["messages"][0]["content"]
     assert [part["image_url"]["url"] for part in content[:-1]] == pages
-    assert content[-1]["text"].startswith(common.PROMPT)
+    assert content[-1]["text"].startswith(glm.lean_prompt(common.PROMPT))
     assert "exactly 3 page images" in content[-1]["text"]
 
 
@@ -121,7 +121,7 @@ def test_other_models_get_no_reasoning_effort_and_a_page_sized_budget(post):
     glm.read_pages([DATA_URL] * 3, VisionBConfig("http://visionb.invalid", "stub", timeout=0.5))
     payload = calls[0]["payload"]
     assert "reasoning_effort" not in payload
-    assert payload["messages"][0]["content"][-1]["text"].startswith(common.PROMPT)
+    assert payload["messages"][0]["content"][-1]["text"].startswith(glm.lean_prompt(common.PROMPT))
     assert payload["max_tokens"] == 16384 and calls[0]["timeout"] == (10.0, 0.5)
     assert glm.request_max_tokens(1, "stub") == 16384
     assert glm.request_max_tokens(10_000, "stub") == 131072
@@ -354,7 +354,7 @@ def test_long_low_effort_reads_are_chunked_and_merged(post, monkeypatch):
     assert image_counts == [8, 8, 4]
     for call in calls:
         binding = call["payload"]["messages"][0]["content"][-1]["text"]
-        assert binding.startswith(common.PROMPT)
+        assert binding.startswith(glm.lean_prompt(common.PROMPT))
     first, second, third = (call["payload"]["messages"][0]["content"][-1]["text"] for call in calls)
     assert "pages 1 through 8 of a 20-page document" in first
     assert "pages 9 through 16 of a 20-page document" in second

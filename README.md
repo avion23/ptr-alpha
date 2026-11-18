@@ -182,7 +182,7 @@ snapshot as a write substitute.
 
 ## Data quality and validation status
 
-Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results-so-far) and `worklog.csv`. Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
+Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results) and `worklog.csv`. Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
 
 ## Documentation
 

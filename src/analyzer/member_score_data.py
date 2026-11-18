@@ -28,6 +28,7 @@ from analyzer.member_score import (
     add_returns,
     assign_benchmarks,
     build_episodes,
+    episode_benchmarks,
     is_scanned_house_row,
     return_keys,
 )
@@ -203,10 +204,7 @@ def price_episodes(
     """
     if episodes.empty:
         return add_returns(episodes, {}, None, horizon_days, rule)
-    benchmarks = (
-        episodes["benchmark"] if "benchmark" in episodes.columns
-        else pd.Series(BENCHMARK, index=episodes.index)
-    )
+    benchmarks = episode_benchmarks(episodes)
     tickers = sorted(set(episodes["ticker"]) | {BENCHMARK} | set(benchmarks))
     prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
     terminal = terminal_exits(episodes, prices, horizon_days, rule)

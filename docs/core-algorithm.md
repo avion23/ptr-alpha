@@ -1,15 +1,19 @@
 # Core algorithm
 
-One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py` (the return), `src/analyzer/member_score.py` (score and signal), `src/analyzer/member_score_eval.py` (validity), `src/analyzer/member_score_data.py` (loading), `src/analyzer/trade_eligibility.py` (which rows count). Redesigned 2026-11-17; the previous design (90-day outcome, one unit per person, ticker and 90-day block) is in git history before that date and its results are at the end.
+One scoring path: a member score, and a stock signal built from it. Code: `src/analyzer/excess_return.py` (the return), `src/analyzer/member_score.py` (score and signal), `src/analyzer/member_score_eval.py` (validity), `src/analyzer/member_score_data.py` (loading), `src/analyzer/trade_eligibility.py` (which rows count), `src/analyzer/sectors.py` (sector benchmark). Redesigned 2026-11-17; the previous design (90-day outcome, one unit per person, ticker and 90-day block) is in git history before that date and its results are at the end.
+
+`member-score`, `member-score-eval` and `recommend` take the same three options, printed in every header: `--sources` (which filings), `--benchmark` (what a return is measured against) and `--horizon`.
 
 ## Quantities
 
 | Name | Definition | Use |
 |---|---|---|
-| Q1, member's own return | Excess return of a purchase over SPY from the first session close on or after the transaction date to the last session close on or before transaction date + 180 calendar days | The member score is estimated from it; validity is measured on it |
+| Q1, member's own return | Excess return of a purchase over its benchmark (see "Benchmark") from the first session close on or after the transaction date to the last session close on or before transaction date + 180 calendar days | The member score is estimated from it; validity is measured on it |
 | Q2, follower return | Same, starting at the first session close after the disclosure date | Measured in `member-score-eval` (check 2) to show what is capturable after publication. Not the yardstick for the member score (owner decision 2026-11-06) |
 
-All returns use adjusted closes, with the stock and the benchmark taken on the same two sessions. The benchmark is an argument of `excess_return_for_window` (default `SPY`); a sector ETF per ticker can be passed once a point-in-time sector map exists.
+All returns use adjusted closes, with the stock and the benchmark taken on the same two sessions.
+
+Terminal exit: when a stock's price series has its last close after the entry session and before the scheduled exit (the company was acquired, renamed or failed), the position is closed at that last close and the benchmark is measured over the same two sessions, as if the proceeds were then held in the benchmark. The episode still matures on its scheduled exit date. Before 2026-11-17 these episodes were dropped as unpriced, which removes acquisition targets and failures from every member's record. Snapshot `b411cf63`: 176 episodes have a terminal exit and 159 of them are priced (96 electronic, 63 scanned; 82 tickers, 39 members); their mean Q1 against SPY is -5.9 pp against -0.9 pp for all other priced episodes, so dropping them flattered the record. Persistence does not move (electronic, SPY: +1.07 pp/SD without them, +1.05 with them). Approximations: the last exchange close stands in for the cash received (for a cash acquisition it is within the deal spread; for a bankruptcy such as FRC or SIVB it overstates what holders recovered); a series that merely stopped being fetched is closed at its last close too (PFE, last close 2026-11-06, one episode); a spin-off that the price source did not adjust appears as a loss (DWDP, 5 episodes at about -40 to -50 pp: Dow was spun off 2019-04-02 and the series shows the drop). No acquisition prices are on file, so none are used.
 
 ## Observations
 
@@ -20,20 +24,33 @@ All returns use adjusted closes, with the stock and the benchmark taken on the s
 - Matured at time t: disclosure date < t, Q1 exit date < t, and Q1 priced.
 - Unit: the member-month. A member's matured episodes are winsorised (1st and 99th percentile of the episodes matured at t), buys of one ticker within a calendar month of the transaction date are averaged, and the unit's value x is the mean over the month's k distinct tickers.
 
+Data-quality number (`member-score` and `recommend` header): the share of purchase rows that have a person id (roster resolver), a resolved ticker (`_resolved_symbol` of `prepare_trades`; a row excluded as not an equity or option purchase has none) and a price series (the ticker's served closes span the transaction date). Counted in rows, before episodes are formed, in total and for electronic and scanned filings. Snapshot `b411cf63`: 49,002 of 70,720 (69.3%); electronic House and Senate 26,588 of 35,478 (74.9%); scanned House 22,414 of 35,242 (63.6%). Rows without a person id 3, without a resolved ticker 19,666, without a price series 21,716 (which includes the rows without a ticker).
+
 Option direction flows `prepare_trades` (`_direction`, `_is_option`) -> `build_episodes` (`side`, `option`; `side` is part of the episode key) -> `add_returns` (`q1 = side x excess return`) -> `stock_signal`.
 
 ## Data source
 
 `SourceSet` (`--sources`) selects the filings a run uses: `electronic` (electronic House filings, doc id `20…`, and Senate eFD; the default), `scanned` (scanned House filings, doc id `8…`/`9…`) or `all`. An episode is `scanned` only when every row behind it comes from a scanned filing. The option is printed in every header; `recommend` prints how many active purchases the other sources hold.
 
-Why the default leaves scanned filings out: a hand audit on 2026-11-17 of 29 scanned filings (494 rows) found a wrong field in 51% of rows: transaction date 29%, purchase/sale type 18%, amount 20%. A recommendation built on such a row has an 18% chance of being a sale. Persistence does not separate the sets (180 days: electronic +0.81 pp/SD, SE 0.55; all +0.92, SE 0.47; scanned alone -0.39, SE 0.80 on 15 usable months): the scanned rows neither wash the estimate out nor carry it. The default follows the audit, not the persistence numbers, and costs some precision; including the scanned rows is one flag (`--sources all`, buyers marked `(scan)`). 13,489 of 38,084 purchase episodes are scanned-only.
+Why the default leaves scanned filings out: a hand audit on 2026-11-17 of 29 scanned filings (494 rows) found a wrong field in 51% of rows: transaction date 29%, purchase/sale type 18%, amount 20%. A recommendation built on such a row has an 18% chance of being a sale. Persistence does not separate the sets (180 days, sector benchmark, snapshot `b411cf63`: electronic +0.56 pp/SD, SE 0.40; all +0.43, SE 0.35; scanned alone +0.77, SE 1.16 on 18 usable months): the scanned rows neither wash the estimate out nor carry it. The default follows the audit, not the persistence numbers, and costs some precision; including the scanned rows is one flag (`--sources all`, buyers marked `(scan)`). 19,145 of 44,067 purchase episodes are scanned-only (snapshot `b411cf63`).
+
+## Benchmark
+
+`Benchmark` (`--benchmark`) chooses what a purchase is measured against:
+
+- `sector` (the default): the Select Sector SPDR ETF (XLB, XLC, XLE, XLF, XLI, XLK, XLP, XLRE, XLU, XLV, XLY) of the stock's SIC industry on the transaction date (`analyzer.sectors.sector_benchmark`), and SPY when the ticker has no SIC code or the code maps to no sector (funds, shells). The header prints how many episodes fall back to SPY. Snapshot `b411cf63`: 3,581 of 44,067 episodes (8.1%); electronic 10.5%, scanned 5.1%; 8.6% and 3.9% of the priced ones.
+- `spy`: every purchase against SPY (the only benchmark before 2026-11-17).
+
+Why the default is `sector`: a member who keeps buying one sector has a persistent return against SPY without knowing anything about a company, and anyone can hold that sector through the ETF. Measured on snapshot `b411cf63` (see "Results"): against SPY one standard deviation of score goes with +1.05 pp over the next 180 days (SE 0.56); against the sector ETF with +0.56 (SE 0.40); with member-months weighted by precision +0.83 (SE 0.41) falls to +0.11 (SE 0.26); calibration falls from 0.55 to 0.04 and stock adding-up from +0.40 to -0.25. About half of the equal-weighted persistence and nearly all of the rest is sector exposure. The sector-adjusted score is therefore the measure of whether a member picks stocks well, and it is the default; its own validity numbers are not distinguishable from zero. `--benchmark spy` reproduces the earlier score.
+
+Approximations: the SIC code is the one EDGAR reports for the registrant today, not at the time of the trade (a company that changed industry is measured against its current sector for its whole history); eleven sectors are coarse (a biotech and a health insurer share XLV); XLRE exists from 2015-10-08 and XLC from 2018-06-19, before which real estate maps to XLF and communication to XLK or XLY. A beta-adjusted return (`r - beta x r_SPY`, beta from the 252 sessions before entry) was measured in the research harness and is not a CLI option; it sits between the two (electronic +0.59, SE 0.47).
 
 ## Horizon
 
 180 calendar days (`HORIZON_DAYS`), chosen 2026-11-17 over 90:
 
 - The member's own horizon is longer than 90 days. 72% of purchases have a later sale of the same ticker by the same member on record; the median time to that sale is 139 days, and 28% are never sold.
-- Measured persistence (below) is null at 30 to 90 days and has its largest t-statistics at 180. At 365 the estimate turns negative against a sector benchmark and a score takes a year to mature.
+- Measured persistence against SPY (below) is null at 30 to 90 days and has its largest t-statistics at 180. A score at 365 days takes a year to mature.
 
 The difference between horizons is not statistically established (see "Results"). `--horizon` reruns any command at another horizon.
 
@@ -82,7 +99,7 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 ## Validity checks
 
-`member-score-eval` prints them for each source set. They are measurements, not gates. Walk-forward by calendar month: the model at each month start uses only episodes disclosed and matured before it.
+`member-score-eval` prints them for the chosen `--sources`, `--benchmark` and `--horizon` (the defaults are those of `recommend`, so a plain run measures the score `recommend` uses). They are measurements, not gates. Walk-forward by calendar month: the model at each month start uses only episodes disclosed and matured before it.
 
 1. Member persistence. Each member's mean winsorised Q1 over the month's purchases, regressed across members on the z-score of the posterior mean. Fama-MacBeth mean of monthly slopes, Newey-West lag 6 (months of window overlap). Reported with each member counting once per month, and with each member-month weighted by its model precision 1 / (s_u^2 + s_e^2 / k). Months with fewer than 10 members or with tau^2 = 0 are skipped and counted.
 2. Follower capture. The same with Q2 and the disclosure month.
@@ -91,24 +108,62 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 ## Results
 
-Snapshot `71ce7f8a`, 2026-11-17, `member-score-eval` (180 days):
+Snapshot `b411cf63`, 2026-11-17, 180 days, terminal exits included; the functions `member-score-eval` runs, driven for every cell by `/home/ubuntu/worktrees/scratch-20261117/sector/measure.py` (log `measure_180.log`). Standard errors are over months (checks 1 to 3) or members (check 4).
 
-| Check | electronic (default) | all | scanned |
+| Check | electronic, sector (default) | electronic, SPY | all, sector | all, SPY |
+|---|---|---|---|---|
+| 1 persistence, each member once, pp per SD | +0.56, SE 0.40, 106 months | +1.05, SE 0.56, 108 months | +0.43, SE 0.35, 118 months | +0.93, SE 0.43, 130 months |
+| 1 persistence, precision-weighted | +0.11, SE 0.26 | +0.83, SE 0.41 | -0.04, SE 0.21 | +0.57, SE 0.32 |
+| 2 follower capture, each member once | +0.28, SE 0.33 | +0.70, SE 0.39 | +0.17, SE 0.29 | +0.66, SE 0.31 |
+| 2 follower capture, precision-weighted | -0.07, SE 0.24 | +0.50, SE 0.32 | -0.15, SE 0.20 | +0.38, SE 0.24 |
+| 3 calibration (1 under the model) | 0.04, SE 0.36 | 0.55, SE 0.24 | 0.08, SE 0.43 | 0.74, SE 0.26 |
+| 3 adding-up, all stocks | -0.25, SE 0.28 | 0.40, SE 0.18 | -0.33, SE 0.28 | 0.43, SE 0.20 |
+| 3 adding-up, at least 2 buyers | 0.16, SE 0.49 | 0.22, SE 0.35 | 0.10, SE 0.43 | 0.46, SE 0.36 |
+| 4 split-half Pearson (implied) | 0.05, CI [-0.14, +0.24] (0.16), 109 members | 0.07, CI [-0.12, +0.26] (0.29) | 0.05, CI [-0.13, +0.22] (0.17), 131 members | 0.08, CI [-0.09, +0.25] (0.30) |
+
+Scanned filings alone (18 to 27 usable months): persistence +0.77, SE 1.16 (sector) and +0.98, SE 0.78 (SPY); precision-weighted +0.20, SE 1.06 and +0.02, SE 0.82; adding-up for stocks with at least two buyers 3.70, SE 1.14 (sector) and 2.13, SE 1.28 (SPY), one large value among the roughly 150 estimates in this section.
+
+Other benchmark variants at 180 days (check 1 each member once / precision-weighted; calibration; adding-up all stocks):
+
+| Variant | electronic | all |
+|---|---|---|
+| Sector, the 8% of episodes that fall back to SPY left out | +0.37, SE 0.36 / +0.02, SE 0.28; 0.34, SE 0.37; -0.09, SE 0.29 | +0.33, SE 0.29 / -0.04, SE 0.19; 0.19, SE 0.45; -0.31, SE 0.27 |
+| Beta-adjusted against SPY (beta from the 252 sessions before entry; `beta.py`) | +0.59, SE 0.47 / +0.51, SE 0.34; 0.45, SE 0.25; 0.26, SE 0.18 | +0.66, SE 0.44 / +0.49, SE 0.30; 0.65, SE 0.30; 0.20, SE 0.20 |
+| SPY, terminal exits dropped (behaviour before 2026-11-17) | +1.07, SE 0.57 / +0.84, SE 0.43; 0.57, SE 0.24; 0.39, SE 0.19 | +0.94, SE 0.44 / +0.58, SE 0.33; 0.76, SE 0.26; 0.42, SE 0.20 |
+| Sector, terminal exits dropped | +0.58, SE 0.41 / +0.11, SE 0.27; 0.05, SE 0.36; -0.27, SE 0.27 | +0.44, SE 0.36 / -0.02, SE 0.21; 0.09, SE 0.41; -0.34, SE 0.27 |
+
+Hyperparameters at 2026-11-17, electronic, sector benchmark: mu -0.62 pp, tau 1.72 pp, member-month shock 3.60 pp, single purchase 21.1 pp per 180 days; shrink is at most 0.85 and 0.14 at the median; 228 members, 3,699 member-months. Against SPY on the same snapshot: mu -0.83 pp, tau 2.86 pp, member-month shock 5.09 pp. In variance terms (1.72^2 against 2.86^2) almost two thirds of the spread between members that the SPY score shows is sector.
+
+Reading, stated plainly. Is the 180-day score skill, or sector or style exposure? Mostly exposure. Against SPY the score carries forward (+1.05 pp per SD, t 1.9; calibration 0.55, t 2.3; adding-up 0.40, t 2.2, on the electronic set). Measured against the stock's own sector the equal-weighted estimate halves (+0.56, t 1.4) and everything that weights members by how much evidence they have goes to zero: precision-weighted persistence +0.11 (t 0.4), calibration 0.04, adding-up -0.25. Removing market beta alone takes away about 45% (+0.59). What persists is that some members keep buying sectors, and to a lesser extent high-beta stocks, that kept beating SPY; it is not that their stocks beat comparable stocks. The split-half correlation is 0.05 to 0.08 under either benchmark, far below the model-implied 0.16 to 0.30, so the posterior spread is overstated and edges are upper bounds. Nothing here shows trading on inside information, and under the default benchmark no check separates the ranking from an unranked list of what members bought. The SPY ranking does have measured forward validity, as a sector-tilt signal that the sector ETFs deliver without the stock risk.
+
+Change against the previous snapshot (`71ce7f8a`, SPY, electronic: +0.81, SE 0.55; precision-weighted +0.51, SE 0.39): the same check on `b411cf63` gives +1.05, SE 0.56 and +0.83, SE 0.41 after 14,990 ticker fills, 841 delisted price series and signed options. The move is half a standard error.
+
+### Committee test (2026-11-17)
+
+Question: are a member's purchases in industries under the jurisdiction of the member's committees better than the same member's other purchases? Script and log: `/home/ubuntu/worktrees/scratch-20261117/sector/committee.py`, `committee_180.log`.
+
+Mapping, from House Rule X and Senate Rule XXV, restricted to committees whose jurisdiction is a whole industry: Financial Services (HSBA) and Banking (SSBK) to XLF and XLRE; Energy and Commerce (HSIF) to XLE, XLU, XLV and XLC; Senate Energy (SSEG) to XLE and XLU; House Natural Resources (HSII) to XLE; Senate HELP (SSHR) to XLV; Senate Commerce (SSCM) to XLC and transport (SIC 4000-4799); Transportation and Infrastructure (HSPW) to transport; Armed Services (HSAS, SSAS) to aerospace and defence (SIC 3720-3729, 3760-3769, 3795, 3812). Appropriations, Ways and Means, Finance, Budget, Judiciary, Science, Agriculture and Oversight are not mapped: they touch every industry or none in particular. Membership is the quarterly public list (`committee_assignments`); an episode with unknown membership or no sector is left out. The mapping is a judgment and coarse; the SIC code is current, not point in time.
+
+| 180 days | inside share | within-member difference, inside minus outside (members with at least 3 months on each side) | pooled, member fixed effects, month-clustered |
 |---|---|---|---|
-| 1 persistence, each member once, pp per SD | +0.81, SE 0.55, CI [-0.26, +1.88], 110 months | +0.92, SE 0.47, CI [-0.00, +1.84], 115 months | -0.39, SE 0.80, 15 months |
-| 1 persistence, precision-weighted | +0.51, SE 0.39, CI [-0.26, +1.28] | +0.50, SE 0.28, CI [-0.06, +1.05] | -0.22, SE 0.42 |
-| 2 follower capture, each member once | +0.57, SE 0.40, CI [-0.23, +1.36] | +0.74, SE 0.37, CI [+0.01, +1.47] | -0.63, SE 1.55, 9 months |
-| 2 follower capture, precision-weighted | +0.18, SE 0.29 | +0.34, SE 0.23 | -0.01, SE 0.89 |
-| 3 calibration (1 under the model) | 0.52, SE 0.24 | 0.81, SE 0.32 | 0.16, SE 1.11 |
-| 3 adding-up, all stocks | 0.29, SE 0.18 | 0.30, SE 0.24 | -0.42, SE 0.69 |
-| 3 adding-up, at least 2 buyers | 0.17, SE 0.34 | 0.38, SE 0.42 | 2.98, SE 2.01 |
-| 4 split-half Pearson (implied) | 0.02, CI [-0.17, +0.21] (0.27), 106 members | 0.04, CI [-0.14, +0.21] (0.26) | -0.18 (0.02), 22 members |
+| electronic, sector benchmark | 1,163 of 18,943 (6.1%) | -1.11 pp, SE 1.32, 52 members | -1.37 pp, SE 0.82 |
+| all, sector benchmark | 1,354 of 34,558 (3.9%) | -0.71 pp, SE 1.17, 57 members | -1.04 pp, SE 0.71 |
+| electronic, SPY | same | -3.45 pp, SE 1.54 | -4.09 pp, SE 1.08 |
+| all, SPY | same | -2.99 pp, SE 1.36 | -3.72 pp, SE 0.93 |
 
-Hyperparameters at 2026-11-17, electronic: mu -0.55 pp, tau 2.68 pp, member-month shock 4.66 pp, single purchase 21.8 pp per 180 days; shrink is at most 0.91 and 0.23 at the median.
+Purchases inside a committee's jurisdiction are not better than the member's other purchases; the point estimates are negative. Against SPY they look significantly worse; the gap between the SPY rows and the sector rows (about 2.3 pp) is the return of the mapped sectors themselves, not of the members' choices within them. The interval for the sector-adjusted difference, about -3.7 to +1.5 pp, does not exclude an edge of 1 pp. The 2026-11-08 contrast on the previous design (+0.82 pp, CI [-0.43, +2.08], 90 days, a different crosswalk) is not reproduced.
 
-Reading, stated plainly: the score measures whether a member's purchases have beaten SPY over 180 days in the past. Whether that is skill or style is not settled. Point estimates are positive (a one-SD better score goes with about +0.8 pp over the next 180 days, +0.6 pp after disclosure), every interval for the default set includes zero, and the precision-weighted form is weaker, so the effect is not carried by the members with the most trades. About half of it disappears against a sector benchmark (below), which is what a persistent sector tilt looks like. The split-half correlation is far below what the fitted tau implies, so the posterior spread is overstated and edges are upper bounds. Nothing here shows trading on inside information.
+Horizon and benchmark on snapshot `b411cf63` (`measure_90.log`, `measure_180.log`, `measure_365.log`; check 1 each member once, precision-weighted in brackets):
 
-Horizon variants through the same code, check 1 with each member once (`--horizon`):
+| Horizon | electronic, sector | electronic, SPY | electronic, beta-adjusted | all, sector | all, SPY |
+|---|---|---|---|---|---|
+| 90 days | -0.33, SE 0.25 (-0.34, SE 0.17), 62 months | +0.26, SE 0.26 (+0.06, SE 0.20) | +0.13, SE 0.21 (+0.04, SE 0.16) | -0.14, SE 0.19 (-0.12, SE 0.12) | +0.23, SE 0.29 (+0.05, SE 0.19) |
+| 180 days | +0.56, SE 0.40 (+0.11, SE 0.26) | +1.05, SE 0.56 (+0.83, SE 0.41) | +0.59, SE 0.47 (+0.51, SE 0.34) | +0.43, SE 0.35 (-0.04, SE 0.21) | +0.93, SE 0.43 (+0.57, SE 0.32) |
+| 365 days | +0.56, SE 1.00 (-0.09, SE 0.85) | +1.95, SE 1.18 (+1.27, SE 1.07) | +1.40, SE 0.97 (+0.57, SE 0.86) | +0.21, SE 0.69 (-0.34, SE 0.50) | +1.75, SE 0.86 (+1.20, SE 0.79) |
+
+At 365 days against the sector benchmark stock adding-up is negative: -0.72, SE 0.13 (electronic) and -0.46, SE 0.14 (all); calibration -0.37, SE 0.22 and -0.20, SE 0.25. Stocks bought by members with a high sector-adjusted score went on to trail their sector. At 90 days the sector-adjusted check has 62 usable months against 110 under SPY; the rest have too few members or no detected spread between members. No horizon shows sector-adjusted persistence.
+
+Horizon variants on the previous snapshot `71ce7f8a`, SPY, check 1 with each member once (`--horizon`):
 
 | Horizon | electronic | all | months with tau^2 = 0 (electronic) |
 |---|---|---|---|
@@ -119,7 +174,7 @@ Horizon variants through the same code, check 1 with each member once (`--horizo
 
 At 365 days adding-up is negative for stocks with at least two buyers (-0.45, SE 0.24) and the split-half correlation is 0.11 against an implied 0.43.
 
-Positive control: adding a constant N(0, 1.5 pp) member effect to the real 180-day outcomes (electronic) moves persistence from +0.81 to +1.35 pp/SD (t 3.1; precision-weighted +1.21, t 3.5) and calibration to 0.54 (t 3.5). The evaluation finds an effect of that size when it is there; one much smaller than 1.5 pp per 180 days would not be seen.
+Positive control (snapshot `71ce7f8a`, SPY; not rerun on `b411cf63`): adding a constant N(0, 1.5 pp) member effect to the real 180-day outcomes (electronic) moves persistence from +0.81 to +1.35 pp/SD (t 3.1; precision-weighted +1.21, t 3.5) and calibration to 0.54 (t 3.5). The evaluation finds an effect of that size when it is there; one much smaller than 1.5 pp per 180 days would not be seen.
 
 ### Variants tried (2026-11-17, about 170 persistence regressions)
 
@@ -185,7 +240,7 @@ What the variants say:
 - Positive control through the previous evaluation code: a planted 1.5 pp member effect gave +1.46 pp/SD, t 10.2. The null at 90 days was not produced by the evaluation.
 - Rows treated as independent (fixed above; 13-fold overstatement of precision in months with 100 or more purchases).
 - Removed: the 10-unit minimum history in the persistence check (a threshold; with it -0.22, without -0.05), the raw-edge fallback ranking and its second edge formula in `recommend`, the per-row calendar loop `score_trades` (130 s per run; the evaluation now takes about 20 s per source set).
-- Price loss: 3,517 of 38,084 purchase episodes are in tickers with no price series at all (delisted names such as WBA, UTX, TWTR, AGN, CELG, ATVI; acquisition targets are exactly where information would pay); 87 episodes fail price-generation certification although both closes exist.
+- Price loss: 3,517 of 38,084 purchase episodes are in tickers with no price series at all (delisted names such as WBA, UTX, TWTR, AGN, CELG, ATVI; acquisition targets are exactly where information would pay); 87 episodes fail price-generation certification although both closes exist. Snapshot `b411cf63`, after the delisted series were imported and with terminal exits: 3,367 of 44,067 episodes have a missing price and 128 are non-comparable at 180 days.
 - Row loss before scoring: 21,025 of 70,720 purchase rows have no ticker (about 19,000 are named companies in scanned filings); 371 Senate rows carry the ticker in the asset name and are rejected as `rejected_ticker_origin`; 131 purchases are rejected by the `real estate` token although they are listed REITs (ARE, CLNC, ACRE); 138 rows have the parser token `STATUS` as ticker.
 
 ## Earlier results (previous design, 90 days, units per person, ticker and 90-day block)

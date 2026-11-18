@@ -38,6 +38,50 @@ def canonical_counts(db: Database, doc_ids: list[str]) -> dict[str, int]:
     return {doc: n for doc, n in rows}
 
 
+def ticker_coverage(db: Database, doc_ids: list[str]) -> tuple[int, int]:
+    """(canonical rows, rows with a ticker) of these filings."""
+    return db.conn.execute("""SELECT COUNT(*), COUNT(ticker) FROM canonical_transactions
+        WHERE doc_id IN (SELECT UNNEST(?))""", [doc_ids]).fetchone()
+
+
+def fill_batch_tickers(db: Database, data_dir: Path, doc_ids: list[str], manifest: Path) -> dict:
+    """The `fill-tickers` code path (cli.fill_tickers), restricted to this batch's filings.
+
+    Re-read rows carry no fill (fills are bound to the old row contents); they must not be
+    published without tickers. Runs inside the batch's writer session, before its snapshot."""
+    from analyzer.persistence.ownership import resolve_read_path
+    from analyzer.ticker_fill_model import load_filler
+
+    today = datetime.now().date()
+    filler, provenance = load_filler(resolve_read_path(data_dir / "congress.duckdb"),
+                                     data_dir / "ticker_cache" / "company_tickers.json")
+    with db.canonical_as_of(today):
+        cursor = db.conn.execute("""
+            SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
+                   ingestion_generation, artifact_sha256, transaction_date,
+                   asset_description, raw_asset_description, instrument_type, ticker_candidate
+            FROM canonical_transactions
+            WHERE ticker IS NULL AND source IN ('house_pdf', 'gemini_ocr', 'senate_efd')
+              AND doc_id IN (SELECT UNNEST(?)) ORDER BY id""", [doc_ids])
+        columns = [column[0] for column in cursor.description]
+        rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
+    fills = []
+    for row in rows:
+        candidate = row.pop("ticker_candidate")
+        fill, _ = filler.fill(row["asset_description"] or "", row["transaction_date"],
+                              row["instrument_type"] or "", candidate)
+        if fill is not None:
+            fills.append({**row, "transaction_date": row["transaction_date"].isoformat() if row["transaction_date"] else None,
+                          "ticker": fill.ticker, "resolution_reason": fill.method, "resolution_support": fill.support})
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with manifest.open("x", encoding="utf-8") as output:
+        json.dump({"resolver": provenance, "fills": fills}, output, indent=2)
+    counts = db.apply_ticker_fills(manifest, as_of=today)
+    if counts["stale"] or counts["conflict"]:
+        raise RuntimeError(f"ticker fill rejected: {counts}; manifest {manifest}")
+    return {"considered": len(rows), **counts}
+
+
 def task_details(db: Database, doc_ids: list[str]) -> dict[str, tuple[str, str]]:
     """Latest GLM task state and detail per doc."""
     rows = db.conn.execute("""SELECT json_extract_string(envelope, '$.doc_id'), status, COALESCE(detail, '')
@@ -65,6 +109,7 @@ def main() -> int:
         print(line, flush=True)
         log_file.write(line + "\n")
 
+    manifests = Path(args.log).parent / "ticker-fill-manifests"
     stats_file = open(args.stats_csv, "a", newline="") if args.stats_csv else None
     stats = csv.writer(stats_file) if stats_file else None
     for start in range(0, len(docs), args.batch):
@@ -81,11 +126,16 @@ def main() -> int:
             with db:
                 if not before:
                     before = canonical_counts(db, batch)
+                session_docs = list(remaining)
+                cov_before = ticker_coverage(db, session_docs)
                 log(f"batch {start // args.batch + 1}: reading {len(remaining)} filings")
                 report = reread_batch(db, data_dir, remaining, workers=args.workers, log=log)
                 finished = set(report["outcomes"])
                 after = canonical_counts(db, batch)
                 details = task_details(db, batch)
+                cov_reread = ticker_coverage(db, session_docs)
+                fill = fill_batch_tickers(db, data_dir, sorted(finished), manifests / f"fill-{now().replace(':', '')}.json")
+                cov_after = ticker_coverage(db, session_docs)
                 snapshot = db.publish_snapshot()
             remaining = [d for d in remaining if d not in finished]
             states: dict[str, int] = {}
@@ -94,6 +144,9 @@ def main() -> int:
             log(f"batch {start // args.batch + 1} snapshot {snapshot.get('version', snapshot)} outcomes {json.dumps(states, sort_keys=True)}"
                 f" rows_before {sum(before.get(d, 0) for d in finished)} rows_after {sum(after.get(d, 0) for d in finished)}"
                 f" stopped {report['stopped']} unread {len(remaining)}")
+            log(f"batch {start // args.batch + 1} ticker coverage (rows with ticker/rows) of the filings read in this session: "
+                f"before {cov_before[1]}/{cov_before[0]} (batch start), after re-read {cov_reread[1]}/{cov_reread[0]}, "
+                f"after fill {cov_after[1]}/{cov_after[0]}; fill {json.dumps(fill, sort_keys=True)}")
             if stats:
                 for doc in sorted(finished):
                     status, detail = details.get(doc, ("", ""))

@@ -51,6 +51,7 @@ EXEMPT = {
     "scripts/reread_diff.py:rows_by_doc": 1,  # Read-only before/after comparison of named filings.
     "scripts/reread_diff.py:main": 2,  # Read-only before/after comparison outside the named filings.
     "scripts/reread_run.py:canonical_counts": 1,  # Per-batch row counts of the filings being re-read, for the progress log.
+    "scripts/reread_run.py:ticker_coverage": 1,  # Per-batch ticker coverage of the filings being re-read, for the progress log.
     "scripts/rank_ocr_rereads_2026-11-17.py:main": 2,  # Read-only re-read ranking over stored OCR rows.
     "scripts/repair_ocr_amounts_lane_2026-11-17.py:main": 1,  # One-off data repair summary of the stored table.
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.

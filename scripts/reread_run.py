@@ -99,6 +99,7 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=40)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--wait-seconds", type=float, default=600.0)
+    ap.add_argument("--pause-seconds", type=float, default=60.0, help="writer lock stays free this long between batches")
     args = ap.parse_args()
     data_dir = Path(args.data_dir)
     sec_file = Path(args.sec_file) if args.sec_file else data_dir / "ticker_cache" / "company_tickers.json"
@@ -153,6 +154,7 @@ def main() -> int:
                     status, detail = details.get(doc, ("", ""))
                     stats.writerow([doc, report["outcomes"][doc], before.get(doc, 0), after.get(doc, 0), status, detail[:300]])
                 stats_file.flush()
+            time.sleep(args.pause_seconds)  # a waiting writer can take the lock here
             if report["stopped"] and remaining:
                 log(f"lane stopped on consecutive failures; waiting {args.wait_seconds:.0f}s, then resuming")
                 time.sleep(args.wait_seconds)

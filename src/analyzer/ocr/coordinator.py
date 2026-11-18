@@ -120,17 +120,19 @@ def pipeline_status(data_dir: str | Path, *, years: list[int] | None = None,
         tasks = {}
         selected_tasks = []
         work_counts = Counter()
+        scoped_view = doc_ids is not None or years is not None  # else the whole queue is in scope
         scoped = {(s["archive_year"], s["generation_id"], s["doc_id"]): s for s in scope}
         for task_id, envelope, state in db.conn.execute("SELECT task_id, envelope, status FROM extraction_work").fetchall():
             item = json.loads(envelope)
             key = (item.get("archive_year"), item.get("generation_id"), item.get("doc_id"))
-            if doc_ids is not None and (key not in scoped
-                    or item.get("artifact_sha256") != scoped[key]["artifact_sha256"]):
+            if scoped_view and key not in scoped:
+                continue
+            if doc_ids is not None and item.get("artifact_sha256") != scoped[key]["artifact_sha256"]:
                 continue
             selected_tasks.append(task_id)
             work_counts[state] += 1
             tasks.setdefault(key, set()).add(state)
-        work_status = db.work.status() if doc_ids is None else {
+        work_status = db.work.status() if not scoped_view else {
             "total": sum(work_counts.values()), "by_state": dict(work_counts),
             "results": db.conn.execute("SELECT COUNT(*) FROM extraction_results WHERE task_id IN (SELECT UNNEST(?))",
                                        [selected_tasks]).fetchone()[0],

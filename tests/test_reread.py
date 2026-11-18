@@ -101,3 +101,13 @@ def test_a_normal_run_decodes_no_stored_result_of_a_resolved_filing(env, monkeyp
     monkeypatch.setattr(workers, "extract_document", lambda *a, **k: (_ for _ in ()).throw(AssertionError("dispatched")))
     coordinator.run_pipeline(root, [2025], database=db, gemini_workers=1)
     assert loaded == []
+
+
+def test_year_scoped_status_counts_only_that_years_work(env):
+    db, root = env
+    canonical_document(db, root)
+    before = coordinator.pipeline_status(root, years=[2025], database=db)["work"]
+    db.conn.execute("""INSERT INTO extraction_work (task_id, envelope, lane, status)
+        VALUES ('foreign', '{"archive_year":2024,"generation_id":"h","doc_id":"x"}', 'glm', 'pending')""")
+    scoped = coordinator.pipeline_status(root, years=[2025], database=db)["work"]
+    assert scoped == before and "pending" not in scoped["by_state"]

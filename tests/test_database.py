@@ -3010,3 +3010,46 @@ def test_promotion_carries_each_filing_from_the_generation_holding_its_rows(tmp_
         ).fetchall() == [(datetime(2026, 10, 25),)]
     finally:
         db.close()
+
+
+def test_only_generations_repeating_the_served_one_are_removed(tmp_path):
+    from analyzer.persistence.price_repository import (
+        PRICE_BASIS,
+        drop_price_generations_repeating_served,
+    )
+    from analyzer.price_source import ensure_price_generation_schema
+
+    db = Database(tmp_path / "db.duckdb")
+    try:
+        ensure_price_generation_schema(db)
+        days = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)]
+        generations = {
+            "served": [10.0, 11.0, 12.0],
+            "prefix": [10.0, 11.0],          # repeats the served rows
+            "rescaled": [5.0, 5.5],          # another fetch on another scale
+            "alternate": [10.0, 11.0],       # repeats, but is the alternate
+        }
+        for generation, closes in generations.items():
+            db.conn.execute(
+                "INSERT INTO price_generations(ticker, generation, basis, value_hash) "
+                "VALUES ('AAA', ?, ?, 'h')", [generation, PRICE_BASIS])
+            for day, close in zip(days, closes):
+                db.conn.execute(
+                    "INSERT INTO price_generation_values VALUES ('AAA', ?, ?, ?, 1.0, ?)",
+                    [generation, day, close, PRICE_BASIS])
+        db.conn.execute(
+            "INSERT INTO price_generation_state VALUES "
+            "('AAA', 'served', 'comparable', 'alternate', NULL)")
+        served = db.prices.served_closes(["AAA"], days[0], date(2026, 1, 8))
+
+        assert drop_price_generations_repeating_served(db.conn) == (1, 2)
+        assert drop_price_generations_repeating_served(db.conn) == (0, 0)
+
+        assert db.conn.execute(
+            "SELECT generation, COUNT(*) FROM price_generation_values GROUP BY 1 ORDER BY 1"
+        ).fetchall() == [("alternate", 2), ("rescaled", 2), ("served", 3)]
+        assert db.conn.execute("SELECT COUNT(*) FROM price_generations").fetchone()[0] == 4
+        pd.testing.assert_frame_equal(
+            db.prices.served_closes(["AAA"], days[0], date(2026, 1, 8)), served)
+    finally:
+        db.close()

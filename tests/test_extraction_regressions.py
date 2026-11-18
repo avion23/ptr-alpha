@@ -40,7 +40,7 @@ def test_finding_4_contract_money_is_not_transaction_amount():
 @pytest.mark.parametrize("year,expected", [("2026", "2026"), ("26", "2026"), ("99", "1999"), ("20260", None)])
 def test_finding_5_complete_expiry_year(year, expected):
     details = _extract_option_details(f"call option exp 12/19/{year}")
-    assert details.get("expiry_date") == (f"12/19/{expected}" if expected else None)
+    assert details.get("expiry_date") == (f"{expected}-12-19" if expected else None)
 
 
 def test_finding_6_grouped_strike():

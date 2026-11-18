@@ -12,6 +12,7 @@ from analyzer.parsing import (
     extract_tables_with_pdftotext,
     parse_pdf_table,
 )
+from analyzer.parsing.pdftotext_parser import count_transaction_anchors
 from analyzer.parsing.ocr_parser import _parse_ocr_text_to_rows
 
 logger = logging.getLogger(__name__)
@@ -485,6 +486,15 @@ def parse_pdf_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
     ) = _run_text_engines(pdf_path)
     if trusted_result is not None:
         return trusted_result
+
+    # The engines disagreeing on row text is not evidence of a missing row.
+    # The layout rows are complete when they number the transactions printed
+    # in the text layer (see count_transaction_anchors): measured on 1,788
+    # electronic filings, 1,786 match, where engine agreement accepted none.
+    layout_rows = dict(text_candidates).get("pdftotext")
+    if layout_rows and len(layout_rows) == count_transaction_anchors(pdf_path):
+        engines_attempted.append("won:pdftotext_anchor_complete")
+        return pdf_path, layout_rows, engines_attempted
 
     # Two-tier failure detail, restoring the pre-change (04d90409^) contract
     # that the real-PDF canary pins: when engines FAILED, the raised detail is

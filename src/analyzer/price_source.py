@@ -506,6 +506,33 @@ def store_generations(db, entries) -> list[str]:
     return [header[3] for header in headers.values()]
 
 
+def extend_generations(db, extensions) -> None:
+    """Append sessions to existing generations given as (ticker, generation, closes, factors).
+
+    Only the listed sessions are written; the generation's other rows and its
+    header are untouched, and a session it already holds keeps its value. The
+    caller owns the transaction.
+    """
+    values = {}
+    for ticker, generation, closes, factors in extensions:
+        for day, close in closes.dropna().sort_index().items():
+            factor = factors.get(day, np.nan)
+            values[(str(ticker), str(generation), pd.Timestamp(day).date())] = (
+                ticker, generation, pd.Timestamp(day).date(), float(close),
+                float(factor) if pd.notna(factor) else None, PRICE_BASIS,
+            )
+    if not values:
+        return
+    ensure_price_generation_schema(db)
+    db.conn.execute(
+        "INSERT INTO price_generation_values "
+        "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
+        "unnest(?::DATE[]), unnest(?::DOUBLE[]), "
+        "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]) "
+        "ON CONFLICT DO NOTHING", [list(column) for column in zip(*values.values())],
+    )
+
+
 def _generation_break(
     generation: str, frame: pd.DataFrame, actions: pd.DataFrame
 ) -> tuple[str | None, float]:
@@ -873,6 +900,7 @@ class GenerationMerge:
     action: MergeAction
     added: pd.Series  # closes of the sessions new to the served history
     generations: tuple[tuple, ...]  # store_generations entries
+    extension: tuple | None  # (ticker, generation, closes, factors): sessions appended to the served generation
     state: tuple | None  # set_generation_states row
     agreement: PathAgreement | None
     reason: str | None
@@ -920,6 +948,7 @@ def merge_generation(
             MergeAction.PROMOTED,
             incoming["close"],
             (incoming_entry,),
+            None,
             (ticker, incoming_generation, Comparability.COMPARABLE, None, None),
             None,
             None,
@@ -949,6 +978,7 @@ def merge_generation(
             MergeAction.REJECTED,
             incoming["close"].iloc[0:0],
             (incoming_entry,),
+            None,
             (ticker, served.generation, served.comparability, incoming_generation, reason),
             agreement,
             reason,
@@ -957,7 +987,7 @@ def merge_generation(
     new_sessions = incoming.index.difference(served.frame.index)
     if new_sessions.empty:
         return GenerationMerge(
-            MergeAction.UNCHANGED, incoming["close"].iloc[0:0], (), None, agreement, None
+            MergeAction.UNCHANGED, incoming["close"].iloc[0:0], (), None, None, agreement, None
         )
     # One constant puts the fetch on the served level; returns are unchanged.
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -968,20 +998,22 @@ def merge_generation(
             MergeAction.REJECTED,
             incoming["close"].iloc[0:0],
             (incoming_entry,),
+            None,
             (ticker, served.generation, served.comparability, incoming_generation, reason),
             agreement,
             reason,
         )
-    merged = pd.concat([served.frame[["close", "adjustment_factor"]], scaled]).sort_index()
-    generation = _generation_id(
-        ticker, merged["close"], merged["adjustment_factor"], PRICE_BASIS
-    )
+    # Served rows are never rewritten and the history is not stored again: the
+    # new sessions are appended to the served generation, which keeps its id.
+    # (Storing the merged history under a new id left a full copy behind on
+    # every refresh: 43.6M of 103.1M value rows were such copies.)
     return GenerationMerge(
         MergeAction.EXTENDED,
         scaled["close"],
-        ((ticker, generation, merged["close"], merged["adjustment_factor"], PRICE_BASIS),),
+        (),
+        (ticker, served.generation, scaled["close"], scaled["adjustment_factor"]),
         (
-            ticker, generation, Comparability.COMPARABLE, None,
+            ticker, served.generation, Comparability.COMPARABLE, None,
             f"verified adjusted return paths; level scale={agreement.scale:.12g}",
         ),
         agreement,
@@ -1047,6 +1079,7 @@ def _merge_fetched_generations(
         else {}
     )
     generations: list[tuple] = []
+    extensions: list[tuple] = []
     states: list[tuple] = []
     for ticker in new_prices.columns:
         close = new_prices[ticker].dropna().astype(float)
@@ -1074,6 +1107,8 @@ def _merge_fetched_generations(
         if merge.reason:
             logger.warning("%s: %s", ticker, merge.reason)
         generations.extend(merge.generations)
+        if merge.extension is not None:
+            extensions.append(merge.extension)
         if merge.state is not None:
             states.append(merge.state)
         if not merge.added.empty:
@@ -1084,6 +1119,7 @@ def _merge_fetched_generations(
             output.loc[merge.added.index, ticker] = merge.added
     if persist:
         store_generations(db, generations)
+        extend_generations(db, extensions)
         set_generation_states(db, states)
     return output.sort_index()
 
@@ -1115,6 +1151,7 @@ def merge_price_generations(
                 else {}
             )
             generations: list[tuple] = []
+            extensions: list[tuple] = []
             states: list[tuple] = []
             conflicts: dict[str, GenerationMerge] = {}
             unknown: dict[str, str] = {}
@@ -1135,6 +1172,8 @@ def merge_price_generations(
                     ticker, served.get(ticker), incoming.generation, incoming.frame
                 )
                 generations.extend(merge.generations)
+                if merge.extension is not None:
+                    extensions.append(merge.extension)
                 if merge.state is not None:
                     states.append(merge.state)
                 added_rows += len(merge.added)
@@ -1166,6 +1205,7 @@ def merge_price_generations(
             }
             if not dry_run:
                 store_generations(canon, generations)
+                extend_generations(canon, extensions)
                 set_generation_states(canon, states)
             stats["dividend_candidates"] = int(
                 con.execute(

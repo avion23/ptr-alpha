@@ -568,7 +568,7 @@ class TestParsing(unittest.TestCase):
         transaction = parse_pdf_table(table)[0]
         self.assertEqual(transaction["instrument_type"], "call")
         self.assertEqual(transaction["strike_price"], 20.0)
-        self.assertEqual(transaction["expiry_date"], "01/16/2026")
+        self.assertEqual(transaction["expiry_date"], "2026-01-16")
 
     def _assert_real_certification_page_rows(
         self, year, doc_id, expected_count, sha256
@@ -802,6 +802,15 @@ if __name__ == "__main__":
 
 
 class TestLocalOcrCanaries(unittest.TestCase):
+    def setUp(self):
+        # The engines are mocked and the PDF paths are fake: no printed
+        # transaction count exists, so the anchor proof cannot accept a parse.
+        from analyzer.parsing import cascade
+
+        patcher = patch.object(cascade, "count_transaction_anchors", return_value=-1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_regression_1_full_year_and_date_boundary(self):
         from analyzer.parsing.ocr_parser import _parse_ocr_text_to_rows
 

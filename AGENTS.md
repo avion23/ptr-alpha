@@ -43,7 +43,6 @@ Every piece of work serves the chain filings -> rows -> ticker, member, price ->
 
 - Validity measurements inform the ranking; they never suppress it. `recommend` always prints a ranked list, with weak or negative measurements printed next to it. Add no threshold (t-statistic, power target, minimum buyer count, holdout date, promotion rule) that decides whether output may be shown.
 - Create no review gates, holds, freezes, witness protocols, publication pauses or approval steps. If you think one is needed, state the measured failure it prevents and ask. Build it only after the owner types the instruction.
-- A scanned filing is read once by one reader and goes through row-level admission. No second witness, blind pairing or document-level verdict. Measuring accuracy on a sample is allowed; it is not a gate.
 - No clipping, winsorising, filtering or special case in the scoring path without a measured reason documented in `docs/core-algorithm.md`.
 - Never type, echo or log an API key. Provider settings are read from `~/.config/ptr-backlog/env`.
 - No scheduled transcription job. Transcription and replay runs are started explicitly. Add no scheduled job without the owner's typed instruction.

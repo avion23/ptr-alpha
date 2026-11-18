@@ -78,6 +78,7 @@ class Market:
     era: np.ndarray  # session -> era
     events: dict[str, np.ndarray]  # group -> sessions x tickers bool: 8-K filed in (t, t+window]
     sic: np.ndarray
+    excess20: np.ndarray  # sessions x tickers: 20-session return in excess of the sector ETF (reporting only)
 
 
 def _eras(sessions: pd.DatetimeIndex) -> np.ndarray:
@@ -133,13 +134,17 @@ def load_market(folder: Path) -> Market:
         vol[np.ix_(rows, cols)] = np.where(np.isfinite(block), block, median)
     score: dict[int, np.ndarray] = {}
     market_score: dict[int, np.ndarray] = {}
+    excess20 = np.full(filled.shape, np.nan, dtype="float32")
     for h in HORIZONS:
         ret = np.full_like(filled, np.nan)
         ret[:-h] = filled[h:] / filled[:-h] - 1.0
         ret[~valid] = np.nan  # no entry close: not a trade that could be made
         out = np.full(ret.shape, np.nan, dtype="float32")
         for rows, cols, b in blocks:
-            excess = (ret[np.ix_(rows, cols)] - ret[rows, b][:, None]) / vol[np.ix_(rows, cols)]
+            plain = ret[np.ix_(rows, cols)] - ret[rows, b][:, None]
+            if h == 20:
+                excess20[np.ix_(rows, cols)] = plain
+            excess = plain / vol[np.ix_(rows, cols)]
             ranks = rankdata(excess, axis=1, nan_policy="omit")
             count = np.isfinite(excess).sum(1, keepdims=True)
             with np.errstate(invalid="ignore", divide="ignore"):
@@ -149,7 +154,7 @@ def load_market(folder: Path) -> Market:
         ranks = rankdata(spy, nan_policy="omit")
         market_score[h] = norm.ppf((ranks - 0.5) / np.isfinite(spy).sum()).astype("float32")[:, None]
     events = _load_events(folder, sessions, column)
-    return Market(sessions, tickers, column, valid, score, market_score, group, era, events, sic)
+    return Market(sessions, tickers, column, valid, score, market_score, group, era, events, sic, excess20)
 
 
 def _load_events(folder: Path, sessions: pd.DatetimeIndex, column: dict[str, int]) -> dict[str, np.ndarray]:
@@ -663,16 +668,21 @@ def cmd_calibrate(args) -> None:
                 "placebo_sd": float(draws.std()),
                 "p_placebo": float((1 + (draws >= row["z"]).sum()) / (1 + len(draws))),
                 "p_scaled": float(norm.sf((row["z"] - draws.mean()) / draws.std())),
+                "p_normal": float(norm.sf(row["z"])),
             }
         )
-    pooled = pd.DataFrame(rows).sort_values("p_scaled")
+    # A pooled cell must beat both nulls: all trades moved together (its Z, which keeps what
+    # members did in common, e.g. buying in March 2020) and the placebo runs.
+    pooled = pd.DataFrame(rows)
+    pooled["p_both"] = pooled[["p_scaled", "p_normal", "p_placebo"]].max(axis=1)
+    pooled = pooled.sort_values("p_both")
     pooled.to_csv(folder / f"discovery_{args.sources}_pool_calibrated.csv", index=False)
     report["pooled"] = {
         "cells": int(len(pooled)),
-        "p_scaled_below_0.01": int((pooled["p_scaled"] < 0.01).sum()),
-        "p_scaled_below_0.05": int((pooled["p_scaled"] < 0.05).sum()),
-        "min_p_scaled": float(pooled["p_scaled"].min()),
-        "bh_q10": int((benjamini_hochberg(pooled["p_scaled"].to_numpy()) <= Q_LEVEL).sum()),
+        "p_both_below_0.01": int((pooled["p_both"] < 0.01).sum()),
+        "p_both_below_0.05": int((pooled["p_both"] < 0.05).sum()),
+        "min_p_both": float(pooled["p_both"].min()),
+        "bh_q10": int((benjamini_hochberg(pooled["p_both"].to_numpy()) <= Q_LEVEL).sum()),
     }
     controls = table.loc[table["name"].isin(CONTROLS), ["name", "cells", "cell", "n", "months", "z", "p1", "p_member", "q_member"]]
     report["controls_present"] = controls["name"].tolist()
@@ -687,6 +697,75 @@ def cmd_calibrate(args) -> None:
     print(pooled.head(15).to_string(index=False))
 
 
+def cmd_plant(args) -> None:
+    """Sensitivity: plant informed members into placebo data and count how many the search flags.
+
+    Base: the stock placebo (no information). Ten random members with at least
+    30 trades each get a share ``f`` of their trades replaced by a same-sector
+    stock whose signed 20-session score is in the top decile that day. The
+    search and the calibration run unchanged (market-timing cells left out,
+    as for every stock placebo).
+    """
+    folder = Path(args.dir)
+    market = load_market(folder)
+    base = discovery_trades(folder, market, "electronic")
+    placebo = pd.concat(
+        [pd.read_parquet(path) for path in sorted((folder / "placebo_cells").glob("*_electronic_*.parquet"))],
+        ignore_index=True,
+    )
+    placebo = placebo.loc[~((placebo["kind"] == "stock") & _is_market(placebo))].reset_index(drop=True)
+    stock = placebo.loc[placebo["kind"] == "stock"]
+    cut = float(norm.ppf(0.9))
+    out = folder / "plant.jsonl"
+    for fraction in args.fractions:
+        for rep in range(args.reps):
+            rng = np.random.default_rng([args.seed, rep, int(fraction * 1000)])
+            trades = placebo_stock(base, market, rng)
+            sizes = trades.groupby("person_id").size()
+            planted = rng.choice(sizes.index[sizes >= 30].to_numpy(), 10, replace=False)
+            t = trades["t"].to_numpy()
+            s = trades["s"].to_numpy().copy()
+            sign = trades["signed"].to_numpy()
+            informed = np.zeros(len(trades), dtype=bool)
+            for person in planted:
+                index = np.flatnonzero(trades["person_id"].to_numpy() == person)
+                for i in rng.choice(index, max(1, round(fraction * len(index))), replace=False):
+                    era = market.era[t[i]]
+                    good = np.flatnonzero(
+                        (market.group[era] == market.group[era, s[i]]) & (sign[i] * market.score[20][t[i]] >= cut)
+                    )
+                    if len(good):
+                        s[i] = rng.choice(good)
+                        informed[i] = True
+            trades = add_placement_features(trades.assign(s=s), market)
+            cells, _ = search(trades, market, pooled=False)
+            table = member_table(cells.loc[~_is_market(cells)], placebo, stock).set_index("group")
+            gain = sign * market.excess20[t, s]
+            for person in planted:
+                mine = trades["person_id"].to_numpy() == person
+                row = table.loc[person] if person in table.index else None
+                record = {
+                    "fraction": fraction,
+                    "rep": rep,
+                    "person_id": person,
+                    "trades": int(mine.sum()),
+                    "informed": int((mine & informed).sum()),
+                    "informed_mean_excess20": float(np.nanmean(gain[mine & informed])) if (mine & informed).any() else None,
+                    "member_mean_excess20": float(np.nanmean(gain[mine])),
+                    "p_member": None if row is None else float(row["p_member"]),
+                    "flagged": bool(row is not None and row["q_member"] <= Q_LEVEL),
+                    "best_cell": None if row is None else row["cell"],
+                    "false_flags": int((table["q_member"] <= Q_LEVEL).sum() - table.loc[table.index.isin(planted), "q_member"].le(Q_LEVEL).sum()),
+                }
+                with out.open("a") as handle:
+                    handle.write(json.dumps(record) + "\n")
+            print(fraction, rep, "flagged", int(table.loc[table.index.isin(planted), "q_member"].le(Q_LEVEL).sum()), "of 10", flush=True)
+    frame = pd.DataFrame([json.loads(line) for line in out.open()])
+    frame["size"] = pd.cut(frame["trades"], [0, 60, 150, 400, 100000], labels=["30-60", "61-150", "151-400", "400+"])
+    print(frame.groupby("fraction").agg(members=("flagged", "size"), flagged=("flagged", "mean"), p05=("p_member", lambda v: (v < 0.05).mean()), informed_excess20=("informed_mean_excess20", "mean"), member_excess20=("member_mean_excess20", "mean"), false_flags=("false_flags", "mean")).to_string())
+    print(frame.groupby(["fraction", "size"], observed=True).agg(members=("flagged", "size"), flagged=("flagged", "mean")).to_string())
+
+
 def cmd_freeze(args) -> None:
     """Write frozen.json from the calibrated discovery output. Fixed rules, no outcome of a confirmation trade."""
     folder = Path(args.dir)
@@ -694,7 +773,12 @@ def cmd_freeze(args) -> None:
     cells = pd.read_csv(folder / "discovery_electronic_cells.csv")
     pooled = pd.read_csv(folder / "discovery_electronic_pool_calibrated.csv")
     significant = table.loc[table["q_member"] <= Q_LEVEL]
-    chosen = significant if len(significant) >= 5 else table.head(10)
+    # Counts only: which members have confirmation trades at all. No price of a confirmation trade is read.
+    market = load_market(folder)
+    later = load_trades(folder, market, "electronic")
+    later = later.loc[later["disclosure_date"] >= SPLIT].groupby("person_id").size()
+    testable = table.loc[table["group"].map(later).fillna(0) >= MIN_TRADES]
+    chosen = significant if len(significant) >= 5 else testable.head(10)
     members = [
         {
             "person_id": row["group"],
@@ -718,9 +802,9 @@ def cmd_freeze(args) -> None:
     ]
     primary = "mean|both|20|all"
     discovery_z = cells.loc[cells["cell"] == primary].set_index("group")["z"].round(6).to_dict()
-    pooled_pick = pooled.loc[(pooled["p_scaled"] < 0.01) & (pooled["z"] > 0)].head(3)
+    pooled_pick = pooled.sort_values("p_both").head(3)
     pooled_cells = pooled_pick["cell"].tolist()
-    alpha = {"flagged_members": 0.02, "continuity": 0.02, "pooled_each": 0.01 / len(pooled_cells)} if pooled_cells else {"flagged_members": 0.025, "continuity": 0.025}
+    alpha = {"flagged_members": 0.015, "continuity": 0.015, "pooled_each": 0.02 / len(pooled_cells)}
     frozen = {
         "frozen_on": "2026-11-18",
         "split": "discovery = disclosure_date < 2023-01-01; confirmation = disclosure_date >= 2023-01-01",
@@ -736,7 +820,9 @@ def cmd_freeze(args) -> None:
             "z": "(T(0) - max(centre, mean over shifts)) / sd over shifts; shifts move all the member's trades by k sessions, h < |k| <= 504, step 3; centre 0 (mean), 0.05 (hit), none (rate, mkt)",
             "constants": {"horizons": HORIZONS, "min_trades": MIN_TRADES, "rho": RHO, "vol_window": VOL_WINDOW, "shift_max": SHIFT_MAX, "shift_step": SHIFT_STEP},
         },
-        "flagged_rule": "members with q_member <= 0.10 (two-stage placebo calibration, BH across members); when fewer than 5, the 10 members with the smallest p_member, each with its best cell",
+        "flagged_rule": "members with q_member <= 0.10 (two-stage placebo calibration, BH across members); when fewer than 5, the 10 members with the smallest p_member among those with at least 10 priced confirmation trades (a count, no outcome), each with its best cell",
+        "discovery_summary": json.loads((folder / "calibration_electronic.json").read_text()),
+        "pooled_rule": "the three pooled cells with the smallest p_both in discovery",
         "flagged_members": members,
         "continuity": {"cell": primary, "discovery_z": discovery_z},
         "pooled_cells": pooled_cells,
@@ -915,6 +1001,11 @@ def main() -> None:
     calibrate = sub.add_parser("calibrate")
     calibrate.add_argument("--sources", default="electronic")
     calibrate.set_defaults(run=cmd_calibrate)
+    plant = sub.add_parser("plant")
+    plant.add_argument("--fractions", type=float, nargs="+", default=[0.1, 0.2, 0.4])
+    plant.add_argument("--reps", type=int, default=6)
+    plant.add_argument("--seed", type=int, default=20261118)
+    plant.set_defaults(run=cmd_plant)
     freeze = sub.add_parser("freeze")
     freeze.set_defaults(run=cmd_freeze)
     args = parser.parse_args()

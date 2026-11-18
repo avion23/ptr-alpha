@@ -1,0 +1,588 @@
+{
+ "frozen_on": "2026-11-18",
+ "split": "discovery = disclosure_date < 2023-01-01; confirmation = disclosure_date >= 2023-01-01",
+ "sources": "electronic",
+ "snapshot": "e7a1e9db288b485badb6df6e866b2b79",
+ "seed": 20261118,
+ "statistic": {
+  "score": "normal score, within entry session and sector, of the h-session return in excess of the sector ETF divided by the stock's trailing 120-session volatility; +1 purchase, -1 sale or purchased put",
+  "mean": "weighted mean of the signed score (weights: member-month with k trades counts k / (1 + 0.1 (k - 1)))",
+  "hit": "weighted share of trades with signed score above the 95% normal quantile",
+  "rate": "weighted share of purchases followed within the window by an 8-K with item 1.01 or 2.01",
+  "mkt": "weighted mean of the signed normal score of SPY's own h-session return",
+  "z": "(T(0) - max(centre, mean over shifts)) / sd over shifts; shifts move all the member's trades by k sessions, h < |k| <= 504, step 3; centre 0 (mean), 0.05 (hit), none (rate, mkt)",
+  "constants": {
+   "horizons": [
+    5,
+    10,
+    20,
+    60
+   ],
+   "min_trades": 10,
+   "rho": 0.1,
+   "vol_window": 120,
+   "shift_max": 504,
+   "shift_step": 3
+  }
+ },
+ "flagged_rule": "members with q_member <= 0.10 (two-stage placebo calibration, BH across members); when fewer than 5, the 10 members with the smallest p_member among those with at least 10 priced confirmation trades (a count, no outcome), each with its best cell",
+ "discovery_summary": {
+  "sources": "electronic",
+  "placebo_runs": {
+   "shift": 60,
+   "stock": 40
+  },
+  "real": {
+   "members": 146,
+   "flagged_members_q10": 0,
+   "members_p_below_0.05": 14,
+   "members_p_below_0.01": 4,
+   "min_p_member": 0.0031790886612504416
+  },
+  "real_without_market_cells": {
+   "flagged_members_q10": 0,
+   "members_p_below_0.05": 7,
+   "members_p_below_0.01": 3
+  },
+  "placebo_shift": {
+   "flagged_members_q10": {
+    "mean": 0.08333333333333333,
+    "median": 0.0,
+    "p95": 1.0,
+    "max": 2.0,
+    "runs_with_any": 4
+   },
+   "members_p_below_0.05": {
+    "mean": 7.1,
+    "median": 7.0,
+    "p95": 11.0,
+    "max": 13.0,
+    "runs_with_any": 60
+   },
+   "members_p_below_0.01": {
+    "mean": 1.4,
+    "median": 1.0,
+    "p95": 3.0,
+    "max": 5.0,
+    "runs_with_any": 46
+   }
+  },
+  "placebo_stock": {
+   "flagged_members_q10": {
+    "mean": 0.125,
+    "median": 0.0,
+    "p95": 1.0499999999999972,
+    "max": 2.0,
+    "runs_with_any": 3
+   },
+   "members_p_below_0.05": {
+    "mean": 7.175,
+    "median": 7.0,
+    "p95": 12.0,
+    "max": 13.0,
+    "runs_with_any": 40
+   },
+   "members_p_below_0.01": {
+    "mean": 1.4,
+    "median": 1.0,
+    "p95": 4.0,
+    "max": 5.0,
+    "runs_with_any": 29
+   }
+  },
+  "uncalibrated": {
+   "real": {
+    "flagged_cells": 14,
+    "flagged_members": 9,
+    "cells_p_below_0.001": 20,
+    "max_z": 5.279531873629196,
+    "primary_z_sd": 1.0992377840016303
+   },
+   "shift": {
+    "flagged_cells": {
+     "mean": 6.816666666666666,
+     "p95": 14.049999999999997,
+     "max": 18.0
+    },
+    "flagged_members": {
+     "mean": 4.7,
+     "p95": 10.049999999999997,
+     "max": 13.0
+    },
+    "cells_p_below_0.001": {
+     "mean": 15.433333333333334,
+     "p95": 24.0,
+     "max": 25.0
+    },
+    "max_z": {
+     "mean": 5.100710066560111,
+     "p95": 6.809661886196763,
+     "max": 7.703983565279317
+    },
+    "primary_z_sd": {
+     "mean": 0.9947707133905906,
+     "p95": 1.071892002523616,
+     "max": 1.1948908501401168
+    }
+   },
+   "stock": {
+    "flagged_cells": {
+     "mean": 7.825,
+     "p95": 19.14999999999999,
+     "max": 33.0
+    },
+    "flagged_members": {
+     "mean": 5.8,
+     "p95": 12.199999999999989,
+     "max": 17.0
+    },
+    "cells_p_below_0.001": {
+     "mean": 19.75,
+     "p95": 30.14999999999999,
+     "max": 34.0
+    },
+    "max_z": {
+     "mean": 4.7419790458351185,
+     "p95": 6.149883687929899,
+     "max": 7.81491251367825
+    },
+    "primary_z_sd": {
+     "mean": 1.017459574157377,
+     "p95": 1.119199522937812,
+     "max": 1.1372347233126865
+    }
+   }
+  },
+  "pooled": {
+   "cells": 174,
+   "p_both_below_0.01": 0,
+   "p_both_below_0.05": 4,
+   "min_p_both": 0.021334252591391607,
+   "bh_q10": 0
+  },
+  "controls_present": [
+   "Dan Crenshaw",
+   "Pat Fallon",
+   "Josh Gottheimer",
+   "Mark E. Green",
+   "Marjorie Taylor Greene",
+   "Kevin Hern",
+   "James M. Inhofe",
+   "Kelly Loeffler",
+   "Brian J. Mast",
+   "Tom Malinowski",
+   "Nancy Pelosi",
+   "David Perdue",
+   "Tommy Tuberville"
+  ],
+  "controls_absent": [
+   "Chris Collins",
+   "Dianne Feinstein",
+   "Richard Burr",
+   "Tom Price"
+  ],
+  "controls_flagged_q10": [],
+  "controls_p_below_0.05": []
+ },
+ "pooled_rule": "the three pooled cells with the smallest p_both in discovery",
+ "flagged_members": [
+  {
+   "person_id": "M001135",
+   "name": "Kathy E. Manning",
+   "cell": "mkt|both|20|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 441,
+    "months": 21,
+    "stat": 0.4107913961068183,
+    "shift_mean": -0.0064587108786234,
+    "shift_sd": 0.1122021700902895,
+    "centre": -1000000000.0,
+    "z": 3.718734732578516,
+    "p_cell_placebo": 0.0002451982018798,
+    "p_member": 0.0072412575061815,
+    "q_member": 0.293298895106902
+   }
+  },
+  {
+   "person_id": "K000375",
+   "name": "William R. Keating",
+   "cell": "hit|buy|20|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 48,
+    "months": 6,
+    "stat": 0.2496393948542484,
+    "shift_mean": 0.0533462666651757,
+    "shift_sd": 0.0428508589826237,
+    "centre": 0.05,
+    "z": 4.580844651647958,
+    "p_cell_placebo": 0.0009386024533126,
+    "p_member": 0.0120533792509685,
+    "q_member": 0.293298895106902
+   }
+  },
+  {
+   "person_id": "H001082",
+   "name": "Kevin Hern",
+   "cell": "mean|both|20|large",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 85,
+    "months": 13,
+    "stat": 0.3820081097503665,
+    "shift_mean": 0.0454975275220981,
+    "shift_sd": 0.1179311422091926,
+    "centre": 0.0,
+    "z": 2.8534496989043614,
+    "p_cell_placebo": 0.0025790688204153,
+    "p_member": 0.0722359590250794,
+    "q_member": 0.6245989304812833
+   }
+  },
+  {
+   "person_id": "F000472",
+   "name": "Scott Franklin",
+   "cell": "hit|both|10|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 10,
+    "months": 2,
+    "stat": 0.3518518518518519,
+    "shift_mean": 0.0652637485970819,
+    "shift_sd": 0.0880295556043167,
+    "centre": 0.05,
+    "z": 3.255589572017746,
+    "p_cell_placebo": 0.0116819644772916,
+    "p_member": 0.0727272727272727,
+    "q_member": 0.6245989304812833
+   }
+  },
+  {
+   "person_id": "G000590",
+   "name": "Mark E. Green",
+   "cell": "mean|both|10|pre_deal",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 15,
+    "months": 7,
+    "stat": 0.7965189829652024,
+    "shift_mean": -0.0149070472419566,
+    "shift_sd": 0.2894515291593719,
+    "centre": 0.0,
+    "z": 2.7518216444682846,
+    "p_cell_placebo": 0.0039243137754019,
+    "p_member": 0.1034969975273754,
+    "q_member": 0.6585562147897209
+   }
+  },
+  {
+   "person_id": "M001205",
+   "name": "Carol D. Miller",
+   "cell": "mean|sale|5|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 25,
+    "months": 9,
+    "stat": 0.6449259517369447,
+    "shift_mean": 0.0169939277979541,
+    "shift_sd": 0.2319908893801232,
+    "centre": 0.0,
+    "z": 2.706709843721954,
+    "p_cell_placebo": 0.0041788638581307,
+    "p_member": 0.1091487107029318,
+    "q_member": 0.6639879901095019
+   }
+  },
+  {
+   "person_id": "D000399",
+   "name": "Lloyd Doggett",
+   "cell": "hit|buy|60|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 141,
+    "months": 82,
+    "stat": 0.0789112619127081,
+    "shift_mean": 0.0483672185840124,
+    "shift_sd": 0.0119360961634299,
+    "centre": 0.05,
+    "z": 2.4221706592216528,
+    "p_cell_placebo": 0.0136478486195385,
+    "p_member": 0.1381833835557468,
+    "q_member": 0.7205276428263945
+   }
+  },
+  {
+   "person_id": "D000624",
+   "name": "Debbie Dingell",
+   "cell": "hit|sale|20|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 61,
+    "months": 35,
+    "stat": 0.1599075975359343,
+    "shift_mean": 0.0709043033642276,
+    "shift_sd": 0.0323135416040911,
+    "centre": 0.05,
+    "z": 2.7543651903645943,
+    "p_cell_placebo": 0.0074694306633961,
+    "p_member": 0.1691981631932179,
+    "q_member": 0.7384847180370211
+   }
+  },
+  {
+   "person_id": "L000590",
+   "name": "Susie Lee",
+   "cell": "mkt|buy|60|all",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 616,
+    "months": 35,
+    "stat": 0.3754914128582481,
+    "shift_mean": 0.0377647341386187,
+    "shift_sd": 0.1379054650731485,
+    "centre": -1000000000.0,
+    "z": 2.448972406862126,
+    "p_cell_placebo": 0.0090202177293934,
+    "p_member": 0.1981631932179441,
+    "q_member": 0.7384847180370211
+   }
+  },
+  {
+   "person_id": "T000278",
+   "name": "Tommy Tuberville",
+   "cell": "mean|both|20|late",
+   "significant_in_discovery": false,
+   "discovery": {
+    "n": 77,
+    "months": 5,
+    "stat": 0.2643824927901896,
+    "shift_mean": -0.0289826185231806,
+    "shift_sd": 0.1089431875195065,
+    "centre": 0.0,
+    "z": 2.4267923383722483,
+    "p_cell_placebo": 0.0096569761593401,
+    "p_member": 0.2087601554221123,
+    "q_member": 0.7384847180370211
+   }
+  }
+ ],
+ "continuity": {
+  "cell": "mean|both|20|all",
+  "discovery_z": {
+   "A000367": -1.054389,
+   "A000372": -1.070201,
+   "A000373": 0.266495,
+   "A000378": 1.126789,
+   "B000574": -1.40474,
+   "B000589": 1.931857,
+   "B001248": 0.17311,
+   "B001269": -0.805947,
+   "B001274": 0.679589,
+   "B001284": -1.937213,
+   "B001286": 0.654255,
+   "B001292": 1.291181,
+   "B001297": -0.205155,
+   "B001299": 1.459327,
+   "C000174": 1.41939,
+   "C000266": 0.655575,
+   "C001035": -1.715066,
+   "C001047": -0.179138,
+   "C001062": -0.719788,
+   "C001066": -0.638243,
+   "C001068": 0.669919,
+   "C001069": -0.76976,
+   "C001075": -0.516141,
+   "C001078": -0.521541,
+   "C001080": -1.052618,
+   "C001101": 1.638271,
+   "C001105": 0.188609,
+   "C001107": -0.232548,
+   "C001111": 0.093154,
+   "C001114": -1.121027,
+   "C001120": -1.553099,
+   "C001123": -0.663311,
+   "D000399": 1.28762,
+   "D000598": -1.331156,
+   "D000617": 1.256344,
+   "D000622": 0.314624,
+   "D000624": -0.003478,
+   "D000628": -0.304599,
+   "E000296": -0.485274,
+   "E000298": 1.523657,
+   "F000246": 0.601822,
+   "F000450": -1.958887,
+   "F000461": -0.552836,
+   "F000462": -0.62382,
+   "F000468": 0.394302,
+   "F000472": 1.244442,
+   "G000061": -0.066814,
+   "G000535": 1.233376,
+   "G000551": 1.157713,
+   "G000563": -0.883577,
+   "G000579": -0.071901,
+   "G000583": -1.252291,
+   "G000584": -0.019195,
+   "G000588": -0.033302,
+   "G000590": 0.18788,
+   "G000596": -0.539757,
+   "G000597": -0.541634,
+   "H000273": -1.497207,
+   "H000601": 1.238134,
+   "H000636": 1.180271,
+   "H001051": 1.546791,
+   "H001061": -1.239671,
+   "H001072": -1.952632,
+   "H001082": 0.836738,
+   "I000024": -1.988795,
+   "J000020": 1.612992,
+   "J000295": 1.938723,
+   "J000305": 0.345647,
+   "K000375": 2.025845,
+   "K000378": -1.073107,
+   "K000383": 1.794569,
+   "L000397": -0.087132,
+   "L000554": -1.259507,
+   "L000557": -0.536211,
+   "L000559": -1.081169,
+   "L000579": -1.306097,
+   "L000581": -1.974614,
+   "L000590": -1.085791,
+   "L000594": -1.419569,
+   "M000355": -1.142137,
+   "M000404": -0.428345,
+   "M000934": -0.593389,
+   "M001111": -1.41491,
+   "M001135": -1.301324,
+   "M001180": 0.158548,
+   "M001182": -0.172732,
+   "M001186": 1.354987,
+   "M001193": -2.095018,
+   "M001198": -0.335439,
+   "M001199": 0.040849,
+   "M001203": -1.252085,
+   "M001204": 0.114998,
+   "M001205": 1.027423,
+   "M001206": -0.152081,
+   "M001213": 1.229968,
+   "N000182": 0.577958,
+   "N000192": -0.838577,
+   "P000034": -0.998973,
+   "P000197": 0.802963,
+   "P000523": -1.227557,
+   "P000593": 0.835112,
+   "P000595": 0.625463,
+   "P000608": -0.652592,
+   "P000609": -0.486632,
+   "P000612": 0.305272,
+   "P000616": 0.065322,
+   "R000122": -0.747819,
+   "R000305": 0.02733,
+   "R000307": -0.043189,
+   "R000583": -1.40429,
+   "R000589": 0.065045,
+   "R000597": 0.555478,
+   "R000599": -2.344626,
+   "R000603": -2.390697,
+   "R000609": 0.2152,
+   "S000185": 0.818129,
+   "S000250": -0.125171,
+   "S000480": -1.564753,
+   "S000583": 1.053831,
+   "S000929": 0.98529,
+   "S001148": -1.703135,
+   "S001156": 0.39741,
+   "S001189": -2.005371,
+   "S001190": -0.796343,
+   "S001198": -1.543595,
+   "S001199": -1.189503,
+   "S001201": -1.835084,
+   "S001203": -1.537026,
+   "S001206": -2.178364,
+   "S001207": -1.109842,
+   "S001213": -1.694862,
+   "S001214": -0.158097,
+   "S001216": -1.469664,
+   "T000278": 1.48496,
+   "T000461": 1.255568,
+   "T000475": 0.289605,
+   "T000476": -0.483188,
+   "T000479": 0.547306,
+   "T000480": 0.789169,
+   "W000413": -0.567473,
+   "W000779": 0.031146,
+   "W000797": 0.214356,
+   "W000800": 1.54708,
+   "W000802": -0.693868,
+   "W000804": -2.390562,
+   "Y000062": 0.007212
+  }
+ },
+ "pooled_cells": [
+  "rate|sale|10|deal",
+  "rate|buy|10|deal",
+  "mean|both|20|committee"
+ ],
+ "pooled_discovery": [
+  {
+   "cell": "rate|sale|10|deal",
+   "n": 14165,
+   "stat": 0.0458500401710894,
+   "shift_mean": 0.039588590472755,
+   "z": 2.0269404298141898,
+   "placebo_mean": 0.0038699999999999,
+   "placebo_sd": 0.8346155960081263,
+   "p_placebo": 0.0198019801980198,
+   "p_scaled": 0.0076762593695021,
+   "p_normal": 0.0213342525913916,
+   "p_both": 0.0213342525913916
+  },
+  {
+   "cell": "rate|buy|10|deal",
+   "n": 15466,
+   "stat": 0.0461880013490617,
+   "shift_mean": 0.0401409005562342,
+   "z": 2.002248606538908,
+   "placebo_mean": -0.14018,
+   "placebo_sd": 0.8377915418527451,
+   "p_placebo": 0.0198019801980198,
+   "p_scaled": 0.005275418243725,
+   "p_normal": 0.0226290001918447,
+   "p_both": 0.0226290001918447
+  },
+  {
+   "cell": "mean|both|20|committee",
+   "n": 1562,
+   "stat": 0.0614857364911677,
+   "shift_mean": 0.0022022844374416,
+   "z": 1.8530042593475164,
+   "placebo_mean": -0.1027199999999999,
+   "placebo_sd": 1.0322396047430074,
+   "p_placebo": 0.0297029702970297,
+   "p_scaled": 0.0290699393138046,
+   "p_normal": 0.0319408740793625,
+   "p_both": 0.0319408740793625
+  }
+ ],
+ "tests": {
+  "flagged_members": {
+   "statistic": "Stouffer sum of the confirmation Z of each flagged member's frozen cell over the members with at least 10 priced confirmation trades in that cell, divided by the square root of their number",
+   "p": "the larger of the normal p and the placebo p (400 member-level date shifts of the confirmation trades)",
+   "alpha": 0.015,
+   "rule": "one-sided; confirmed when p <= alpha"
+  },
+  "continuity": {
+   "statistic": "Spearman correlation across members between the discovery Z and the confirmation Z of mean|both|20|all (members with the cell in both periods)",
+   "p": "one-sided permutation p, 10,000 permutations",
+   "alpha": 0.015,
+   "rule": "one-sided; confirmed when p <= alpha"
+  },
+  "pooled": {
+   "statistic": "Z of each listed pooled cell on the confirmation trades",
+   "p": "the larger of the normal p and the placebo p",
+   "alpha_each": 0.006666666666666667,
+   "rule": "one-sided; confirmed when p <= alpha_each"
+  },
+  "family_alpha": 0.05
+ }
+}

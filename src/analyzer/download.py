@@ -38,26 +38,29 @@ logger = logging.getLogger(__name__)
 PARSE_VERSION = "v7-deterministic-row-context"
 
 
-def _invalid_consolidated_house_docs(df: pd.DataFrame) -> dict[str, list[str]]:
-    """Return document-level semantic failures that must fail closed.
+def _row_findings(df: pd.DataFrame) -> tuple[pd.Series, dict[str, set[str]]]:
+    """Per row: which consolidated rows break chronology or identity, and why.
 
-    A deterministic parser result is terminal only when every persisted row has
-    executable chronology and stable source-row identity. One bad row invalidates
-    the document outcome; callers must not silently drop it and mark the PDF
-    successful.
+    Admission is per row: a row with a finding is left out, its siblings are
+    kept. Returns (mask of rows to leave out, findings by document). A batch
+    missing a required column has no usable row: the mask covers all of it and
+    the document key ``<batch>`` carries the reason.
     """
     if df.empty:
-        return {}
+        return pd.Series(False, index=df.index), {}
     required = {"doc_id", "transaction_date", "disclosure_date", "source_row_id"}
     missing = required - set(df.columns)
     if missing:
-        return {"<batch>": [f"missing columns: {sorted(missing)}"]}
+        return pd.Series(True, index=df.index), {"<batch>": {f"missing columns: {sorted(missing)}"}}
 
-    failures: dict[str, set[str]] = {}
+    bad = pd.Series(False, index=df.index)
+    findings: dict[str, set[str]] = {}
 
     def add(mask: pd.Series, reason: str) -> None:
+        nonlocal bad
+        bad = bad | mask
         for doc_id in df.loc[mask, "doc_id"].astype(str).unique():
-            failures.setdefault(doc_id, set()).add(reason)
+            findings.setdefault(doc_id, set()).add(reason)
 
     tx_date = pd.to_datetime(df["transaction_date"], errors="coerce")
     disclosure = pd.to_datetime(df["disclosure_date"], errors="coerce")
@@ -76,7 +79,7 @@ def _invalid_consolidated_house_docs(df: pd.DataFrame) -> dict[str, list[str]]:
         source_row.isna() | source_row.map(lambda value: not str(value).strip() if pd.notna(value) else True),
         "missing source_row_id",
     )
-    return {doc_id: sorted(reasons) for doc_id, reasons in failures.items()}
+    return bad, findings
 
 
 def prepare_house_parse_batch(
@@ -85,28 +88,30 @@ def prepare_house_parse_batch(
     ingestion_generation: str,
     artifact_hashes: dict[str, str | None],
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
-    """Prepare complete document rowsets and their immutable source bindings.
+    """Prepare each document's admitted rows and its immutable source bindings.
 
-    Consolidation can discard dates or documents without metadata. Such loss
-    invalidates the whole document, never just the discarded rows.
+    Returns (admitted rows, findings by document). A row with a finding
+    (chronology, identity, a row consolidation discarded) is left out and does
+    not block its siblings; ``findings`` lists every reason found, also for
+    documents that keep rows. A document with no admitted row stays unresolved.
     """
     df = consolidate_transactions(pdf_transactions, member_lookup)
-    invalid_docs = _invalid_consolidated_house_docs(df)
-    batch_failure = invalid_docs.pop("<batch>", None)
+    bad, found = _row_findings(df)
+    findings = {doc_id: set(reasons) for doc_id, reasons in found.items()}
+    batch_failure = findings.pop("<batch>", None)
     if batch_failure:
-        invalid_docs = {path.stem: list(batch_failure) for path in pdf_transactions}
+        findings = {path.stem: set(batch_failure) for path in pdf_transactions}
     counts = df["doc_id"].astype(str).value_counts().to_dict() if not df.empty else {}
+    df = df.loc[~bad].copy()
     for path, rows in pdf_transactions.items():
         if counts.get(path.stem, 0) < len(rows):
-            invalid_docs.setdefault(path.stem, []).append("rows lost during consolidation")
+            findings.setdefault(path.stem, set()).add("rows lost during consolidation")
         if any(
             row.get("notification_date") is not None
             and pd.isna(pd.to_datetime(row["notification_date"], errors="coerce"))
             for row in rows
         ):
-            invalid_docs.setdefault(path.stem, []).append("invalid notification date")
-    if invalid_docs and not df.empty:
-        df = df[~df["doc_id"].astype(str).isin(invalid_docs)].copy()
+            findings.setdefault(path.stem, set()).add("invalid notification date")
     if not df.empty:
         df["chamber"] = "house"
         df["ingestion_generation"] = ingestion_generation
@@ -115,7 +120,7 @@ def prepare_house_parse_batch(
         df["artifact_sha256"] = df["doc_id"].astype(str).map(artifact_hashes)
         if "asset_description" in df.columns:
             df["raw_asset_description"] = df["asset_description"]
-    return df, invalid_docs
+    return df, {doc_id: sorted(reasons) for doc_id, reasons in findings.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -737,12 +742,17 @@ class HouseTransactionSource:
         artifact_hashes = {
             path.stem: validated_pdf_sha256(path) for path in pdf_transactions
         }
-        df, invalid_docs = prepare_house_parse_batch(
+        df, findings = prepare_house_parse_batch(
             pdf_transactions, member_lookup, ingestion_generation, artifact_hashes
         )
         transaction_counts = (
             df["doc_id"].astype(str).value_counts().to_dict() if not df.empty else {}
         )
+        # Findings leave their rows out; only a document left with no row is invalid.
+        invalid_docs = {
+            doc_id: reasons for doc_id, reasons in findings.items()
+            if not transaction_counts.get(doc_id, 0)
+        }
         parse_runs = [
             dict(
                 doc_id=doc_id,
@@ -792,7 +802,7 @@ class HouseTransactionSource:
             import json
 
             normalization_code = "\n".join(inspect.getsource(fn) for fn in (
-                prepare_house_parse_batch, _invalid_consolidated_house_docs,
+                prepare_house_parse_batch, _row_findings,
                 consolidate_transactions, preserve_existing_fields,
             ))
             # The immutable bundle keeps raw rows. The atomic receipt records
@@ -801,7 +811,7 @@ class HouseTransactionSource:
                 "normalization_recipe": "house-local-consolidation-v1:" + hashlib.sha256(normalization_code.encode()).hexdigest(),
                 "raw_row_counts": raw_transaction_counts,
                 "normalized_rows": json.loads(df.to_json(orient="records", date_format="iso")),
-                "findings": invalid_docs,
+                "findings": findings,
             }, sort_keys=True))
 
         attempted_doc_ids = [doc_id for doc_id, _ in parse_attempts]

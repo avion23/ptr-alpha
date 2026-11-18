@@ -476,7 +476,33 @@ def _parse_text_only_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]
 
 
 def parse_pdf_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
-    """Return complete deterministic text results, never guess via local OCR."""
+    """Return complete deterministic text results, never guess via local OCR.
+
+    The layout parse is complete when it numbers the transactions printed in the
+    text layer (``count_transaction_anchors``): measured on 1,788 electronic
+    filings, 1,786 match, where requiring the other engines to agree on row
+    text accepted none of them (they disagree on description text, and the
+    table engines duplicate or fail on encrypted files). That proof is tried
+    first and alone; only a filing it cannot prove runs the engine cascade.
+    """
+    engines = ["pdftotext"]
+    try:
+        layout_rows = _try_pdftotext(pdf_path)
+        anchors = (
+            _call_parser_backend("pdftotext", count_transaction_anchors, pdf_path)
+            if layout_rows else -1
+        )
+    except ParserBackendError as exc:
+        budget = _find_parse_budget(exc)
+        if budget is not None:
+            raise budget from exc
+        layout_rows, anchors = [], -1
+    if layout_rows and len(layout_rows) == anchors:
+        for number, row in enumerate(layout_rows, start=1):
+            row.setdefault("source_row_id", f"pdftotext:r{number}")
+        return pdf_path, layout_rows, engines + [
+            f"candidate:pdftotext:{len(layout_rows)}", "won:pdftotext_anchor_complete"
+        ]
     (
         trusted_result,
         text_candidates,
@@ -486,15 +512,6 @@ def parse_pdf_worker(pdf_path: Path) -> tuple[Path, list[dict], list[str]]:
     ) = _run_text_engines(pdf_path)
     if trusted_result is not None:
         return trusted_result
-
-    # The engines disagreeing on row text is not evidence of a missing row.
-    # The layout rows are complete when they number the transactions printed
-    # in the text layer (see count_transaction_anchors): measured on 1,788
-    # electronic filings, 1,786 match, where engine agreement accepted none.
-    layout_rows = dict(text_candidates).get("pdftotext")
-    if layout_rows and len(layout_rows) == count_transaction_anchors(pdf_path):
-        engines_attempted.append("won:pdftotext_anchor_complete")
-        return pdf_path, layout_rows, engines_attempted
 
     # Two-tier failure detail, restoring the pre-change (04d90409^) contract
     # that the real-PDF canary pins: when engines FAILED, the raised detail is

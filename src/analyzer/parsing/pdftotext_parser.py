@@ -276,6 +276,11 @@ def _collect_transaction_continuations(
             and _is_skip_line(line)
             and not _FILING_LABEL_LINE.match(stripped)
         ):
+            if needs_upper_bound or spouse_dc_over:
+                # A page break (repeated table header) can fall between the
+                # band's lower bound and its upper bound.
+                j += 1
+                continue
             break
         if needs_upper_bound or spouse_dc_over:
             amount_match = _AMOUNT_CONTINUATION.search(stripped)
@@ -303,6 +308,9 @@ def _collect_asset_continuation(
     j = start
     while j < len(lines):
         next_line = lines[j].strip()
+        if _is_cap_gains_mark(lines[j]):
+            j += 1
+            continue
         if (
             not next_line
             or next_line.startswith("*")
@@ -318,6 +326,15 @@ def _collect_asset_continuation(
         asset += " " + next_line
         j += 1
     return asset, j
+
+
+def _is_cap_gains_mark(line: str) -> bool:
+    """A lone letter in the right-hand Cap. Gains column (``c``, ``d``, ... ``g``).
+
+    The form prints these glyphs on the rows below a transaction; a wrapped
+    asset name (e.g. the ``(LYV) [ST]`` that follows them) continues after them.
+    """
+    return len(line.strip()) == 1 and len(line) - len(line.lstrip()) >= 50 and line.strip().isalpha()
 
 
 def _is_transaction_detail(line: str) -> bool:

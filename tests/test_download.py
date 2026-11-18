@@ -1493,3 +1493,20 @@ def test_named_refresh_does_not_requeue_generic_blocked(tmp_path, monkeypatch):
     finally:
         source.close()
         db.close()
+
+
+def test_house_batch_keeps_siblings_of_a_row_with_a_finding():
+    from analyzer.download import prepare_house_parse_batch
+
+    path = Path("filing.pdf")
+    rows = [
+        _local_transaction(notification_date="2021-01-05"),  # notification after disclosure
+        _local_transaction(notification_date="2021-01-04", source_row_id="pdftotext:l2"),
+    ]
+    frame, findings = prepare_house_parse_batch(
+        {path: rows},
+        {"filing": {"First": "First", "Last": "Last", "FilingDate": "2021-01-04"}},
+        "generation", {"filing": "a" * 64},
+    )
+    assert len(frame) == 1
+    assert "notification after disclosure" in findings["filing"]

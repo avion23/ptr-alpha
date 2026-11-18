@@ -811,6 +811,41 @@ def set_generation_states(db, rows) -> None:
     )
 
 
+def spinoff_factor(
+    parent_raw_before: float, parent_raw_ex_day: float, market_return: float
+) -> float:
+    """Fraction of the parent's pre-ex-date value that stays in the parent.
+
+    The parent's ex-date return net of the market's return that day: the
+    distribution is the only large move left. The error is the parent's
+    idiosyncratic one-day move (about 1-2 pp). Valuing the distributed child at
+    its first close instead missed by 7 pp on KAR/IAA, because that close is
+    not the value at distribution. It is the factor Yahoo folds into ``Close``
+    (like a split) when it adjusts a spin-off.
+    """
+    if min(parent_raw_before, parent_raw_ex_day, market_return) <= 0:
+        raise ValueError("spin-off inputs must be positive")
+    factor = parent_raw_ex_day / parent_raw_before / market_return
+    if not 0.0 < factor < 1.0:
+        raise ValueError(f"spin-off factor {factor:.4f} outside (0, 1)")
+    return factor
+
+
+def apply_spinoff(frame: pd.DataFrame, ex_date: pd.Timestamp, factor: float) -> pd.DataFrame:
+    """Put sessions before ``ex_date`` on the post-spin-off level.
+
+    Like a split, a spin-off scales the split-adjusted ``close`` of every
+    earlier session; ``adjustment_factor`` carries dividends only, so it is
+    unchanged and ``close / adjustment_factor`` stays free of a jump. Dividends
+    before ``ex_date`` must be scaled by the same ``factor`` (per-share cash on
+    the new level) for the dividend-step certification to hold.
+    """
+    out = frame.copy()
+    before = out.index < ex_date
+    out.loc[before, "close"] = out.loc[before, "close"] * factor
+    return out
+
+
 # ── Merging an incoming generation into the served one ──
 
 

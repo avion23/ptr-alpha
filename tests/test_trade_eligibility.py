@@ -332,3 +332,38 @@ def test_real_estate_in_the_name_does_not_reject_a_listed_ticker():
     prepared = prepare_trades(rows, keep_excluded=True)
     assert prepared["_exclusion_reason"].isna().tolist() == [True, False]
     assert prepared["_exclusion_reason"].iloc[1] == "no_ticker"
+
+
+def test_st_listed_mlps_are_admitted_while_untagged_limited_partnerships_stay_excluded():
+    rows = _transactions(
+        ("ARLP Buyer", "MMP Buyer", "BEP Buyer", "DMLP Buyer", "Private LP"),
+        disclosure_dates=["2024-05-10"] * 5,
+    )
+    rows["ticker"] = ["ARLP", "MMP", "BEP", "DMLP", "PRIV"]
+    rows["asset_description"] = [
+        "Alliance Resource Partners, L.P. - Common Units Representing Limited Partnership Interests (ARLP) [ST]",
+        "Magellan Midstream Partners L.P. Limited Partnership (MMP) [ST]",
+        "Brookfield Renewable Partners L.P. Limited Partnership Units (BEP) [ST]",
+        "Dorchester Minerals, L.P. - Common Units Representing Limited Partnership Interests (DMLP) [ST]",
+        "Strategic Value FRIA Investors LP Limited Partnership Interest",
+    ]
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].isna().tolist() == [True, True, True, True, False]
+    assert prepared["_exclusion_reason"].iloc[4] == "unsupported_asset"
+
+
+def test_del_admits_deltic_timber_and_quarantines_delaware_suffix():
+    rows = _transactions(("Deltic", "Williams", "AOSmith"))
+    rows["ticker"] = ["DEL", "DEL", "DEL"]
+    rows["asset_description"] = [
+        "Deltic Timber Corporation (DEL)",
+        "WILLIAMS COS INC (DEL) UNSOLICITED",
+        "A.O. SMITH CORP (DEL) CMN",
+    ]
+    prepared = prepare_trades(rows, keep_excluded=True)
+    assert prepared["_exclusion_reason"].isna().tolist() == [True, False, False]
+    assert prepared["_exclusion_reason"].iloc[1:].tolist() == [
+        "ambiguous_parser_token",
+        "ambiguous_parser_token",
+    ]
+    assert prepared["_resolved_symbol"].iloc[0] == "DEL"

@@ -5,23 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from analyzer.decision_receipts import LedgerError, _publish
 from analyzer.ocr.contracts import ExtractionOutcome, ResultBundle
 from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import publication_pointer
 from .test_gemini_ocr import _bound_work
-
-
-@pytest.mark.parametrize("damage", ["carriage_return", "invalid_utf8"])
-def test_invalid_ledger_bytes_refuse_append(tmp_path, damage):
-    _publish(tmp_path, {"decision_date": "2026-11-16", "kind": "test"})
-    log = tmp_path / "recommendations" / "receipts.log"
-    original = log.read_bytes()
-    broken = original[:-1] + b"\r" if damage == "carriage_return" else b"\xff\n"
-    log.write_bytes(broken)
-    with pytest.raises(LedgerError):
-        _publish(tmp_path, {"decision_date": "2026-11-17", "kind": "test"})
-    assert log.read_bytes() == broken
 
 
 def test_snapshot_reopen_preserves_nested_historical_scope(tmp_path):

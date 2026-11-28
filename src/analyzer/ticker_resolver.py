@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -42,6 +43,7 @@ class TickerResolver:
     """Maps raw congressional disclosure tickers to yfinance-compatible price symbols."""
 
     # Effective dates are ticker-change dates, not announcement/name-change dates.
+    # True renames only: no acquired security inherits its acquirer's symbol.
     RENAME_MAP: dict[str, tuple[str, str]] = {
         "FB": ("META", "2022-06-09"),
         "SQ": ("XYZ", "2025-01-21"),
@@ -52,6 +54,16 @@ class TickerResolver:
         # Verified 2026-10-16: BK 404s on quoteSummary/history; BNY trades
         # on NYQ as "The Bank of New York Mellon Corp".
         "BK": ("BNY", "2026-04-10"),
+        # Elevance Health ticker change effective 2022-06-28.
+        "ANTM": ("ELV", "2022-06-28"),
+        # Same CUSIP; Marsh McLennan ticker change effective 2026-01-14.
+        "MMC": ("MRSH", "2026-01-14"),
+        # https://www.sec.gov/Archives/edgar/data/1140536/000119312522004045/d267396d8k.htm
+        "WLTW": ("WTW", "2022-01-10"),
+        # https://www.cnh.com/media/press_releases/2024/may/CNH-is-changing-its-NYSE-ticker-symbol-to-CNH-on-May-20
+        "CNHI": ("CNH", "2024-05-20"),
+        # https://www.cencora.com/newsroom/amerisourcebergen-becomes-cencora
+        "ABC": ("COR", "2023-08-30"),
     }
 
     ACQUISITION_MAP: dict[str, tuple[str, str]] = {
@@ -86,36 +98,68 @@ class TickerResolver:
         "ROBL": "RBLX",  # Verified Roblox Corporation parser artifact.
         "WARN": "WBD",  # Verified Warner Bros. Discovery parser artifact.
     }
-    # Parser artifacts that are not asset identities: owner codes, company-name
-    # prefixes and tokens observed for several different assets.
+    # Pure parser artifacts that are never real listed equity tickers.
     AMBIGUOUS_PARSER_TOKENS: frozenset[str] = frozenset(
         {
-            "SP",  # Owner code and company-name prefix; not an asset identity.
             "ALLI",  # Observed for both private Alliant Holdings and public ARLP.
             "MATT",  # Observed for a Matthews International mutual fund.
             "THE",
-            "NEW",
             "MARY",
             "NORT",
             "CITI",
             "SOUT",
-            "AMER",
             "BANK",
-            "DEL",
             "MICH",
             "BERK",
             "WISC",
-            "EAST",
-            "FUND",
             "KING",
-            "LAKE",
-            "PORT",
             "TIPS",
         }
     )
+    # Real listed securities whose symbols also occur as parser/OCR artifacts
+    # (e.g., "(DEL)" Delaware state-of-incorporation suffix, bare "SP" owner
+    # code, "FILING STATUS: New"). Quarantined only when asset_description
+    # indicates a parser artifact rather than the listed security.
+    CONTEXTUAL_PARSER_TOKENS: frozenset[str] = frozenset(
+        {"DEL", "SP", "EAST", "FUND", "AMER", "LAKE", "NEW", "PORT"}
+    )
+    _DELAWARE_CORP_RE = re.compile(
+        r"\b(?:INC|CORP|CORPORATION|COS?|LTD|HOLDINGS?)\.?\s*\(DEL\)|\bDELAWARE\b",
+        re.IGNORECASE,
+    )
+    _DELTIC_RE = re.compile(r"\bDELTIC\b", re.IGNORECASE)
+    _FILING_STATUS_NEW_RE = re.compile(
+        r"\b(?:FILING\s+STATUS|F\s*S)\s*:\s*NEW\b", re.IGNORECASE
+    )
+    _SP_OWNER_CODE_RE = re.compile(r"\bOWNER\s*:\s*SP\b|^SP\s*[-:]", re.IGNORECASE)
+
+    @classmethod
+    def _is_contextual_parser_artifact(
+        cls, symbol: str, asset_description: str | None
+    ) -> bool:
+        if not asset_description or not isinstance(asset_description, str):
+            return False
+        desc = asset_description.strip()
+        if not desc:
+            return False
+        if desc.upper() == symbol:
+            return True
+        if symbol == "DEL":
+            if cls._DELTIC_RE.search(desc):
+                return False
+            if cls._DELAWARE_CORP_RE.search(desc):
+                return True
+        if symbol == "NEW" and cls._FILING_STATUS_NEW_RE.search(desc):
+            return True
+        if symbol == "SP" and cls._SP_OWNER_CODE_RE.search(desc):
+            return True
+        return False
 
     def resolve(
-        self, raw_ticker: str, trade_date: date | None = None
+        self,
+        raw_ticker: str,
+        trade_date: date | None = None,
+        asset_description: str | None = None,
     ) -> TickerResolution:
         """Resolve a raw ticker to a yfinance symbol.
 
@@ -138,7 +182,10 @@ class TickerResolver:
 
         trade_date = _normalize_trade_date(trade_date)
         normalized = raw_ticker.strip().upper()
-        if normalized in self.AMBIGUOUS_PARSER_TOKENS:
+        if normalized in self.AMBIGUOUS_PARSER_TOKENS or (
+            normalized in self.CONTEXTUAL_PARSER_TOKENS
+            and self._is_contextual_parser_artifact(normalized, asset_description)
+        ):
             return TickerResolution(
                 raw_ticker=raw_ticker,
                 price_symbol=normalized,

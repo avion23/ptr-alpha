@@ -1,11 +1,22 @@
 from multiprocessing import cpu_count
+from pathlib import Path
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict, TomlConfigSettingsSource
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _default_toml_file() -> Path | None:
+    """Return config.toml from CWD or the repo root if present, else None."""
+    for candidate in (Path("config.toml"), _REPO_ROOT / "config.toml"):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 class DataSettings(BaseSettings):
     data_dir: str = "data"
-    cache_enabled: bool = True
     parallel_workers: int = 0
 
     def get_workers(self):
@@ -23,25 +34,16 @@ class SourceSettings(BaseSettings):
     )
 
 
-class AnalysisSettings(BaseSettings):
-    default_year: int = 2025
-    default_horizons: list[int] = Field(default_factory=lambda: [90])
-    default_threshold: float = 5.0
-
-
 class Settings(BaseSettings):
     """Precedence: init > env (DATA__*) > config.toml > secrets.
 
     Env must outrank toml so explicit DATA__* overrides are honored.
     """
 
-    model_config = SettingsConfigDict(
-        toml_file="config.toml", env_nested_delimiter="__", extra="ignore"
-    )
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
 
     data: DataSettings = Field(default_factory=DataSettings)
     sources: SourceSettings = Field(default_factory=SourceSettings)
-    analysis: AnalysisSettings = Field(default_factory=AnalysisSettings)
 
     @classmethod
     def settings_customise_sources(
@@ -53,9 +55,9 @@ class Settings(BaseSettings):
         file_secret_settings,
     ):
         # Standard pydantic order: env above file so DATA__* beats config.toml.
-        return (
-            init_settings,
-            env_settings,
-            TomlConfigSettingsSource(settings_cls),
-            file_secret_settings,
-        )
+        toml_file = _default_toml_file()
+        sources = [init_settings, env_settings]
+        if toml_file is not None:
+            sources.append(TomlConfigSettingsSource(settings_cls, toml_file=toml_file))
+        sources.append(file_secret_settings)
+        return tuple(sources)

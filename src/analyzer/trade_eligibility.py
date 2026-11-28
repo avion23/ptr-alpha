@@ -77,7 +77,7 @@ def purchase_below_ptr_floor_reason(source, transaction_type, amount_midpoint):
 _LEGACY_UNSUPPORTED_ASSET_RE = re.compile(
     r"\b(?:mutual fund|index fund|exchange-traded fund|money market|treasury|"
     r"government securit|corporate bond|municipal bond|cryptocurrency|"
-    r"private equity|limited partnership|stock\s*option|option\s*type)\b",
+    r"private equity|stock\s*option|option\s*type)\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_ASSET_RE = re.compile(
@@ -284,10 +284,22 @@ def prepare_trades(
                     disclosure_day if ticker in listing_start else transaction_day
                 )
                 reference_date = _transaction_date(reference_value)
-                resolution_key = (ticker, reference_date)
+                contextual = ticker in _TICKER_RESOLVER.CONTEXTUAL_PARSER_TOKENS
+                description = (
+                    _joined_option_text(
+                        raw_asset_class, asset_description, raw_asset_description
+                    )
+                    if contextual
+                    else None
+                )
+                resolution_key = (
+                    (ticker, reference_date, description)
+                    if contextual
+                    else (ticker, reference_date)
+                )
                 resolved = resolve_cache.get(resolution_key, _CACHE_MISS)
                 if resolved is _CACHE_MISS:
-                    resolved = _ticker_resolution(ticker, reference_date)
+                    resolved = _ticker_resolution(ticker, reference_date, description)
                     resolve_cache[resolution_key] = resolved
                 resolved_symbols.append(resolved[0])
                 exclusion_reasons.append(resolved[1])
@@ -331,7 +343,9 @@ def prepare_trades(
 
 
 
-def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
+def _ticker_resolution(
+    value, trade_date=None, asset_description=None
+) -> tuple[str | None, str | None]:
     """(price symbol, None) or (None, why the ticker cannot be used)."""
     normalized = _normalize_ticker_text(value)
     if normalized is None:
@@ -340,7 +354,9 @@ def _ticker_resolution(value, trade_date=None) -> tuple[str | None, str | None]:
         return None, "malformed_ticker"
     if normalized in _NON_EQUITY_TICKERS:
         return None, "non_equity_ticker"
-    resolution = _TICKER_RESOLVER.resolve(normalized, trade_date)
+    resolution = _TICKER_RESOLVER.resolve(
+        normalized, trade_date, asset_description=asset_description
+    )
     if resolution.status == "quarantined":
         return None, "ambiguous_parser_token"
     if resolution.status in _REJECTED_TICKER_STATUSES or resolution.status in {
@@ -534,11 +550,8 @@ def classify_option(
     if (
         structured == OptionClass.CALL
         or instrument.startswith("call")
-        or instrument == "option"
-        or bool(_OPTION_BRACKET_RE.search(description))
         or "C" in occ_types
         or call_word
-        or (bool(_OTHER_BRACKET_RE.search(description)) and option_word)
     ):
         return OptionClass.CALL
     return OptionClass.UNCLASSIFIABLE

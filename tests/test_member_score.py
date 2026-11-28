@@ -479,6 +479,81 @@ def test_cli_recommend_prints_a_list_even_without_a_score(monkeypatch, tmp_path)
     assert result.exit_code == 0, result.output
     assert "WARNING: no member score" in result.output
     assert "T0_0" in result.output and "below_entry" in result.output
+    assert "expected_excess" in result.output
+
+
+def test_cli_recommend_prints_expected_excess_next_to_edge(monkeypatch, tmp_path):
+    episodes, _ = simulate(n_persons=30, seed=8)
+    result = _cli(monkeypatch, tmp_path, episodes, ["recommend", "--as-of", "2018-12-20", "--top", "5"])
+    assert result.exit_code == 0, result.output
+    header = next(line for line in result.output.splitlines() if "ticker" in line and "expected_excess" in line)
+    cols = header.split()
+    assert cols[cols.index("edge") + 1] == "expected_excess"
+    assert "expected_excess: mu + edge" in result.output
+
+
+def test_walk_forward_unifies_sales_put_clipping_and_per_member_outcome_dedup():
+    episodes, _ = simulate(n_persons=40, tau=4.0, seed=17, months=MONTHS[:14])
+    eval_month = MONTHS[13]
+    tx = eval_month + pd.Timedelta(days=9)
+    # Two scored members: pick a positive-edge member and another member from fitted history.
+    units, hyper = fit_model(episodes, eval_month)
+    table = member_posteriors(units, hyper).sort_values("posterior_mean", ascending=False)
+    top_a, top_b = table.index[0], table.index[1]
+    low, high = hyper["winsor_low"], hyper["winsor_high"]
+    # Replace eval_month purchases with controlled rows testing:
+    # 1) repeated buys by top_a on DUP (3 buys vs 1 buy by top_b) -> equal weight per member
+    # 2) put purchase on PUTX with extreme underlying return (+500 -> q1 = -500) -> clipped to +high, not -low
+    # 3) sale by top_b on DUP -> reduces DUP's edge just like recommend's stock_signal
+    history = episodes.loc[episodes["transaction_date"].dt.to_period("M") < eval_month.to_period("M")]
+    test_buys = _episodes(
+        [
+            (top_a, "DUP", tx, 10.0),
+            (top_a, "DUP", tx + pd.Timedelta(days=1), 10.0),
+            (top_a, "DUP", tx + pd.Timedelta(days=2), 10.0),
+            (top_b, "DUP", tx, 30.0),
+            (top_a, "PUTX", tx, -500.0),
+            (top_b, "LONGX", tx, 500.0),
+        ]
+    )
+    test_buys.loc[test_buys["ticker"] == "PUTX", ["side", "option"]] = [-1, True]
+    combined = pd.concat([history, test_buys], ignore_index=True)
+
+    sales = pd.DataFrame(
+        {
+            "person_id": [top_b],
+            "ticker": ["DUP"],
+            "transaction_date": [tx],
+            "disclosure_date": [tx + pd.Timedelta(days=10)],
+            "side": [1],
+            "option": [False],
+            "scanned": [False],
+        }
+    )
+    without_sales = walk_forward(combined)["stocks"]
+    with_sales = walk_forward(combined, sales=sales)["stocks"]
+    m_no = without_sales.loc[without_sales["month"] == eval_month.to_period("M")].set_index("ticker")
+    m_yes = with_sales.loc[with_sales["month"] == eval_month.to_period("M")].set_index("ticker")
+
+    # Deduplicated per (person_id, ticker): mean(10, 30) == 20, NOT (10+10+10+30)/4 == 15.
+    assert m_no.loc["DUP", "y"] == pytest.approx(20.0)
+    # Underlying excess return of +500 clips identically to +high for both put and long.
+    assert m_no.loc["PUTX", "y"] == pytest.approx(high)
+    assert m_no.loc["LONGX", "y"] == pytest.approx(high)
+    assert low != -high  # confirms asymmetric limits actually existed in test
+    # Above-average seller reduces edge by max(m_b - mu, 0).
+    expected_drop = max(table.loc[top_b, "posterior_mean"] - hyper["mu"], 0.0)
+    assert expected_drop > 0
+    assert m_yes.loc["DUP", "x"] == pytest.approx(m_no.loc["DUP", "x"] - expected_drop)
+
+
+def test_load_priced_episodes_defaults_to_sector_benchmark():
+    import inspect
+    from analyzer.excess_return import Benchmark
+    from analyzer.member_score_data import load_priced_episodes
+
+    default = inspect.signature(load_priced_episodes).parameters["benchmark"].default
+    assert default is Benchmark.SECTOR
 
 
 def test_cli_recommend_sources_option_is_printed_and_selects_episodes(monkeypatch, tmp_path):
@@ -509,16 +584,21 @@ def test_purchase_preparation_reports_why_a_row_is_unusable():
             "source": "house_pdf",
             "transaction_date": day,
             "disclosure_date": day + pd.Timedelta(days=10),
-            "member": ["Robert Smith", "Robert Smith", "Robert Smith", "Robert Smith", None],
-            "ticker": ["AAPL", "BOND", None, "AAPL", "AAPL"],
-            "instrument_type": [None, None, None, "Option", None],
+            "member": ["Robert Smith"] * 5 + [None],
+            "ticker": ["AAPL", "BOND", None, "AAPL", "AAPL", "AAPL"],
+            "instrument_type": [None, None, None, "Call", "Option", None],
             "amount_midpoint": 50000.0,
         }
     )
     kept = prepare_trades(rows, keep_excluded=True)
     reasons = kept["_exclusion_reason"]
-    assert reasons.isna().tolist() == [True, False, False, True, False]
-    assert reasons.dropna().tolist() == ["non_equity_ticker", "no_ticker", "blank_member"]
+    assert reasons.isna().tolist() == [True, False, False, True, False, False]
+    assert reasons.dropna().tolist() == [
+        "non_equity_ticker",
+        "no_ticker",
+        "option_unclassifiable",
+        "blank_member",
+    ]
     assert len(prepare_trades(rows)) == 2
 
 
@@ -548,16 +628,22 @@ def test_calls_are_long_purchased_puts_are_short_and_sold_puts_and_exercises_are
         }
     )
     kept = prepare_trades(rows, keep_excluded=True)
-    assert kept["_exclusion_reason"].iloc[:5].isna().all()
+    assert kept["_exclusion_reason"].iloc[0] == "option_unclassifiable"
+    assert kept["_exclusion_reason"].iloc[1:5].isna().all()
     assert kept["_exclusion_reason"].iloc[5] == "option_exercise"
-    assert kept["_is_option"].tolist() == [True, True, True, True, False, False]
+    assert kept["_is_option"].tolist() == [False, True, True, True, False, False]
     assert kept["_direction"].tolist() == [1, 1, -1, -1, 1, 1]
     assert kept["_option_class"].tolist()[2] == "put"
     sold = prepare_trades(
         rows.assign(transaction_type="Sale"), keep_excluded=True, transaction_type=TransactionType.SALE
     )
-    assert sold["_exclusion_reason"].isna().tolist() == [True, True, False, False, True, False]
-    assert sold["_exclusion_reason"].dropna().tolist() == ["put_sale", "put_sale", "option_exercise"]
+    assert sold["_exclusion_reason"].isna().tolist() == [False, True, False, False, True, False]
+    assert sold["_exclusion_reason"].dropna().tolist() == [
+        "option_unclassifiable",
+        "put_sale",
+        "put_sale",
+        "option_exercise",
+    ]
 
 
 def test_episodes_keep_a_put_apart_from_stock_bought_the_same_day_and_flip_its_return():

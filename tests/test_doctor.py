@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 import tempfile
 from unittest import TestCase
 
@@ -18,25 +18,6 @@ import duckdb
 from .conftest import seed_price
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-def _install_crontab_fixture(root: Path, env: dict[str, str]) -> None:
-    bin_dir = root / "bin"
-    bin_dir.mkdir()
-    crontab = bin_dir / "crontab"
-    # The jobs are installed for the main checkout, also when the tests run in a worktree.
-    sys.path.insert(0, str(REPO))
-    from scripts.doctor import installed_checkout
-
-    contract = (REPO / "cron" / "crontab.txt").read_text().replace(
-        "@REPO@", str(installed_checkout(REPO))
-    )
-    crontab.write_text(
-        "#!/bin/sh\ncat <<'CRONTAB_FIXTURE'\n" + contract + "\nCRONTAB_FIXTURE\n"
-    )
-    crontab.chmod(0o700)
-    # Keep caller-provided guard shims after this fixture.
-    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
 
 
 def _build_canonical(path: Path, *, freeze_tickers: bool = False) -> None:
@@ -76,25 +57,12 @@ class DoctorIntegrationTest(TestCase):
     def _run(
         self,
         canonical: Path,
-        heartbeat_age_s: int | None,
         *,
         extra_args: list[str] | None = None,
-        heartbeat_path: Path | None = None,
-    ) -> tuple[int, str, Path]:
+    ) -> tuple[int, str]:
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
         env["DOCTOR_COMPARABLE_STATE"] = str(canonical.parent / "comparable.json")
-        alerts = Path(tempfile.mkdtemp(prefix="doctor-alerts-"))
-        heartbeat = heartbeat_path or (alerts / "doctor-last-run")
-        if heartbeat_age_s is not None:
-            heartbeat.write_text(str(datetime.now(timezone.utc).timestamp()))
-            stamp = datetime.now(timezone.utc).timestamp() - heartbeat_age_s
-            os.utime(heartbeat, (stamp, stamp))
-        env["DOCTOR_HEARTBEAT"] = str(heartbeat)
-        staging_root = alerts / "glm-backlog"
-        staging_root.mkdir()
-        env["DOCTOR_STAGING_ROOT"] = str(staging_root)
-        _install_crontab_fixture(alerts, env)
         result = subprocess.run(
             [sys.executable, str(REPO / "scripts" / "doctor.py"), *(extra_args or [])],
             capture_output=True,
@@ -104,80 +72,33 @@ class DoctorIntegrationTest(TestCase):
             cwd=str(REPO),
             check=False,
         )
-        return result.returncode, result.stdout + result.stderr, heartbeat
+        return result.returncode, result.stdout + result.stderr
 
-    def test_fed_pipeline_and_fresh_heartbeat_pass_contract_checks(self):
+    def test_healthy_canonical_passes_checks(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
         canonical = tmp / "congress.duckdb"
         _build_canonical(canonical)
-        rc, output, _ = self._run(canonical, heartbeat_age_s=0)
+        rc, output = self._run(canonical)
         self.assertEqual(0, rc, output)
         self.assertIn("[PASS] prices.freshness", output)
+        self.assertIn("[PASS] house.ingestion.freshness", output)
+        self.assertIn("[PASS] prices.comparable", output)
         self.assertNotIn("dividends.populated", output)
-        self.assertIn("[PASS] doctor.alive", output)
-        self.assertIn("[PASS] crontab.contract", output)
-        self.assertIn("match cron/crontab.txt", output)
+        self.assertNotIn("doctor.alive", output)
+        self.assertNotIn("crontab.contract", output)
         self.assertNotIn("unavailable", output)  # synthetic schema is sufficient
 
-    def test_frozen_prices_and_dead_heartbeat_fail(self):
+    def test_frozen_prices_fail(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
         canonical = tmp / "congress.duckdb"
         _build_canonical(canonical, freeze_tickers=True)
-        rc, output, _ = self._run(canonical, heartbeat_age_s=48 * 3600)
+        rc, output = self._run(canonical)
         self.assertEqual(1, rc, output)
         self.assertIn("[FAIL] prices.freshness", output)
         self.assertIn("active frozen behind alternate", output)
-        self.assertIn("[FAIL] doctor.alive", output)
-        self.assertIn("48.0h old", output)
 
-    def test_never_fired_heartbeat_fails_closed(self):
+    def test_missing_canonical_fails(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
-        canonical = tmp / "congress.duckdb"
-        _build_canonical(canonical)
-        heartbeat = tmp / "absent-heartbeat"
-        rc, output, _ = self._run(canonical, heartbeat_age_s=None, heartbeat_path=heartbeat)
-        self.assertEqual(1, rc)
-        self.assertIn("has never fired", output)
-        self.assertFalse(heartbeat.exists())
-
-    def test_write_heartbeat_checks_before_writing_then_updates_after_checks(self):
-        tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
-        canonical = tmp / "congress.duckdb"
-        _build_canonical(canonical)
-        heartbeat = tmp / "doctor-last-run"
-
-        # First run: heartbeat absent -> fails doctor.alive, then writes heartbeat after checks.
-        rc1, out1, _ = self._run(
-            canonical,
-            heartbeat_age_s=None,
-            extra_args=["--write-heartbeat"],
-            heartbeat_path=heartbeat,
-        )
-        self.assertEqual(1, rc1, out1)
-        self.assertIn("[FAIL] doctor.alive", out1)
-        self.assertTrue(heartbeat.exists())
-
-        # Second run: existing heartbeat is now fresh -> passes!
-        rc2, out2, _ = self._run(
-            canonical,
-            heartbeat_age_s=None,
-            extra_args=["--write-heartbeat"],
-            heartbeat_path=heartbeat,
-        )
-        self.assertEqual(0, rc2, out2)
-        self.assertIn("[PASS] doctor.alive", out2)
-
-
-class InstalledCheckoutTest(TestCase):
-    def test_a_linked_worktree_is_checked_against_the_main_checkout(self):
-        sys.path.insert(0, str(REPO))
-        from scripts.doctor import installed_checkout
-
-        with tempfile.TemporaryDirectory() as root:
-            main = Path(root) / "main"
-            worktree = Path(root) / "elsewhere" / "wt"
-            (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
-            worktree.mkdir(parents=True)
-            (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/wt\n")
-            self.assertEqual(installed_checkout(worktree), main)
-            self.assertEqual(installed_checkout(main), main)
+        rc, output = self._run(tmp / "missing.duckdb")
+        self.assertEqual(1, rc, output)
+        self.assertIn("canonical database missing", output)

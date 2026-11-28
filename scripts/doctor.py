@@ -1,10 +1,12 @@
 """Fail-loud freshness doctor for the canonical database and cron artifacts.
 
 Exits nonzero when the pipeline has silently stopped feeding canonical:
-stale prices, empty dividends, stale House ingestion, a drop in comparable
+stale or frozen served prices, stale House ingestion, a drop in comparable
 price generations, a dead daily-doctor heartbeat, or a live crontab that
 drifted from the tracked contract (cron/crontab.txt). Read-only on the
-database; its only write is the comparable-count baseline file.
+database; writes the comparable-count baseline file on passing comparable
+checks, and writes the heartbeat file after checks run when invoked with
+``--write-heartbeat``.
 
 End-product freshness lives in src/analyzer/freshness.py so the operator's
 ``health`` command and this cron share one implementation. Missing evidence is
@@ -13,6 +15,7 @@ reported UNKNOWN (counts as a failure), never green.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -177,7 +180,20 @@ def _crontab_contract() -> FreshnessCheck:
     )
 
 
-def main() -> int:
+def _write_heartbeat(path: Path | None = None) -> None:
+    target = path or HEARTBEAT
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{int(time.time())}\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fail-loud freshness doctor")
+    parser.add_argument(
+        "--write-heartbeat",
+        action="store_true",
+        help="update the heartbeat file after checks run",
+    )
+    args = parser.parse_args(argv if argv is not None else [])
     try:
         read_path = resolve_read_path(CANONICAL)
     except OwnershipError as exc:
@@ -201,8 +217,10 @@ def main() -> int:
         print(f"  [{row.mark}] {row.name}: {row.detail}")
         failed += not row.ok
     print(f"doctor: {'ALL PASS' if not failed else f'{failed} CHECK(S) FAILED'}")
+    if args.write_heartbeat:
+        _write_heartbeat()
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

@@ -2,8 +2,9 @@
 """Remove price rows nothing reads, then publish one snapshot.
 
 1. Drops the retired ``prices`` table (the generation tables are the price store).
-2. Deletes the stored values of generations that only repeat their ticker's
-   served generation row for row; served and alternate generations are kept.
+2. Deletes every ``(ticker, generation)`` in ``price_generation_values`` and
+   ``price_generations`` not referenced as ``served_generation`` or
+   ``alternate_generation`` in ``price_generation_state``.
 
 Run explicitly while no other writer is active; never from cron or on database
 open. Idempotent: a second run removes nothing and publishes nothing.
@@ -23,10 +24,7 @@ if __name__ == "__main__":
             sys.path.insert(0, _entry)
 
 from analyzer.persistence.database import Database
-from analyzer.persistence.price_repository import (
-    drop_legacy_prices_table,
-    drop_price_generations_repeating_served,
-)
+from analyzer.persistence.price_repository import drop_legacy_prices_table
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,10 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     db = Database(args.database, read_only=False)
     try:
         legacy_rows = drop_legacy_prices_table(db.conn)
-        generations, value_rows = drop_price_generations_repeating_served(db.conn)
+        generations, value_rows = db.prices.prune_unserved_price_generations()
         print(f"legacy prices table: {'absent' if legacy_rows is None else f'dropped ({legacy_rows} rows)'}")
-        print(f"generations repeating the served one: {generations} removed ({value_rows} value rows)")
-        if legacy_rows is None and not generations:
+        print(f"unserved price generations: {generations} removed ({value_rows} value rows)")
+        if legacy_rows is None and not generations and not value_rows:
             return 0
         db.conn.execute("CHECKPOINT")
         if not args.no_publish:

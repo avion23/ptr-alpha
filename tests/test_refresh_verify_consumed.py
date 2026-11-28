@@ -63,3 +63,19 @@ class VerifyConsumptionTest(TestCase):
             )
             owner.publish_snapshot()
         self.assertEqual(1, unmerged_keys(self.temp_db, self.canonical_db, ["AAPL"]))
+
+    def test_rejected_alternate_does_not_count_as_served(self):
+        with Database(self.canonical_db) as owner:
+            # Canonical served generation has only 2026-10-14..2026-10-15 at divergent shape.
+            days = pd.DatetimeIndex(["2026-10-13", "2026-10-14"])
+            put_prices(owner, pd.DataFrame({"AAPL": [10.0, 20.0]}, index=days))
+            owner.publish_snapshot()
+        # Refreshed temp_db has 2026-10-14..2026-10-15 (diverges >2% vs canonical's served).
+        with Database(self.temp_db) as tmp_db:
+            days = pd.DatetimeIndex(["2026-10-13", "2026-10-14", "2026-10-15"])
+            put_prices(tmp_db, pd.DataFrame({"AAPL": [10.0, 10.5, 11.0]}, index=days))
+
+        stats = merge_price_database(self.temp_db, self.canonical_db, ["AAPL"])
+        self.assertEqual(1, stats["price_conflict_tickers"])
+        # 2026-10-15 is in alternate_generation only, NOT served_generation.
+        self.assertEqual(1, unmerged_keys(self.temp_db, self.canonical_db, ["AAPL"]))

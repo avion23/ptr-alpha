@@ -118,14 +118,14 @@ class MonitoringChecksContractTest(TestCase):
         )
         names = [c.name for c in monitoring_checks(con, today=TODAY)]
         self.assertEqual(
-            ["prices.freshness", "dividends.populated", "house.ingestion.freshness"],
+            ["prices.freshness", "house.ingestion.freshness"],
             names,
         )
 
     def test_end_to_end_surface_is_unchanged(self):
         con = duckdb.connect(":memory:")
         self.assertEqual(
-            2, len(end_to_end_checks(con, TODAY)),
+            1, len(end_to_end_checks(con, TODAY)),
             "the end-to-end contract must not grow silently",
         )
 

@@ -311,11 +311,14 @@ class PriceRepository:
                 else WindowUnavailableReason.GENERATION_METADATA_UNAVAILABLE,
                 "missing required tables: " + ", ".join(sorted(missing_tables)),
             )
+        state_columns: set[str] = set()
         for table, required in required_columns.items():
             columns = {
                 row[1]
                 for row in self.conn.execute(f"PRAGMA table_info('{table}')").fetchall()
             }
+            if table == "price_generation_state":
+                state_columns = columns
             if not required.issubset(columns):
                 reason = (
                     WindowUnavailableReason.CORPORATE_ACTIONS_UNAVAILABLE
@@ -334,32 +337,15 @@ class PriceRepository:
                 for symbol in symbols
             }
         )
-        price_rows = self.conn.execute(
-            "SELECT v.ticker, v.generation, v.date, v.close, "
-            "v.adjustment_factor, v.basis AS value_basis, "
-            "g.basis AS generation_basis, g.created_at "
-            "FROM price_generation_values v "
-            "JOIN price_generations g ON g.ticker=v.ticker "
-            "AND g.generation=v.generation "
-            "WHERE v.ticker IN (SELECT UNNEST(?)) "
-            "AND v.date BETWEEN ? AND ? "
-            "AND v.basis=? AND g.basis=? "
-            "ORDER BY v.ticker, v.generation, v.date",
-            [symbols_list, start, end, PRICE_BASIS, PRICE_BASIS],
-        ).fetchdf()
-        if price_rows.empty:
-            price_rows = empty_prices
-        else:
-            price_rows["date"] = pd.to_datetime(
-                price_rows["date"], errors="coerce"
-            ).dt.normalize()
-            for column in ("ticker", "generation", "value_basis", "generation_basis"):
-                price_rows[column] = price_rows[column].astype("category")
-
+        has_alternate = "alternate_generation" in state_columns
+        alt_select = "s.alternate_generation" if has_alternate else "CAST(NULL AS VARCHAR)"
         states_frame = self.conn.execute(
-            "SELECT ticker, served_generation, comparability "
-            "FROM price_generation_state "
-            "WHERE ticker IN (SELECT UNNEST(?)) ORDER BY ticker",
+            "SELECT s.ticker, s.served_generation, s.comparability, "
+            f"{alt_select} AS alternate_generation, "
+            "EXISTS (SELECT 1 FROM price_generations g "
+            "WHERE g.ticker=s.ticker AND g.generation=s.served_generation) AS served_stored "
+            "FROM price_generation_state s "
+            "WHERE s.ticker IN (SELECT UNNEST(?)) ORDER BY s.ticker",
             [symbols_list],
         ).fetchdf()
         states = MappingProxyType(
@@ -371,6 +357,76 @@ class PriceRepository:
                 for row in states_frame.itertuples(index=False)
             }
         )
+        state_tickers = [
+            str(row.ticker)
+            for row in states_frame.itertuples(index=False)
+            if bool(row.served_stored)
+        ]
+        state_ticker_set = set(state_tickers)
+        fallback_tickers = [
+            symbol for symbol in symbols_list if symbol not in state_ticker_set
+        ]
+
+        # Only scan active (served / alternate) generations when state names a
+        # stored served generation; never scan thousands of dead historical
+        # generations. Tickers without a stored served state fall back to their
+        # stored generations so window certification still works on partial fixtures.
+        frames_to_concat: list[pd.DataFrame] = []
+        if state_tickers:
+            gen_match = (
+                "(v.generation = s.served_generation OR v.generation = s.alternate_generation)"
+                if has_alternate
+                else "v.generation = s.served_generation"
+            )
+            served_rows = self.conn.execute(
+                "SELECT v.ticker, v.generation, v.date, v.close, "
+                "v.adjustment_factor, v.basis AS value_basis, "
+                "g.basis AS generation_basis, g.created_at "
+                "FROM price_generation_state s "
+                "JOIN price_generation_values v ON v.ticker=s.ticker "
+                f"AND {gen_match} "
+                "JOIN price_generations g ON g.ticker=v.ticker "
+                "AND g.generation=v.generation "
+                "WHERE s.ticker IN (SELECT UNNEST(?)) "
+                "AND v.date BETWEEN ? AND ? "
+                "AND v.basis=? AND g.basis=? "
+                "ORDER BY v.ticker, v.generation, v.date",
+                [state_tickers, start, end, PRICE_BASIS, PRICE_BASIS],
+            ).fetchdf()
+            if not served_rows.empty:
+                frames_to_concat.append(served_rows)
+        if fallback_tickers:
+            fallback_rows = self.conn.execute(
+                "SELECT v.ticker, v.generation, v.date, v.close, "
+                "v.adjustment_factor, v.basis AS value_basis, "
+                "g.basis AS generation_basis, g.created_at "
+                "FROM price_generation_values v "
+                "JOIN price_generations g ON g.ticker=v.ticker "
+                "AND g.generation=v.generation "
+                "WHERE v.ticker IN (SELECT UNNEST(?)) "
+                "AND v.date BETWEEN ? AND ? "
+                "AND v.basis=? AND g.basis=? "
+                "ORDER BY v.ticker, v.generation, v.date",
+                [fallback_tickers, start, end, PRICE_BASIS, PRICE_BASIS],
+            ).fetchdf()
+            if not fallback_rows.empty:
+                frames_to_concat.append(fallback_rows)
+
+        if not frames_to_concat:
+            price_rows = empty_prices
+        else:
+            price_rows = (
+                frames_to_concat[0]
+                if len(frames_to_concat) == 1
+                else pd.concat(frames_to_concat, ignore_index=True).sort_values(
+                    ["ticker", "generation", "date"], kind="mergesort", ignore_index=True
+                )
+            )
+            price_rows["date"] = pd.to_datetime(
+                price_rows["date"], errors="coerce"
+            ).dt.normalize()
+            for column in ("ticker", "generation", "value_basis", "generation_basis"):
+                price_rows[column] = price_rows[column].astype("category")
 
         dividends = self.conn.execute(
             "SELECT ticker, ex_date, cash_amount FROM dividends "
@@ -724,6 +780,84 @@ class PriceRepository:
             ).fetchone()[0]
             > 0
         )
+
+    def prune_unserved_price_generations(
+        self,
+        tickers: list[str] | None = None,
+        *,
+        _in_transaction: bool = False,
+    ) -> tuple[int, int]:
+        """Delete every ``(ticker, generation)`` not served or alternate in state.
+
+        Removes rows from both ``price_generation_values`` and
+        ``price_generations`` that are neither ``served_generation`` nor
+        ``alternate_generation`` in ``price_generation_state``. When
+        ``tickers`` is provided, only those tickers are pruned. Returns
+        ``(generations_removed, value_rows_removed)``; idempotent.
+        """
+        if not self.has_generation_store():
+            return (0, 0)
+        if tickers is not None and not tickers:
+            return (0, 0)
+        scope_sql = (
+            "AND all_gens.ticker IN (SELECT UNNEST(?)) "
+            if tickers is not None
+            else ""
+        )
+        params = [list(tickers)] if tickers is not None else []
+        if not _in_transaction:
+            self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                "CREATE OR REPLACE TEMP TABLE _unserved_price_generations AS "
+                "SELECT all_gens.ticker, all_gens.generation "
+                "FROM ("
+                "    SELECT ticker, generation FROM price_generations "
+                "    UNION "
+                "    SELECT DISTINCT ticker, generation FROM price_generation_values"
+                ") all_gens "
+                "WHERE NOT EXISTS ("
+                "    SELECT 1 FROM price_generation_state s "
+                "    WHERE s.ticker = all_gens.ticker "
+                "      AND ("
+                "          s.served_generation = all_gens.generation "
+                "          OR s.alternate_generation = all_gens.generation"
+                "      )"
+                ") "
+                f"{scope_sql}",
+                params,
+            )
+            generations_removed = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM _unserved_price_generations"
+                ).fetchone()[0]
+            )
+            value_rows_removed = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM price_generation_values v "
+                    "JOIN _unserved_price_generations u "
+                    "  ON u.ticker = v.ticker AND u.generation = v.generation"
+                ).fetchone()[0]
+            )
+            if generations_removed or value_rows_removed:
+                self.conn.execute(
+                    "DELETE FROM price_generation_values v "
+                    "USING _unserved_price_generations u "
+                    "WHERE v.ticker = u.ticker AND v.generation = u.generation"
+                )
+                self.conn.execute(
+                    "DELETE FROM price_generations g "
+                    "USING _unserved_price_generations u "
+                    "WHERE g.ticker = u.ticker AND g.generation = u.generation"
+                )
+            self.conn.execute("DROP TABLE _unserved_price_generations")
+            if not _in_transaction:
+                self.conn.execute("COMMIT")
+        except Exception:
+            if not _in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return (generations_removed, value_rows_removed)
 
 
 def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int | None:

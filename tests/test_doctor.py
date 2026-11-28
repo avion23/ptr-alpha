@@ -39,44 +39,64 @@ def _install_crontab_fixture(root: Path, env: dict[str, str]) -> None:
     env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
 
 
-def _build_canonical(path: Path, *, fresh_dividends: bool) -> None:
+def _build_canonical(path: Path, *, freeze_tickers: bool = False) -> None:
     con = duckdb.connect(str(path))
-    from analyzer.persistence.price_repository import previous_nyse_session
+    from analyzer.persistence.price_repository import PRICE_BASIS, previous_nyse_session
 
     fresh = previous_nyse_session(date.today() - timedelta(days=1)).date()
     seed_price(con, "AAPL", fresh)
+    if freeze_tickers:
+        stale = fresh - timedelta(days=45)
+        for ticker in ("OTIS", "LLY"):
+            seed_price(con, ticker, stale)
+            con.execute(
+                "INSERT INTO price_generations(ticker, generation, basis, value_hash) "
+                "VALUES (?, 'alt', ?, 'h')",
+                [ticker, PRICE_BASIS],
+            )
+            con.execute(
+                "INSERT INTO price_generation_values VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
+                [ticker, fresh, PRICE_BASIS],
+            )
+            con.execute(
+                "UPDATE price_generation_state SET alternate_generation = 'alt' WHERE ticker = ?",
+                [ticker],
+            )
     con.execute(
         "CREATE TABLE canonical_transactions (source VARCHAR, disclosure_date DATE)"
     )
     con.execute(
-        "INSERT INTO canonical_transactions VALUES ('form4', ?)",
-        [date.today() - timedelta(days=1)],
+        "INSERT INTO canonical_transactions VALUES ('house_pdf', ?)",
+        [fresh],
     )
-    con.execute(
-        "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
-    )
-    if fresh_dividends:
-        con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
     con.close()
 
 
 class DoctorIntegrationTest(TestCase):
-    def _run(self, canonical: Path, heartbeat_age_s: int) -> tuple[int, str]:
+    def _run(
+        self,
+        canonical: Path,
+        heartbeat_age_s: int | None,
+        *,
+        extra_args: list[str] | None = None,
+        heartbeat_path: Path | None = None,
+    ) -> tuple[int, str, Path]:
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
         env["DOCTOR_COMPARABLE_STATE"] = str(canonical.parent / "comparable.json")
         alerts = Path(tempfile.mkdtemp(prefix="doctor-alerts-"))
-        heartbeat = alerts / "doctor-last-run"
-        heartbeat.write_text(str(datetime.now(timezone.utc).timestamp()))
-        stamp = datetime.now(timezone.utc).timestamp() - heartbeat_age_s
-        os.utime(heartbeat, (stamp, stamp))
+        heartbeat = heartbeat_path or (alerts / "doctor-last-run")
+        if heartbeat_age_s is not None:
+            heartbeat.write_text(str(datetime.now(timezone.utc).timestamp()))
+            stamp = datetime.now(timezone.utc).timestamp() - heartbeat_age_s
+            os.utime(heartbeat, (stamp, stamp))
         env["DOCTOR_HEARTBEAT"] = str(heartbeat)
         staging_root = alerts / "glm-backlog"
         staging_root.mkdir()
         env["DOCTOR_STAGING_ROOT"] = str(staging_root)
         _install_crontab_fixture(alerts, env)
         result = subprocess.run(
-            [sys.executable, str(REPO / "scripts" / "doctor.py")],
+            [sys.executable, str(REPO / "scripts" / "doctor.py"), *(extra_args or [])],
             capture_output=True,
             text=True,
             timeout=120,
@@ -84,51 +104,68 @@ class DoctorIntegrationTest(TestCase):
             cwd=str(REPO),
             check=False,
         )
-        return result.returncode, result.stdout + result.stderr
+        return result.returncode, result.stdout + result.stderr, heartbeat
 
     def test_fed_pipeline_and_fresh_heartbeat_pass_contract_checks(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
         canonical = tmp / "congress.duckdb"
-        _build_canonical(canonical, fresh_dividends=True)
-        rc, output = self._run(canonical, heartbeat_age_s=0)
-        self.assertIn("[PASS] dividends.populated", output)
+        _build_canonical(canonical)
+        rc, output, _ = self._run(canonical, heartbeat_age_s=0)
+        self.assertEqual(0, rc, output)
+        self.assertIn("[PASS] prices.freshness", output)
+        self.assertNotIn("dividends.populated", output)
         self.assertIn("[PASS] doctor.alive", output)
         self.assertIn("[PASS] crontab.contract", output)
         self.assertIn("match cron/crontab.txt", output)
         self.assertNotIn("unavailable", output)  # synthetic schema is sufficient
 
-    def test_starved_dividends_and_dead_heartbeat_fail(self):
+    def test_frozen_prices_and_dead_heartbeat_fail(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
         canonical = tmp / "congress.duckdb"
-        _build_canonical(canonical, fresh_dividends=False)
-        rc, output = self._run(canonical, heartbeat_age_s=48 * 3600)
+        _build_canonical(canonical, freeze_tickers=True)
+        rc, output, _ = self._run(canonical, heartbeat_age_s=48 * 3600)
         self.assertEqual(1, rc, output)
-        self.assertIn("[FAIL] dividends.populated", output)
+        self.assertIn("[FAIL] prices.freshness", output)
+        self.assertIn("active frozen behind alternate", output)
         self.assertIn("[FAIL] doctor.alive", output)
         self.assertIn("48.0h old", output)
 
     def test_never_fired_heartbeat_fails_closed(self):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
         canonical = tmp / "congress.duckdb"
-        _build_canonical(canonical, fresh_dividends=True)
-        env = dict(os.environ)
-        env["DOCTOR_CANONICAL"] = str(canonical)
-        env["DOCTOR_HEARTBEAT"] = str(tmp / "absent-heartbeat")
-        staging_root = tmp / "glm-backlog"
-        staging_root.mkdir()
-        env["DOCTOR_STAGING_ROOT"] = str(staging_root)
-        _install_crontab_fixture(tmp, env)
-        result = subprocess.run(
-            [sys.executable, str(REPO / "scripts" / "doctor.py")],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=env,
-            cwd=str(REPO),
-            check=False,
+        _build_canonical(canonical)
+        heartbeat = tmp / "absent-heartbeat"
+        rc, output, _ = self._run(canonical, heartbeat_age_s=None, heartbeat_path=heartbeat)
+        self.assertEqual(1, rc)
+        self.assertIn("has never fired", output)
+        self.assertFalse(heartbeat.exists())
+
+    def test_write_heartbeat_checks_before_writing_then_updates_after_checks(self):
+        tmp = Path(tempfile.mkdtemp(prefix="doctor-canon-"))
+        canonical = tmp / "congress.duckdb"
+        _build_canonical(canonical)
+        heartbeat = tmp / "doctor-last-run"
+
+        # First run: heartbeat absent -> fails doctor.alive, then writes heartbeat after checks.
+        rc1, out1, _ = self._run(
+            canonical,
+            heartbeat_age_s=None,
+            extra_args=["--write-heartbeat"],
+            heartbeat_path=heartbeat,
         )
-        self.assertEqual(1, result.returncode)
-        self.assertIn("has never fired", result.stdout + result.stderr)
+        self.assertEqual(1, rc1, out1)
+        self.assertIn("[FAIL] doctor.alive", out1)
+        self.assertTrue(heartbeat.exists())
+
+        # Second run: existing heartbeat is now fresh -> passes!
+        rc2, out2, _ = self._run(
+            canonical,
+            heartbeat_age_s=None,
+            extra_args=["--write-heartbeat"],
+            heartbeat_path=heartbeat,
+        )
+        self.assertEqual(0, rc2, out2)
+        self.assertIn("[PASS] doctor.alive", out2)
 
 
 class InstalledCheckoutTest(TestCase):

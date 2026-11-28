@@ -61,7 +61,7 @@ def test_other_fetches_are_compared_after_scale_normalization_but_do_not_block()
     assert result["stats"]["max_normalized_fetch_error"] == 0.0
     assert result["disagreeing_generations"] == []
 
-    divergent = _certification_fetch([100.0, 101.0, 103.0])
+    divergent = _certification_fetch([100.0, 101.0, 105.0])
     result = certify_adjusted_price_generations(
         {"fetch-a": identical, "fetch-b": divergent}, no_dividends
     )
@@ -77,7 +77,7 @@ def test_other_fetches_are_compared_after_scale_normalization_but_do_not_block()
 def test_fetch_tolerance_accepts_provider_rerounding_not_larger_divergence():
     baseline = _certification_fetch([100.0, 101.0, 102.0])
     no_dividends = pd.DataFrame(columns=["ex_date", "cash_amount"])
-    for relative_error, agrees in ((5e-4, True), (2e-3, False)):
+    for relative_error, agrees in ((1e-2, True), (3e-2, False)):
         noisy = _certification_fetch([100.0, 101.0 * (1.0 + relative_error), 102.0])
         result = certify_adjusted_price_generations(
             {"fetch-a": baseline, "fetch-b": noisy}, no_dividends
@@ -400,7 +400,7 @@ def test_fetch_that_adds_no_session_changes_nothing():
 def test_divergent_fetch_is_stored_as_alternate_and_never_demotes_comparable():
     served = _served(_frame([100.0, 101.0, 102.0], factor=1.0))
 
-    merge = merge_generation("AAPL", served, "g2", _frame([50.0, 50.7, 51.0], factor=0.5))
+    merge = merge_generation("AAPL", served, "g2", _frame([50.0, 52.0, 51.0], factor=0.5))
 
     assert merge.action is MergeAction.REJECTED
     assert merge.added.empty
@@ -421,14 +421,24 @@ def test_history_without_adjustment_factor_evidence_is_not_merged_into():
     assert merge.state[2] is Comparability.COMPARABLE
 
 
-def test_unknown_served_generation_stays_unknown_when_a_fetch_conflicts():
+def test_unknown_served_generation_is_promoted_on_valid_adjusted_fetch():
     served = _served(_frame([100.0, 101.0, 102.0]), status=Comparability.UNKNOWN)
 
-    merge = merge_generation("AAPL", served, "g2", _frame([100.0, 101.0, 102.0, 103.0]))
+    merge = merge_generation("BNY", served, "g2", _frame([100.0, 101.0, 102.0, 103.0]))
 
-    assert merge.action is MergeAction.REJECTED
-    assert merge.state == ("AAPL", "served", Comparability.UNKNOWN, "g2", merge.reason)
-    assert "not comparable" in merge.reason
+    assert merge.action is MergeAction.PROMOTED
+    assert merge.state[:4] == ("BNY", "g2", Comparability.COMPARABLE, None)
+    assert merge.added.tolist() == [100.0, 101.0, 102.0, 103.0]
+
+
+def test_legacy_basis_served_generation_is_promoted_on_valid_adjusted_fetch():
+    served = _served(_frame([100.0, 101.0]), basis="yfinance-close-legacy")
+
+    merge = merge_generation("OTIS", served, "g2", _frame([50.0, 50.5, 51.0], factor=0.5))
+
+    assert merge.action is MergeAction.PROMOTED
+    assert merge.state[:4] == ("OTIS", "g2", Comparability.COMPARABLE, None)
+    assert merge.added.tolist() == [50.0, 50.5, 51.0]
 
 
 def test_fetch_path_persists_merges_and_a_read_only_source_writes_nothing(tmp_path):
@@ -512,3 +522,77 @@ def test_weekly_extension_stores_only_new_sessions_and_serves_identical_history(
         assert after[: len(before)] == before and len(after) == 4
         # one generation, each session stored once
         assert db.conn.execute("SELECT COUNT(*), COUNT(DISTINCT generation) FROM price_generation_values").fetchone() == (4, 1)
+
+
+def test_rejected_and_extended_merges_prune_previous_unserved_alternates(tmp_path):
+    dates = pd.date_range("2024-01-02", periods=4, freq="B")
+    base = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0]}, index=dates[:3])
+    factors = pd.DataFrame({"AAPL": 1.0}, index=dates)
+    with Database(tmp_path / "alternates.duckdb") as db:
+        _merge_fetched_generations(
+            db, base, factors, pd.DataFrame(index=pd.DatetimeIndex([])), persist=True
+        )
+        # First rejected fetch (>2% divergence) stores alt1 alongside served.
+        alt1 = pd.DataFrame({"AAPL": [100.0, 110.0, 102.0, 103.0]}, index=dates)
+        _merge_fetched_generations(db, alt1, factors, base, persist=True)
+        assert db.conn.execute(
+            "SELECT COUNT(DISTINCT generation) FROM price_generation_values WHERE ticker='AAPL'"
+        ).fetchone()[0] == 2
+        first_alt = _state(db, "AAPL")[2]
+        assert first_alt is not None
+
+        # Second rejected fetch replaces alt1 and deletes alt1 so dead alternates never pile up.
+        alt2 = pd.DataFrame({"AAPL": [100.0, 115.0, 102.0, 104.0]}, index=dates)
+        _merge_fetched_generations(db, alt2, factors, base, persist=True)
+        second_alt = _state(db, "AAPL")[2]
+        assert second_alt is not None and second_alt != first_alt
+        remaining = {
+            row[0]
+            for row in db.conn.execute(
+                "SELECT generation FROM price_generations WHERE ticker='AAPL'"
+            ).fetchall()
+        }
+        assert first_alt not in remaining
+        assert remaining == {_state(db, "AAPL")[0], second_alt}
+
+        # Agreeing fetch with routine 0.5% dividend re-rounding extends served and prunes alt2.
+        agreeing = pd.DataFrame({"AAPL": [100.0, 101.5, 102.0, 103.0]}, index=dates)
+        _merge_fetched_generations(db, agreeing, factors, base, persist=True)
+        served, status, alternate, _ = _state(db, "AAPL")
+        assert status == "comparable"
+        assert alternate is None
+        assert db.conn.execute(
+            "SELECT COUNT(DISTINCT generation) FROM price_generation_values WHERE ticker='AAPL'"
+        ).fetchone()[0] == 1
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM price_generations WHERE ticker='AAPL'"
+        ).fetchone()[0] == 1
+
+
+def test_prune_unserved_price_generations_and_compact_script(tmp_path):
+    from scripts import compact_price_store
+
+    db_path = tmp_path / "compact.duckdb"
+    days = pd.date_range("2024-01-02", periods=3, freq="B")
+    with Database(db_path) as db:
+        ensure_price_generation_schema(db)
+        store_generations(db, [
+            ("AAA", "served", pd.Series([10.0, 11.0, 12.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
+            ("AAA", "alt", pd.Series([10.0, 15.0, 12.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
+            ("AAA", "dead-1", pd.Series([9.0, 10.0], index=days[:2]), pd.Series(1.0, index=days[:2]), PRICE_BASIS),
+            ("AAA", "dead-2", pd.Series([5.0, 5.5], index=days[:2]), pd.Series(0.5, index=days[:2]), PRICE_BASIS),
+            ("ORPHAN", "orphan-gen", pd.Series([20.0], index=days[:1]), pd.Series(1.0, index=days[:1]), PRICE_BASIS),
+        ])
+        set_generation_states(db, [("AAA", "served", Comparability.COMPARABLE, "alt", None)])
+
+    assert compact_price_store.main(["--database", str(db_path), "--no-publish"]) == 0
+    with Database(db_path, read_only=True) as db:
+        assert db.conn.execute(
+            "SELECT ticker, generation FROM price_generations ORDER BY 1, 2"
+        ).fetchall() == [("AAA", "alt"), ("AAA", "served")]
+        assert db.conn.execute(
+            "SELECT ticker, generation, COUNT(*) FROM price_generation_values GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall() == [("AAA", "alt", 3), ("AAA", "served", 3)]
+    # Idempotent second run.
+    with Database(db_path) as db:
+        assert db.prices.prune_unserved_price_generations() == (0, 0)

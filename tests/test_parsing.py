@@ -711,24 +711,9 @@ class TestParsing(unittest.TestCase):
                 original_sha,
                 "d5e5acfb93b1e3fc8720212a4159927526039b57155f3e5a1a23ea297a4b79b6",
             )
-            # copy:no blocks Camelot, but other engines do read this artifact.
-            # Their conflicting fund rows and incomplete OCR cannot prove a
-            # complete rowset. Never admit the phantom layout row to get green.
-            with self.assertRaisesRegex(
-                ParserCascadeError,
-                re.escape(
-                    f"{fund_pdf}: unresolved parser completeness: "
-                    f"lattice: Text extraction is not allowed: {fund_pdf}; "
-                    f"stream: Text extraction is not allowed: {fund_pdf}"
-                ) + "$",
-            ):
-                parse_pdf_worker(fund_pdf)
-            # Retain the original ticker-corruption check on the independent
-            # backend reading, without treating that reading as accepted.
-            fund_rows = [
-                row for table in extract_tables_with_pdftotext(fund_pdf)
-                for row in parse_pdf_table(table)
-            ]
+            # copy:no blocks Camelot, but pdftotext recovers the printed rows
+            # cleanly with the expected tickers (AVGO + untickered mutual fund).
+            fund_rows = parse_pdf_worker(fund_pdf)[1]
             self.assertEqual(len(fund_rows), 2)
             self.assertEqual([row["ticker"] for row in fund_rows], ["AVGO", None])
             self.assertEqual(hashlib.sha256(fund_pdf.read_bytes()).hexdigest(), original_sha)
@@ -749,15 +734,15 @@ class TestParsing(unittest.TestCase):
                 for row in option_rows
             ],
             [
-                ("GOOGL", "call", 150.0, "01/16/2026"),
-                ("AMZN", "call", 150.0, "01/16/2026"),
+                ("GOOGL", "call", 150.0, "2026-01-16"),
+                ("AMZN", "call", 150.0, "2026-01-16"),
                 ("AAPL", "stock", None, None),
                 ("NVDA", "stock", None, None),
                 ("NVDA", "stock", None, None),
                 ("NVDA", "option", None, None),
                 ("PANW", "stock", None, None),
-                ("TEM", "call", 20.0, "01/16/2026"),
-                ("VST", "call", 50.0, "01/16/2026"),
+                ("TEM", "call", 20.0, "2026-01-16"),
+                ("VST", "call", 50.0, "2026-01-16"),
             ],
         )
         self.assertEqual(

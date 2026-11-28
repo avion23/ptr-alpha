@@ -71,9 +71,9 @@ class EligibilityTests(unittest.TestCase):
 
     def test_excludes_quarantined_and_suspicious_tokens(self):
         eligible, excluded = refresh_prices.select_eligible_assets(
-            ["SP", "ALLI", "MATT", "THE", "NEW", "MARY", "CITI", "MSFT"]
+            ["ALLI", "MATT", "THE", "MARY", "CITI", "NORT", "BANK", "MSFT"]
         )
-        for bad in ("SP", "ALLI", "MATT", "THE", "NEW", "MARY", "CITI"):
+        for bad in ("ALLI", "MATT", "THE", "MARY", "CITI", "NORT", "BANK"):
             self.assertNotIn(bad, eligible)
         self.assertIn("MSFT", eligible)
         self.assertIn("quarantined_or_suspicious", excluded)
@@ -201,7 +201,7 @@ class RefreshPipelineTests(unittest.TestCase):
 
     def test_refresh_filters_eligibility_and_quarantines_nonpositive(self):
         self._seed_transactions(
-            ["AAPL", "MSFT", "MARY", "BOND", "SP", "123", "zzz"]
+            ["AAPL", "MSFT", "MARY", "BOND", "THE", "123", "zzz"]
         )
         dates = _nyse_dates("2024-01-02", "2024-01-05")
         frame = pd.DataFrame(
@@ -223,7 +223,7 @@ class RefreshPipelineTests(unittest.TestCase):
         self.assertIn("SPY", report.eligible_assets)
         # ZZZ is syntactically valid, so it is requested.
         self.assertIn("ZZZ", report.eligible_assets)
-        for bad in ("MARY", "BOND", "SP", "123"):
+        for bad in ("MARY", "BOND", "THE", "123"):
             self.assertNotIn(bad, report.eligible_assets)
         self.assertIn("invalid_syntax", report.excluded_assets)
         self.assertIn("reserved_non_equity", report.excluded_assets)

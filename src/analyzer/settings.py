@@ -16,6 +16,8 @@ def _default_toml_file() -> Path | None:
 
 
 class DataSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
     data_dir: str = "data"
     parallel_workers: int = 0
 
@@ -26,6 +28,8 @@ class DataSettings(BaseSettings):
 
 
 class SourceSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
     house_metadata_url: str = (
         "https://disclosures-clerk.house.gov/public_disc/financial-pdfs/{year}FD.ZIP"
     )

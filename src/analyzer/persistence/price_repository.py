@@ -840,16 +840,44 @@ class PriceRepository:
                 ).fetchone()[0]
             )
             if generations_removed or value_rows_removed:
-                self.conn.execute(
-                    "DELETE FROM price_generation_values v "
-                    "USING _unserved_price_generations u "
-                    "WHERE v.ticker = u.ticker AND v.generation = u.generation"
-                )
-                self.conn.execute(
-                    "DELETE FROM price_generations g "
-                    "USING _unserved_price_generations u "
-                    "WHERE g.ticker = u.ticker AND g.generation = u.generation"
-                )
+                if tickers is None and value_rows_removed > 100_000:
+                    # Bulk table rebuild avoids slow row-by-row ART PK deletions on tens of millions of rows.
+                    self.conn.execute(
+                        "CREATE OR REPLACE TEMP TABLE _kept_price_values AS "
+                        "SELECT v.ticker, v.generation, v.date, v.close, "
+                        "       v.adjustment_factor, v.basis "
+                        "FROM price_generation_values v "
+                        "JOIN price_generation_state s "
+                        "  ON s.ticker = v.ticker "
+                        " AND (s.served_generation = v.generation "
+                        "      OR s.alternate_generation = v.generation)"
+                    )
+                    self.conn.execute("DROP TABLE price_generation_values")
+                    self.conn.execute(
+                        "CREATE TABLE price_generation_values ("
+                        "    ticker VARCHAR, generation VARCHAR, date DATE, "
+                        "    close DOUBLE, adjustment_factor DOUBLE, basis VARCHAR, "
+                        "    PRIMARY KEY (ticker, generation, date)"
+                        ")"
+                    )
+                    self.conn.execute(
+                        "INSERT INTO price_generation_values "
+                        "SELECT ticker, generation, date, close, adjustment_factor, basis "
+                        "FROM _kept_price_values"
+                    )
+                    self.conn.execute("DROP TABLE _kept_price_values")
+                elif value_rows_removed:
+                    self.conn.execute(
+                        "DELETE FROM price_generation_values v "
+                        "USING _unserved_price_generations u "
+                        "WHERE v.ticker = u.ticker AND v.generation = u.generation"
+                    )
+                if generations_removed:
+                    self.conn.execute(
+                        "DELETE FROM price_generations g "
+                        "USING _unserved_price_generations u "
+                        "WHERE g.ticker = u.ticker AND g.generation = u.generation"
+                    )
             self.conn.execute("DROP TABLE _unserved_price_generations")
             if not _in_transaction:
                 self.conn.execute("COMMIT")

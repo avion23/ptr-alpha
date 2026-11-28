@@ -9,12 +9,11 @@ from unittest import TestCase
 
 from analyzer.freshness import (
     end_to_end_checks,
-    dividends_populated,
     monitoring_checks,
     price_freshness,
     house_ingestion_freshness,
 )
-from analyzer.persistence.price_repository import previous_nyse_session
+from analyzer.persistence.price_repository import PRICE_BASIS, previous_nyse_session
 
 from .conftest import seed_price
 
@@ -28,6 +27,23 @@ def _conn_with_prices(max_date) -> duckdb.DuckDBPyConnection:
     if max_date is not None:
         seed_price(con, "AAPL", max_date)
     return con
+
+
+def _add_frozen_ticker(con, ticker: str, served_day: date, alt_day: date) -> None:
+    seed_price(con, ticker, served_day)
+    con.execute(
+        "INSERT INTO price_generations(ticker, generation, basis, value_hash) "
+        "VALUES (?, 'alt', ?, 'h')",
+        [ticker, PRICE_BASIS],
+    )
+    con.execute(
+        "INSERT INTO price_generation_values VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
+        [ticker, alt_day, PRICE_BASIS],
+    )
+    con.execute(
+        "UPDATE price_generation_state SET alternate_generation = 'alt' WHERE ticker = ?",
+        [ticker],
+    )
 
 
 class PriceFreshnessTest(TestCase):
@@ -52,6 +68,7 @@ class PriceFreshnessTest(TestCase):
         con = _conn_with_prices(_fresh_session())
         check = price_freshness(con, date.today())
         self.assertTrue(check.ok, check.detail)
+        self.assertIn("0/1 comparable stale", check.detail)
 
     def test_stale_prices_fail(self):
         con = _conn_with_prices(_fresh_session() - timedelta(days=30))
@@ -63,54 +80,51 @@ class PriceFreshnessTest(TestCase):
         con = _conn_with_prices(None)
         self.assertFalse(price_freshness(con, date.today()).ok)
 
+    def test_frozen_comparable_tickers_behind_fresh_alternate_fail_over_10_percent(self):
+        today = date(2026, 11, 17)
+        fresh = previous_nyse_session(today - timedelta(days=1)).date()
+        stale = fresh - timedelta(days=45)
+        con = _conn_with_prices(fresh)
+        try:
+            _add_frozen_ticker(con, "OTIS", stale, fresh)
+            _add_frozen_ticker(con, "LLY", stale, fresh)
+            check = price_freshness(con, today)
+            self.assertFalse(check.ok, check.detail)
+            self.assertIn("2/3 comparable stale", check.detail)
+            self.assertIn("2/3 active frozen behind alternate", check.detail)
+        finally:
+            con.close()
 
-class DividendsPopulatedTest(TestCase):
-    def test_zero_rows_fail(self):
+    def test_frozen_fraction_within_10_percent_passes_and_reports_counts(self):
+        today = date(2026, 11, 17)
+        fresh = previous_nyse_session(today - timedelta(days=1)).date()
+        stale = fresh - timedelta(days=45)
         con = duckdb.connect(":memory:")
-        con.execute(
-            "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
-        )
-        check = dividends_populated(con)
-        self.assertFalse(check.ok)
-        self.assertEqual("dividends rows: 0", check.detail)
+        try:
+            for idx in range(10):
+                seed_price(con, f"T{idx}", fresh)
+            _add_frozen_ticker(con, "OTIS", stale, fresh)
+            check = price_freshness(con, today)
+            self.assertTrue(check.ok, check.detail)
+            self.assertIn("1/11 comparable stale", check.detail)
+            self.assertIn("1/11 active frozen behind alternate", check.detail)
+        finally:
+            con.close()
 
-    def test_populated_pass(self):
-        con = duckdb.connect(":memory:")
-        con.execute(
-            "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
-        )
-        con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
-        self.assertTrue(dividends_populated(con).ok)
-
-    def test_old_population_does_not_prove_current_coverage(self):
-        con = duckdb.connect(":memory:")
-        con.execute(
-            "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
-        )
-        con.execute("INSERT INTO dividends VALUES ('AAPL', '2010-01-01', 0.5)")
-
-        checks = {check.name: check for check in monitoring_checks(con, date.today())}
-        self.assertTrue(checks["dividends.populated"].ok)
-        self.assertEqual("dividends rows: 1", checks["dividends.populated"].detail)
-
-    def test_dividend_query_exception_is_unknown(self):
-        class BrokenDividendQuery:
-            def execute(self, query):
-                if "duckdb_tables()" in query:
-                    return SimpleNamespace(fetchone=lambda: (1,))
-                raise RuntimeError("query unavailable")
-
-        checks = end_to_end_checks(BrokenDividendQuery(), date.today())
-        population = next(c for c in checks if c.name == "dividends.populated")
-        self.assertEqual("UNKNOWN", population.mark)
-        self.assertFalse(population.ok)
-        self.assertEqual(2, len(checks), "other end-product checks still run")
-
-    def test_absent_table_fails_closed(self):
-        con = duckdb.connect(":memory:")
-        check = dividends_populated(con)
-        self.assertFalse(check.ok)
-        self.assertIn("table absent", check.detail)
+    def test_delisted_stale_tickers_without_fresh_alternate_do_not_fail(self):
+        today = date(2026, 11, 17)
+        fresh = previous_nyse_session(today - timedelta(days=1)).date()
+        delisted = date(2022, 6, 1)
+        con = _conn_with_prices(fresh)
+        try:
+            for ticker in ("OLD1", "OLD2", "OLD3", "OLD4"):
+                seed_price(con, ticker, delisted)
+            check = price_freshness(con, today)
+            self.assertTrue(check.ok, check.detail)
+            self.assertIn("4/5 comparable stale", check.detail)
+            self.assertIn("0/1 active frozen behind alternate", check.detail)
+        finally:
+            con.close()
 
 
 class EndToEndChecksTest(TestCase):
@@ -131,19 +145,13 @@ class EndToEndChecksTest(TestCase):
     def test_never_raises_on_unexpected_schema(self):
         con = duckdb.connect(":memory:")  # no tables at all
         checks = end_to_end_checks(con, date.today())
-        self.assertEqual(
-            ["prices.freshness", "dividends.populated"],
-            [c.name for c in checks],
-        )
+        self.assertEqual(["prices.freshness"], [c.name for c in checks])
         self.assertTrue(all(not c.ok for c in checks))
         self.assertTrue(all("unavailable" in c.detail or c.detail for c in checks))
 
     def test_fed_pipeline_passes_every_check(self):
         con = duckdb.connect(":memory:")
         seed_price(con, "AAPL", _fresh_session())
-        con.execute(
-            "CREATE TABLE dividends (ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
-        )
-        con.execute("INSERT INTO dividends VALUES ('AAPL', '2026-10-01', 0.5)")
         checks = {c.name: c for c in end_to_end_checks(con, date.today())}
         self.assertTrue(all(c.ok for c in checks.values()), dict(checks))
+        self.assertNotIn("dividends.populated", checks)

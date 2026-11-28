@@ -1218,7 +1218,7 @@ class TestTransactions(DatabaseTestCase):
                 WHERE doc_id = 'same-hash' ORDER BY ingestion_generation
                 """
             ).fetchall(),
-            [("g1",), ("g2",)],
+            [("g2",)],
         )
         self.db.mark_house_generation_parse_complete(2024, "g2")
         canonical = self.db.get_transactions_for_doc("same-hash")
@@ -3008,6 +3008,58 @@ def test_promotion_carries_each_filing_from_the_generation_holding_its_rows(tmp_
             "SELECT applied_at FROM ticker_overlay o JOIN transactions t "
             "ON t.id = o.transaction_id WHERE t.ingestion_generation = 'g3'"
         ).fetchall() == [(datetime(2026, 10, 25),)]
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 2
+        assert db.conn.execute("SELECT COUNT(*) FROM ticker_overlay").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_promoting_year_twice_with_new_filing_does_not_duplicate_raw_rows(tmp_path):
+    """Repeated House archive promotions rebind unchanged rows without duplicating them."""
+    db = Database(tmp_path / "no-bloat.duckdb")
+    try:
+        _promote(db, "g1", {"doc1": "sha-doc1", "doc2": "sha-doc2"}, "2026-10-01")
+        _read(db, "doc1", "g1", ["AAPL", None])
+        _read(db, "doc2", "g1", ["MSFT"])
+        db.conn.execute(
+            """INSERT INTO ticker_overlay (transaction_id, doc_id, source, chamber,
+                   source_record_id, source_row_id, ingestion_generation, artifact_sha256,
+                   transaction_date, asset_description, raw_asset_description,
+                   instrument_type, ticker, resolver_provenance, resolution_reason,
+                   resolution_support, applied_at)
+               SELECT id, doc_id, source, chamber, source_record_id, source_row_id,
+                      ingestion_generation, artifact_sha256, transaction_date,
+                      asset_description, raw_asset_description, instrument_type,
+                      'NVDA', '{}', 'test', 1, TIMESTAMP '2026-10-02'
+               FROM transactions WHERE ticker IS NULL"""
+        )
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 3
+        assert db.conn.execute("SELECT COUNT(*) FROM ticker_overlay").fetchone()[0] == 1
+
+        # Second promotion adds 1 new filing; existing 3 rows must not double.
+        _promote(
+            db,
+            "g2",
+            {"doc1": "sha-doc1", "doc2": "sha-doc2", "doc3": "sha-doc3"},
+            "2026-10-05",
+        )
+        _read(db, "doc3", "g2", ["GOOG"])
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 4
+        assert db.conn.execute("SELECT COUNT(*) FROM ticker_overlay").fetchone()[0] == 1
+        assert sorted(db.get_transactions(2026).ticker) == ["AAPL", "GOOG", "MSFT", "NVDA"]
+
+        # Third promotion with no new filings keeps raw counts completely flat.
+        _promote(
+            db,
+            "g3",
+            {"doc1": "sha-doc1", "doc2": "sha-doc2", "doc3": "sha-doc3"},
+            "2026-10-10",
+        )
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 4
+        assert db.conn.execute("SELECT COUNT(*) FROM ticker_overlay").fetchone()[0] == 1
+        canonical = db.get_transactions(2026)
+        assert sorted(canonical.ticker) == ["AAPL", "GOOG", "MSFT", "NVDA"]
+        assert set(canonical.ingestion_generation) == {"g3"}
     finally:
         db.close()
 

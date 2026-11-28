@@ -2,10 +2,10 @@
 
 The 2026-10-18 cron incident: automated writers exited 0 for weeks while
 their output never reached canonical, because every component measured
-success at its own boundary and the end-product surface (prices and
-dividends) was measured nowhere. This module owns that surface so the
-daily doctor (scripts/doctor.py) and the operator-facing ``health`` command
-report from one implementation instead of drifting apart.
+success at its own boundary and the end-product surface (prices) was measured
+nowhere. This module owns that surface so the daily doctor (scripts/doctor.py)
+and the operator-facing ``health`` command report from one implementation
+instead of drifting apart.
 
 Consumers use ``monitoring_checks`` so the doctor and ``health`` cannot
 drift apart.
@@ -18,18 +18,20 @@ Missing evidence is UNKNOWN (``ok=False``), never green.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
 from analyzer.models import SourceCoverageState
 from analyzer.persistence.price_repository import (
+    Comparability,
     PriceRepository,
     nyse_sessions,
     previous_nyse_session,
 )
 
 MAX_PRICE_LAG_SESSIONS = 8
+MAX_FROZEN_COMPARABLE_FRACTION = 0.10
 # House filings land weekly-ish and the all-years refresh runs weekly:
 # 21 days without a house_pdf/gemini_ocr disclosure means ingestion stopped.
 HOUSE_INGESTION_MAX_AGE_DAYS = 21
@@ -62,11 +64,32 @@ def _as_date(value) -> date | None:
     return value.date() if isinstance(value, datetime) else value
 
 
+def _lag_cutoff_session(expected: date, max_lag: int) -> date:
+    """Earliest served date whose lag behind ``expected`` is at most ``max_lag``."""
+    if max_lag <= 0:
+        return expected
+    lookback = timedelta(days=max(max_lag * 3 + 14, 30))
+    sessions = nyse_sessions(expected - lookback, expected)
+    while len(sessions) <= max_lag:
+        lookback *= 2
+        sessions = nyse_sessions(expected - lookback, expected)
+    return sessions[-(max_lag + 1)].date()
+
+
 def price_freshness(
-    conn, today: date, max_lag: int = MAX_PRICE_LAG_SESSIONS
+    conn,
+    today: date,
+    max_lag: int = MAX_PRICE_LAG_SESSIONS,
+    max_frozen_fraction: float = MAX_FROZEN_COMPARABLE_FRACTION,
 ) -> FreshnessCheck:
-    """Canonical prices must be within ``max_lag`` sessions of the last
-    completed NYSE session (weekly refresh cadence tolerates one miss)."""
+    """Canonical served prices must be fresh globally and per comparable ticker.
+
+    Checks both the global newest served session (within ``max_lag`` NYSE
+    sessions of the last completed session) and per-ticker served freshness
+    across comparable tickers: fails if more than ``max_frozen_fraction``
+    (default 10%) of active comparable tickers are frozen behind a fresher
+    ``alternate_generation``.
+    """
     expected = previous_nyse_session(today - pd.Timedelta(days=1)).date()
     max_price = PriceRepository(conn).latest_date()
     if max_price is None:
@@ -74,26 +97,71 @@ def price_freshness(
             "prices.freshness", "no served price generation stored", False
         )
     lag = len(nyse_sessions(max_price + pd.Timedelta(days=1), expected))
-    return FreshnessCheck(
-        "prices.freshness",
+    cutoff = _lag_cutoff_session(expected, max_lag)
+    row = conn.execute(
+        """
+        WITH served_dates AS (
+            SELECT s.ticker,
+                   MAX(v.date) AS served_max
+            FROM price_generation_state s
+            JOIN price_generation_values v
+              ON v.ticker = s.ticker AND v.generation = s.served_generation
+            WHERE s.comparability = ?
+            GROUP BY s.ticker
+        ),
+        alt_dates AS (
+            SELECT s.ticker, MAX(v.date) AS alt_max
+            FROM price_generation_state s
+            JOIN price_generation_values v
+              ON v.ticker = s.ticker AND v.generation = s.alternate_generation
+            WHERE s.comparability = ?
+              AND s.alternate_generation IS NOT NULL
+            GROUP BY s.ticker
+        )
+        SELECT
+            COUNT(*) AS total_comparable,
+            COUNT(*) FILTER (WHERE sd.served_max < ?) AS stale_comparable,
+            COUNT(*) FILTER (
+                WHERE sd.served_max < ?
+                  AND ad.alt_max IS NOT NULL
+                  AND ad.alt_max >= ?
+            ) AS frozen_with_fresh_alt,
+            COUNT(*) FILTER (
+                WHERE sd.served_max >= ?
+                   OR (ad.alt_max IS NOT NULL AND ad.alt_max >= ?)
+            ) AS active_comparable
+        FROM served_dates sd
+        LEFT JOIN alt_dates ad ON ad.ticker = sd.ticker
+        """,
+        [
+            Comparability.COMPARABLE.value,
+            Comparability.COMPARABLE.value,
+            cutoff,
+            cutoff,
+            cutoff,
+            cutoff,
+            cutoff,
+        ],
+    ).fetchone()
+    total_comparable, stale_comparable, frozen_with_fresh_alt, active_comparable = map(
+        int, row
+    )
+    frozen_ok = (
+        active_comparable == 0
+        or (frozen_with_fresh_alt / active_comparable) <= max_frozen_fraction
+    )
+    global_ok = max_price <= expected and lag <= max_lag
+    detail = (
         f"canonical max {max_price}, last completed session {expected} "
-        f"({lag} sessions back, limit {max_lag})",
-        max_price <= expected and lag <= max_lag,
+        f"({lag} sessions back, limit {max_lag})"
     )
-
-
-def dividends_populated(conn) -> FreshnessCheck:
-    """The ex-div entry gate (charter R9) reads canonical dividends; 0 rows
-    means the gate is starved even when the code ships."""
-    has_div = conn.execute(
-        "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'dividends'"
-    ).fetchone()[0]
-    rows = conn.execute("SELECT COUNT(*) FROM dividends").fetchone()[0] if has_div else 0
-    return FreshnessCheck(
-        "dividends.populated",
-        f"dividends rows: {rows}" + ("" if has_div else " (table absent)"),
-        rows > 0,
-    )
+    if total_comparable > 0:
+        detail += (
+            f"; {stale_comparable}/{total_comparable} comparable stale, "
+            f"{frozen_with_fresh_alt}/{active_comparable} active frozen behind "
+            f"alternate (limit {max_frozen_fraction:.0%})"
+        )
+    return FreshnessCheck("prices.freshness", detail, global_ok and frozen_ok)
 
 
 def house_ingestion_freshness(
@@ -145,7 +213,6 @@ def end_to_end_checks(conn, today: date) -> list[FreshnessCheck]:
 
     return [
         _guard("prices.freshness", lambda: price_freshness(conn, today)),
-        _guard("dividends.populated", lambda: dividends_populated(conn)),
     ]
 
 

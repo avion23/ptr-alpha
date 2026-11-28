@@ -53,7 +53,13 @@ class DatabaseError(AnalysisError):
 
 
 class Database:
-    def __init__(self, db_path: str | Path, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: str | Path,
+        read_only: bool = False,
+        *,
+        wait_seconds: float = 30.0,
+    ):
         self.db_path = Path(db_path)
         self._read_only = read_only
         self._owner = None
@@ -64,7 +70,9 @@ class Database:
                 read_path = resolve_read_path(db_path)
                 self.conn = duckdb.connect(str(read_path), read_only=True)
             else:
-                self._owner = database_owner(db_path, "Database")
+                self._owner = database_owner(
+                    db_path, "Database", wait_seconds=wait_seconds
+                )
                 self._owner.__enter__()
                 if str(db_path) != ":memory:":
                     self.db_path = self.db_path.expanduser().resolve()
@@ -656,70 +664,69 @@ class Database:
             """,  # nosec B608
             [archive_year, generation_id],
         )
+        # Rebind unchanged filings' rows in-place to the new generation rather
+        # than copying them, so repeated promotions do not duplicate every
+        # transaction and ticker_overlay row of the year. Original row ids,
+        # created_at timestamps, and overlay applied_at timestamps stay intact.
         self.conn.execute(
             """
-            INSERT INTO transactions BY NAME
-            SELECT
-                t.* EXCLUDE (id, ingestion_generation, artifact_sha256),
-                nextval('tx_id_seq') AS id,
-                ? AS ingestion_generation,
-                carried.artifact_sha256 AS artifact_sha256
+            UPDATE transactions AS t
+            SET ingestion_generation = ?,
+                artifact_sha256 = carried.artifact_sha256
+            FROM carried_house_rowsets carried
+            WHERE carried.doc_id = t.doc_id
+              AND carried.source = t.source
+              AND carried.source_generation = t.ingestion_generation
+            """,
+            [generation_id],
+        )
+        self.conn.execute(
+            """
+            UPDATE ticker_overlay AS fill
+            SET ingestion_generation = ?,
+                artifact_sha256 = carried.artifact_sha256
             FROM transactions t
             JOIN carried_house_rowsets carried
               ON carried.doc_id = t.doc_id
              AND carried.source = t.source
-             AND carried.source_generation = t.ingestion_generation
+             AND carried.artifact_sha256 = t.artifact_sha256
+            WHERE fill.transaction_id = t.id
+              AND t.ingestion_generation = ?
+              AND fill.ingestion_generation IS NOT DISTINCT FROM carried.source_generation
             """,
-            [generation_id],
+            [generation_id, generation_id],
         )
-        # A carried row is a new row id; its resolver ticker fill comes with it,
-        # with the original knowledge time. Without this every promotion
-        # dropped the fills of the year's rows until fill-tickers ran again.
-        identity = " AND ".join(
-            f"fill.{column} IS NOT DISTINCT FROM old_row.{column}"
-            for column in (
-                "doc_id", "source", "chamber", "source_record_id", "source_row_id",
-                "ingestion_generation", "artifact_sha256", "transaction_date",
-                "asset_description", "raw_asset_description", "instrument_type",
-            )
+        # Prune any pre-existing duplicate carried-forward rows for the same
+        # unchanged artifact in older generations of this archive year.
+        self.conn.execute(
+            """
+            DELETE FROM ticker_overlay AS fill
+            USING carried_house_rowsets carried
+            WHERE fill.doc_id = carried.doc_id
+              AND fill.source = carried.source
+              AND fill.artifact_sha256 = carried.artifact_sha256
+              AND fill.ingestion_generation IS DISTINCT FROM ?
+              AND fill.ingestion_generation IN (
+                  SELECT generation_id FROM house_archive_generations
+                  WHERE archive_year = ?
+              )
+            """,
+            [generation_id, archive_year],
         )
         self.conn.execute(
-            f"""
-            INSERT INTO ticker_overlay (
-                transaction_id, doc_id, source, chamber, source_record_id,
-                source_row_id, ingestion_generation, artifact_sha256,
-                transaction_date, asset_description, raw_asset_description,
-                instrument_type, ticker, resolver_provenance,
-                resolution_reason, resolution_support, applied_at
-            )
-            SELECT new_row.id, new_row.doc_id, new_row.source, new_row.chamber,
-                   new_row.source_record_id, new_row.source_row_id,
-                   new_row.ingestion_generation, new_row.artifact_sha256,
-                   new_row.transaction_date, new_row.asset_description,
-                   new_row.raw_asset_description, new_row.instrument_type,
-                   fill.ticker, fill.resolver_provenance, fill.resolution_reason,
-                   fill.resolution_support, fill.applied_at
-            FROM (
-                SELECT * FROM ticker_overlay
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY transaction_id ORDER BY applied_at DESC, overlay_id DESC
-                ) = 1
-            ) fill
-            JOIN transactions old_row ON old_row.id = fill.transaction_id AND {identity}
-            JOIN carried_house_rowsets carried
-              ON carried.doc_id = old_row.doc_id
-             AND carried.source = old_row.source
-             AND carried.source_generation = old_row.ingestion_generation
-            JOIN transactions new_row
-              ON new_row.ingestion_generation = ?
-             AND new_row.doc_id = old_row.doc_id
-             AND new_row.source = old_row.source
-             AND new_row.source_row_id = old_row.source_row_id
-             AND new_row.chamber IS NOT DISTINCT FROM old_row.chamber
-             AND new_row.source_record_id IS NOT DISTINCT FROM old_row.source_record_id
-            WHERE old_row.ticker IS NULL
-            """,  # nosec B608
-            [generation_id],
+            """
+            DELETE FROM transactions AS t
+            USING carried_house_rowsets carried
+            WHERE t.doc_id = carried.doc_id
+              AND t.source = carried.source
+              AND t.artifact_sha256 = carried.artifact_sha256
+              AND t.ingestion_generation IS DISTINCT FROM ?
+              AND t.ingestion_generation IN (
+                  SELECT generation_id FROM house_archive_generations
+                  WHERE archive_year = ?
+              )
+            """,
+            [generation_id, archive_year],
         )
         run_columns = """
             INSERT INTO pdf_parse_runs (
@@ -1035,5 +1042,11 @@ class Database:
         self.close()
 
 
-def open_database(data_dir: str | Path, read_only: bool) -> Database:
-    return Database(Path(data_dir) / "congress.duckdb", read_only=read_only)
+def open_database(
+    data_dir: str | Path, read_only: bool, *, wait_seconds: float = 30.0
+) -> Database:
+    return Database(
+        Path(data_dir) / "congress.duckdb",
+        read_only=read_only,
+        wait_seconds=wait_seconds,
+    )

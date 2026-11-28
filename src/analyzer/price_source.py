@@ -45,11 +45,15 @@ _PRICE_PROVIDER_ALIAS_MAP = {
     "MMC": "MRSH",  # Ticker-only change effective 2026-01-14.
 }
 # Yahoo re-rounds adjusted closes after every dividend, so two fetches of the
-# same ticker disagree by ~0.1% (median) to ~1% (p90) even on identical data.
-# Excess-return labels have ~14.5 percentage points of noise over 90 days; a
-# return-path difference below 0.1% cannot change a label. One tolerance covers
-# close paths, adjustment-factor paths and local dividend-step reconstruction.
-_PRICE_CERTIFICATION_REL_TOL = 1e-3
+# same ticker routinely disagree by ~0.1% (median) to ~1% (p90) even on
+# identical data. 2% accepts routine provider dividend re-rounding while still
+# rejecting unadjusted splits (typically >=50%) and corrupted price feeds.
+# Excess-return labels have ~14.5 percentage points of noise over 90 days.
+_PRICE_CERTIFICATION_REL_TOL = 2e-2
+# Single-session dividend adjustment-factor transitions are checked locally
+# inside one fetch at 0.1%, so a missing ~1% quarterly dividend step is still
+# caught as an unexplained factor break.
+_DIVIDEND_STEP_REL_TOL = 1e-3
 
 
 def _compare_price_paths(
@@ -590,7 +594,7 @@ def _generation_break(
         local_error = abs(
             float(observed_factor_change / expected_dividend_step[transition]) - 1.0
         )
-        if not math.isfinite(local_error) or local_error > _PRICE_CERTIFICATION_REL_TOL:
+        if not math.isfinite(local_error) or local_error > _DIVIDEND_STEP_REL_TOL:
             return (
                 f"{generation}: unexplained adjustment-factor step on "
                 f"{dates[transition].date()}",
@@ -957,9 +961,39 @@ def merge_generation(
     agreement = None
     match served.comparability:
         case Comparability.UNKNOWN:
-            reason = "price comparability unknown: served generation is not comparable"
+            return GenerationMerge(
+                MergeAction.PROMOTED,
+                incoming["close"],
+                (incoming_entry,),
+                None,
+                (
+                    ticker,
+                    incoming_generation,
+                    Comparability.COMPARABLE,
+                    None,
+                    "promoted valid adjusted fetch over unknown served generation",
+                ),
+                None,
+                None,
+            )
         case Comparability.COMPARABLE:
-            if served.basis != PRICE_BASIS or not _valid_adjusted_frame(served.frame):
+            if served.basis != PRICE_BASIS:
+                return GenerationMerge(
+                    MergeAction.PROMOTED,
+                    incoming["close"],
+                    (incoming_entry,),
+                    None,
+                    (
+                        ticker,
+                        incoming_generation,
+                        Comparability.COMPARABLE,
+                        None,
+                        f"promoted valid adjusted fetch over legacy basis {served.basis}",
+                    ),
+                    None,
+                    None,
+                )
+            if not _valid_adjusted_frame(served.frame):
                 reason = (
                     "served generation remains comparable; new fetch stored as "
                     "alternate, not merged: served history lacks verified "
@@ -974,12 +1008,26 @@ def merge_generation(
                     f"as alternate, not merged: {agreement.reason}"
                 )
     if reason is not None:
+        alt_generation = incoming_generation
+        if alt_generation == served.generation:
+            alt_generation = _generation_id(
+                ticker, incoming["close"], incoming["adjustment_factor"], PRICE_BASIS
+            )
+            if alt_generation == served.generation:
+                alt_generation = f"{incoming_generation}:alt"
+        alt_entry = (
+            ticker,
+            alt_generation,
+            incoming["close"],
+            incoming["adjustment_factor"],
+            PRICE_BASIS,
+        )
         return GenerationMerge(
             MergeAction.REJECTED,
             incoming["close"].iloc[0:0],
-            (incoming_entry,),
+            (alt_entry,),
             None,
-            (ticker, served.generation, served.comparability, incoming_generation, reason),
+            (ticker, served.generation, served.comparability, alt_generation, reason),
             agreement,
             reason,
         )
@@ -1060,6 +1108,16 @@ def served_generations(
     return served
 
 
+def _clear_alternates(conn, tickers: list[str]) -> None:
+    if not tickers:
+        return
+    conn.execute(
+        "UPDATE price_generation_state SET alternate_generation = NULL "
+        "WHERE ticker IN (SELECT UNNEST(?)) AND alternate_generation IS NOT NULL",
+        [tickers],
+    )
+
+
 def _merge_fetched_generations(
     db, new_prices, new_factors, cached_prices, *, persist: bool
 ) -> pd.DataFrame:
@@ -1081,6 +1139,8 @@ def _merge_fetched_generations(
     generations: list[tuple] = []
     extensions: list[tuple] = []
     states: list[tuple] = []
+    unchanged_tickers: list[str] = []
+    touched_tickers: list[str] = []
     for ticker in new_prices.columns:
         close = new_prices[ticker].dropna().astype(float)
         if close.empty:
@@ -1106,6 +1166,9 @@ def _merge_fetched_generations(
         )
         if merge.reason:
             logger.warning("%s: %s", ticker, merge.reason)
+        touched_tickers.append(str(ticker))
+        if merge.action is MergeAction.UNCHANGED:
+            unchanged_tickers.append(str(ticker))
         generations.extend(merge.generations)
         if merge.extension is not None:
             extensions.append(merge.extension)
@@ -1121,6 +1184,12 @@ def _merge_fetched_generations(
         store_generations(db, generations)
         extend_generations(db, extensions)
         set_generation_states(db, states)
+        if touched_tickers:
+            ensure_price_generation_schema(db)
+            _clear_alternates(db.conn, unchanged_tickers)
+            PriceRepository(db.conn).prune_unserved_price_generations(
+                sorted(set(touched_tickers))
+            )
     return output.sort_index()
 
 
@@ -1153,6 +1222,8 @@ def merge_price_generations(
             generations: list[tuple] = []
             extensions: list[tuple] = []
             states: list[tuple] = []
+            unchanged_tickers: list[str] = []
+            touched_tickers: list[str] = []
             conflicts: dict[str, GenerationMerge] = {}
             unknown: dict[str, str] = {}
             added_rows = 0
@@ -1171,6 +1242,9 @@ def merge_price_generations(
                 merge = merge_generation(
                     ticker, served.get(ticker), incoming.generation, incoming.frame
                 )
+                touched_tickers.append(str(ticker))
+                if merge.action is MergeAction.UNCHANGED:
+                    unchanged_tickers.append(str(ticker))
                 generations.extend(merge.generations)
                 if merge.extension is not None:
                     extensions.append(merge.extension)
@@ -1207,6 +1281,11 @@ def merge_price_generations(
                 store_generations(canon, generations)
                 extend_generations(canon, extensions)
                 set_generation_states(canon, states)
+                if touched_tickers:
+                    _clear_alternates(con, unchanged_tickers)
+                    PriceRepository(con).prune_unserved_price_generations(
+                        sorted(set(touched_tickers)), _in_transaction=True
+                    )
             stats["dividend_candidates"] = int(
                 con.execute(
                     "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
@@ -1241,7 +1320,12 @@ def merge_price_generations(
 
 
 def merge_price_database(
-    temp_db: Path, canonical_db: Path, eligible: list[str], *, dry_run: bool = False
+    temp_db: Path,
+    canonical_db: Path,
+    eligible: list[str],
+    *,
+    dry_run: bool = False,
+    wait_seconds: float = 60.0,
 ) -> dict:
     """Merge a refresh database's served generations and dividends into canonical.
 
@@ -1258,7 +1342,7 @@ def merge_price_database(
         raise ValueError("merge source and target must be different files")
     tickers = sorted({str(ticker).strip().upper() for ticker in eligible})
 
-    canon = Database(canonical_db, read_only=dry_run)
+    canon = Database(canonical_db, read_only=dry_run, wait_seconds=wait_seconds)
     try:
         stats = merge_price_generations(canon, temp_db, tickers, dry_run=dry_run)
         if not dry_run:
@@ -1269,14 +1353,17 @@ def merge_price_database(
 
 
 def unmerged_keys(temp_db: Path, canonical_db: Path, eligible: list[str]) -> int:
-    """Count refreshed keys that canonical lacks after a merge; 0 means consumed.
+    """Count refreshed keys absent from canonical's served generations; 0 means served.
 
     Read from a fresh read-only connection, so "the merge happened" is checked
     rather than assumed. A price key counts when the refreshed ticker is
-    comparable and its session is in neither the served nor the alternate
-    canonical generation; a dividend key counts when canonical lacks it.
+    comparable and its session is absent from the canonical ``served_generation``
+    (rejected alternates do not count as served); a dividend key counts when
+    canonical lacks it.
     """
     tickers = sorted({str(ticker).strip().upper() for ticker in eligible})
+    if not tickers:
+        return 0
     canon = Database(canonical_db, read_only=True)
     try:
         con = canon.conn
@@ -1290,7 +1377,7 @@ def unmerged_keys(temp_db: Path, canonical_db: Path, eligible: list[str]) -> int
                 "WHERE ss.comparability=? AND ss.ticker IN (SELECT UNNEST(?)) "
                 "AND NOT EXISTS (SELECT 1 FROM price_generation_state s "
                 "JOIN price_generation_values v ON v.ticker=s.ticker "
-                "AND v.generation IN (s.served_generation, s.alternate_generation) "
+                "AND v.generation=s.served_generation "
                 "WHERE s.ticker=sv.ticker AND v.date=sv.date)",
                 [Comparability.COMPARABLE.value, tickers],
             ).fetchone()[0]

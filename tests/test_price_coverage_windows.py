@@ -541,3 +541,33 @@ def test_four_generation_50_windows_certify_one_fetch_per_window(
         assert result.exit_date == exit_day
         assert result.entry_close == pytest.approx(100.0 + days.index(entry))
         assert result.exit_close == pytest.approx(100.0 + days.index(exit_day))
+
+
+def test_prepare_comparable_windows_ignores_dead_historical_generations(connection):
+    days = (ENTRY, date(2024, 1, 3), date(2024, 1, 4), EXIT)
+    _generation(connection, "AAA", "served", days, [100.0, 101.0, 103.0, 104.0], [1.0] * 4)
+    _generation(connection, "AAA", "alt", days, [200.0, 202.0, 206.0, 208.0], [2.0] * 4)
+    for i in range(10):
+        _generation(
+            connection,
+            "AAA",
+            f"dead-{i}",
+            days,
+            [100.0 + i, 101.0 + i, 103.0 + i, 104.0 + i],
+            [1.0] * 4,
+            created_at=datetime(2024, 3, 1 + i, tzinfo=UTC),
+        )
+    connection.execute(
+        "INSERT INTO price_generation_state VALUES ('AAA', 'served', 'comparable', 'alt', NULL)"
+    )
+
+    evidence = PriceRepository(connection).prepare_comparable_windows(["AAA"], ENTRY, EXIT)
+
+    assert isinstance(evidence, ComparableWindowEvidence)
+    loaded_generations = set(evidence._price_rows["generation"].astype(str))
+    assert loaded_generations == {"served", "alt"}
+    result = PriceRepository(connection).get_comparable_window(
+        "AAA", entry_date=ENTRY, exit_date=EXIT, evidence=evidence
+    )
+    assert isinstance(result, ComparablePriceWindow)
+    assert result.generation_id == "served"

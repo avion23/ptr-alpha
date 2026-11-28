@@ -417,19 +417,43 @@ def main(argv: list[str] | None = None) -> int:
                 args.merge_into,
                 report.eligible_assets,
                 dry_run=args.merge_dry_run,
+                wait_seconds=60.0,
             )
             if not args.merge_dry_run:
                 missing = unmerged_keys(
                     args.db, args.merge_into, report.eligible_assets
                 )
+                conflict_tickers = sorted(
+                    merge_stats.get("price_conflict_reasons", {})
+                )
                 if missing:
+                    non_conflict = [
+                        ticker
+                        for ticker in report.eligible_assets
+                        if ticker not in conflict_tickers
+                    ]
+                    unexpected_missing = (
+                        unmerged_keys(args.db, args.merge_into, non_conflict)
+                        if conflict_tickers
+                        else missing
+                    )
+                    if unexpected_missing:
+                        print(
+                            f"consumption verification FAILED: {unexpected_missing} refreshed "
+                            f"keys are absent from served generations in {args.merge_into}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    sample = ", ".join(conflict_tickers[:20]) + (
+                        "..." if len(conflict_tickers) > 20 else ""
+                    )
                     print(
-                        f"consumption verification FAILED: {missing} refreshed "
-                        f"keys are absent from {args.merge_into}",
+                        f"WARNING: {missing} refreshed keys not served in {args.merge_into} "
+                        f"due to {len(conflict_tickers)} rejected alternate ticker(s): {sample}",
                         file=sys.stderr,
                     )
-                    return 1
-                print(f"verified: 0 missing keys in {args.merge_into}")
+                else:
+                    print(f"verified: 0 missing keys in {args.merge_into}")
     except (ValueError, FileNotFoundError, FileExistsError) as exc:
         print(f"refresh failed: {exc}", file=sys.stderr)
         return 1

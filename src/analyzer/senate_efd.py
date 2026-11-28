@@ -285,12 +285,12 @@ class SenateEFDSource:
         """Bounded retries with exponential backoff + jitter.
 
         - 429: honors Retry-After (or backoff), then raises on exhaustion.
-        - 403/401: refreshes the CSRF session once, then raises if still blocked.
+        - 403/401: refreshes the CSRF session and retries with backoff across attempts,
+          then raises on exhaustion.
         - 5xx/521: retries with backoff, then raises.
         - Other codes (e.g. 404): returned to the caller.
         """
         session = self._require_session()
-        refreshed = False
         for attempt in range(1, attempts + 1):
             try:
                 resp = session.request(method, url, timeout=REQUEST_TIMEOUT, **kwargs)
@@ -328,19 +328,31 @@ class SenateEFDSource:
                 continue
 
             if resp.status_code in (401, 403):
-                if not refreshed and attempt < attempts:
-                    logger.warning(
-                        "eFD auth/block response HTTP %d; refreshing session",
-                        resp.status_code,
+                if attempt == attempts:
+                    raise SenateEFDBlockedError(
+                        f"eFD blocked (HTTP {resp.status_code}) after {attempts} attempts"
                     )
-                    self._open_session()
-                    session = self._require_session()
-                    refreshed = True
-                    time.sleep(RETRY_BASE_DELAY)
-                    continue
-                raise SenateEFDBlockedError(
-                    f"eFD blocked (HTTP {resp.status_code}); session refresh did not help"
+                delay = RETRY_BASE_DELAY * (2 ** (attempt - 1)) + random.uniform(
+                    0, RETRY_JITTER
+                )  # nosec B311
+                logger.warning(
+                    "eFD auth/block response HTTP %d (attempt %d/%d); "
+                    "refreshing session and retrying in %.1fs",
+                    resp.status_code,
+                    attempt,
+                    attempts,
+                    delay,
                 )
+                time.sleep(delay)
+                self._open_session()
+                session = self._require_session()
+                headers = kwargs.get("headers")
+                if isinstance(headers, dict) and "X-CSRFToken" in headers:
+                    kwargs = {
+                        **kwargs,
+                        "headers": {**headers, "X-CSRFToken": self._csrf_token},
+                    }
+                continue
 
             if resp.status_code in (500, 502, 503, 504, 521):
                 if attempt == attempts:
@@ -870,7 +882,25 @@ class SenateEFDSource:
             failed=counts[ReportOutcome.FAILED],
         )
         self.last_refresh_summary = summary
-        summary.require_complete()
+        if not summary.complete:
+            problem_reports = [
+                f"{row['report_path']} ({row['outcome']}"
+                + (f": {row['error_message']}" if row.get("error_message") else "")
+                + ")"
+                for row in self.report_inventory
+                if row["outcome"]
+                in (ReportOutcome.FAILED.value, ReportOutcome.UNAVAILABLE.value)
+            ]
+            logger.warning(
+                "Senate refresh partial: found=%d parsed=%d paper_only=%d "
+                "unavailable=%d failed=%d; skipped reports: %s",
+                summary.found,
+                summary.parsed,
+                summary.paper_only,
+                summary.unavailable,
+                summary.failed,
+                "; ".join(problem_reports[:10]),
+            )
 
         normalized = (
             pd.concat(normalized_reports, ignore_index=True)
@@ -879,12 +909,13 @@ class SenateEFDSource:
         )
         logger.info(
             "Fetched %d Senate transactions from %d filings "
-            "(%d parsed, %d paper-only, %d unavailable)",
+            "(%d parsed, %d paper-only, %d unavailable, %d failed)",
             len(normalized),
             summary.found,
             summary.parsed,
             summary.paper_only,
             summary.unavailable,
+            summary.failed,
         )
         normalized.attrs["refresh_summary"] = {
             "found": summary.found,
@@ -1221,9 +1252,20 @@ class SenateEFDSource:
             raise SenateEFDError(
                 "ingestion_generation is required for Senate refresh persistence"
             )
-        if self.last_refresh_summary is None or not self.last_refresh_summary.complete:
+        if self.last_refresh_summary is None:
             raise SenateEFDError(
-                "A complete Senate report inventory is required before persistence"
+                "A Senate refresh summary is required before persistence"
+            )
+        if (
+            not self.last_refresh_summary.complete
+            and self.last_refresh_summary.parsed == 0
+            and self.last_refresh_summary.paper_only == 0
+        ):
+            raise SenateEFDError(
+                "Senate refresh has no parsed or paper-only reports to persist "
+                f"(found={self.last_refresh_summary.found}, "
+                f"unavailable={self.last_refresh_summary.unavailable}, "
+                f"failed={self.last_refresh_summary.failed})"
             )
         if len(self.report_inventory) != self.last_refresh_summary.found:
             raise SenateEFDError(
@@ -1644,9 +1686,25 @@ class SenateEFDSource:
                     f"{source_record_id}"
                 )
 
+        persistable_inventory = [
+            row
+            for row in self.report_inventory
+            if row["outcome"]
+            in {ReportOutcome.PARSED.value, ReportOutcome.PAPER_ONLY.value}
+        ]
+        if not self.last_refresh_summary.complete:
+            logger.warning(
+                "Persisting partial Senate refresh: %d/%d reports persisted "
+                "(%d unavailable, %d failed skipped)",
+                len(persistable_inventory),
+                self.last_refresh_summary.found,
+                self.last_refresh_summary.unavailable,
+                self.last_refresh_summary.failed,
+            )
+
         inserted = persist_refresh(
             transactions=df,
-            reports=pd.DataFrame(self.report_inventory),
+            reports=pd.DataFrame(persistable_inventory),
             source="senate_efd",
             chamber=Chamber.SENATE.value,
             ingestion_generation=self.ingestion_generation,
@@ -1654,7 +1712,7 @@ class SenateEFDSource:
         logger.info(
             "Persisted %d Senate eFD transactions and %d report outcomes",
             inserted,
-            len(self.report_inventory),
+            len(persistable_inventory),
         )
         return inserted
 

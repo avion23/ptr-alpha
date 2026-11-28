@@ -28,6 +28,9 @@ from analyzer.persistence.database import Database  # noqa: E402
 from analyzer.persistence.ownership import OwnershipError  # noqa: E402
 
 
+TERMINAL_OUTCOMES = frozenset({"accepted", "verified_empty", "needs_review", "blocked", "skipped"})
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -132,11 +135,18 @@ def main() -> int:
                 cov_before = ticker_coverage(db, session_docs)
                 log(f"batch {start // args.batch + 1}: reading {len(remaining)} filings")
                 report = reread_batch(db, data_dir, remaining, workers=args.workers, log=log)
-                finished = set(report["outcomes"])
+                finished = {
+                    doc_id for doc_id, state in report["outcomes"].items()
+                    if state in TERMINAL_OUTCOMES
+                }
                 after = canonical_counts(db, batch)
                 details = task_details(db, batch)
                 cov_reread = ticker_coverage(db, session_docs)
-                fill = fill_batch_tickers(db, data_dir, sorted(finished), manifests / f"fill-{now().replace(':', '')}.json", sec_file)
+                fill = (
+                    fill_batch_tickers(db, data_dir, sorted(finished), manifests / f"fill-{now().replace(':', '')}.json", sec_file)
+                    if finished
+                    else {"considered": 0, "applied": 0, "stale": 0, "conflict": 0}
+                )
                 cov_after = ticker_coverage(db, session_docs)
                 snapshot = db.publish_snapshot()
             remaining = [d for d in remaining if d not in finished]
@@ -155,9 +165,12 @@ def main() -> int:
                     stats.writerow([doc, report["outcomes"][doc], before.get(doc, 0), after.get(doc, 0), status, detail[:300]])
                 stats_file.flush()
             time.sleep(args.pause_seconds)  # a waiting writer can take the lock here
+            retry_waiting = [d for d in remaining if report["outcomes"].get(d) == "retry_wait"]
             if report["stopped"] and remaining:
                 log(f"lane stopped on consecutive failures; waiting {args.wait_seconds:.0f}s, then resuming")
                 time.sleep(args.wait_seconds)
+            elif retry_waiting:
+                log(f"{len(retry_waiting)} filings in retry_wait; resuming next session")
             elif remaining:
                 # Filings left without an outcome in a run that did not stop: do not loop forever.
                 log(f"{len(remaining)} filings had no outcome; moving on: {remaining[:5]}")

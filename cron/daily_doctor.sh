@@ -17,11 +17,11 @@ mkdir -p "$run_dir" "$(dirname "$heartbeat")"
 exec >>"$run_dir/run.log" 2>&1
 printf 'doctor cron start: %s UTC (repo %s @ %s)\n' \
     "$(date -u --iso-8601=seconds)" "$repo" "$git_sha"
-date -u +%s > "$heartbeat"
 cd "$repo"
 
 python3 scripts/doctor.py
 rc=$?
+date -u +%s > "$heartbeat"
 printf 'doctor cron done: exit=%d\n' "$rc"
 
 # Prune to the last 7 run dirs.

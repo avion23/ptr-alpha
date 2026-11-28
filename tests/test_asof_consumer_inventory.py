@@ -32,9 +32,6 @@ LOADERS = {
 
 # Exact exemptions, with reasons. Counts are AST sites, not source line numbers.
 EXEMPT = {
-    "scripts/audit_delta.py:read_house_db_sets": 2,  # Read-only delta audit: DB house rows vs official archives.
-    "scripts/audit_delta.py:read_senate_db_docs": 2,  # Read-only delta audit: DB senate rows vs eFD window.
-    "scripts/audit_delta.py:_read_ticker_tx": 2,  # Read-only delta audit: price coverage vs transaction spans.
     "scripts/backfill_tickers.py:_backfill_owned": 3,  # Owner-held current repair with row archival.
     "src/analyzer/ocr/ingestion.py:record_failed_ocr_attempt": 1,  # Ingestion provenance.
     "src/analyzer/ocr/ingestion.py:get_ocr_work_items": 3,  # Current OCR work queue.
@@ -43,17 +40,10 @@ EXEMPT = {
     "src/analyzer/ocr/ingestion.py:_verified_final_admission": 1,  # Owner-held exact current SQL rowset verification inside admission transaction.
     "src/analyzer/ocr/ingestion.py:record_parse_run": 1,  # Ingestion provenance.
     "src/analyzer/ocr/coordinator.py:run_pipeline": 1,  # Replay selects documents that lack canonical rows.
-    "scripts/reread_targets.py:reread_targets": 3,  # Read-only selection of filings that need a fresh vision read.
     "src/analyzer/ocr/coordinator.py:_has_canonical_rows": 1,  # Stored results and empty reads never replace a document that already has canonical rows.
     "src/analyzer/ocr/coordinator.py:_stored_result_blocker": 1,  # Determines whether only legacy first-gen rows are present.
-    "scripts/repair_ocr_amounts_lane_2026-11-17.py:repair_amounts": 1,  # One-off data repair reads the stored transactions table it rewrites.
-    "scripts/repair_ocr_rows_2026-11-17.py:main": 5,  # One-off data repair of stored OCR rows (archives what it removes).
-    "scripts/reread_diff.py:rows_by_doc": 1,  # Read-only before/after comparison of named filings.
-    "scripts/reread_diff.py:main": 2,  # Read-only before/after comparison outside the named filings.
     "scripts/reread_run.py:canonical_counts": 1,  # Per-batch row counts of the filings being re-read, for the progress log.
     "scripts/reread_run.py:ticker_coverage": 1,  # Per-batch ticker coverage of the filings being re-read, for the progress log.
-    "scripts/rank_ocr_rereads_2026-11-17.py:main": 2,  # Read-only re-read ranking over stored OCR rows.
-    "scripts/repair_ocr_amounts_lane_2026-11-17.py:main": 1,  # One-off data repair summary of the stored table.
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
     "scripts/normalize_expiry_dates_2026-11-18.py:main": 3,  # One-off data repair of the stored transactions table it rewrites (archives what it changes).
     "scripts/reparse_electronic_2026-11-18.py:vision_only_electronic": 1,  # Read-only selection of electronic filings whose canonical rows are all vision rows.

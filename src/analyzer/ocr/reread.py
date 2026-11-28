@@ -97,8 +97,7 @@ def reread_batch(
                     raise ValueError("worker returned a different work identity")
                 info = tasks[work.task_id]
                 streak = _failure_streak(work.lane, result.outcome, streak)
-                if streak >= MAX_ATTEMPTS_PER_RUN:
-                    stopped = True
+                stopped = streak >= MAX_ATTEMPTS_PER_RUN
                 receipt, predecessor = _register_receipt(db, result, Path(path))
                 last_attempt = info["attempts"] >= MAX_ATTEMPTS_PER_RUN
                 state = _ingest_registered(db, result, receipt, predecessor, base, None,

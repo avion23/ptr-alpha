@@ -139,11 +139,13 @@ class _Failed(Exception):
         message: str,
         raw: str | None = None,
         origin: str | None = None,
+        detail: str | None = None,
     ):
         super().__init__(message)
         self.kind = kind
         self.raw = raw  # transcript received before the failure, if any
         self.origin = origin
+        self.detail = detail
 
 
 def _read_failure(kind) -> FailureKind:
@@ -165,7 +167,11 @@ def _read_failure(kind) -> FailureKind:
 def _extract(work: WorkEnvelope, spool_dir: str, evidence: dict) -> tuple[list[dict], str | None, str | None]:
     """Read the bound artifact once: (rows, raw source, detail). Raises ``_Failed``."""
     if work.extraction_recipe != extraction_recipe(work.lane):
-        raise _Failed(FailureKind.WRONG_DOCUMENT, "extraction recipe changed")
+        raise _Failed(
+            FailureKind.WRONG_DOCUMENT,
+            "extraction recipe changed",
+            detail="extraction recipe changed",
+        )
     # Snapshot before subprocesses: hash, page count, rendering and parsing
     # all consume these same bytes, never a mutable original pathname.
     with common.snapshot_pdf(work.artifact_path) as snapshot:
@@ -270,7 +276,8 @@ def extract_document(work: WorkEnvelope, spool_dir: str) -> str:
         # Unclassified exceptions can contain complete model bodies; their text
         # is stored only in the evidence.
         if isinstance(exc, _Failed):
-            kind, raw, detail = exc.kind, exc.raw, f"{exc.kind.value}: {exc}"
+            kind, raw = exc.kind, exc.raw
+            detail = exc.detail if exc.detail is not None else f"{exc.kind.value}: {exc}"
         elif isinstance(exc, (OSError, subprocess.SubprocessError)):
             kind = FailureKind.TRANSIENT_IO
             detail = f"{kind.value}: {type(exc).__name__}; see result evidence"

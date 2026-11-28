@@ -20,7 +20,6 @@ exec >>"$run_dir/run.log" 2>&1
 printf 'prices cron start: %s UTC (repo %s @ %s)\n' \
     "$(date -u --iso-8601=seconds)" "$repo" "$git_sha"
 cd "$repo"
-printf 'attempt retention: automatic pruning disabled; operator-explicit GC only\n'
 
 # --merge-into is the consumption step: the refresh is only successful when
 # its prices and dividends are verifiably present in canonical afterwards
@@ -47,5 +46,8 @@ else
     printf 'snapshot failed: exit=%d\n' "$snapshot_rc"
     exit "$snapshot_rc"
 fi
+
+# Keep the newest 3 run dirs so old temp DBs cannot fill the disk.
+ls -1dt "$log_root"/* | tail -n +4 | xargs -r rm -rf --
 
 printf 'prices cron complete: %s UTC\n' "$(date -u --iso-8601=seconds)"

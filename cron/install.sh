@@ -12,11 +12,44 @@ apply=0
 
 block="$(sed "s|@REPO@|$repo|g" "$here/crontab.txt")"
 current="$(crontab -l 2>/dev/null || true)"
-stripped="$(printf '%s\n' "$current" |
-    awk '$0 == "# BEGIN insider-trading (managed block; rewritten by cron/install.sh)" {skip=1}
-         $0 == "# END insider-trading" {skip=0; next}
-         !skip')"
-candidate="$(printf '%s\n%s\n' "$stripped" "$block" | sed '/./,$!d')"
+stripped="$(printf '%s\n' "$current" | awk '
+    $0 == "# BEGIN insider-trading (managed block; rewritten by cron/install.sh)" {
+        skip_managed = 1; skip_header = 0; skip_disabled = 0; next
+    }
+    $0 == "# END insider-trading" {skip_managed = 0; next}
+    skip_managed {next}
+
+    $0 == "# Source of truth for this repo\x27s cron jobs (insider-trading)." {
+        skip_header = 1; skip_disabled = 0; next
+    }
+    skip_header {
+        if ($0 == "CRON_TZ=UTC") {skip_header = 0; next}
+        if ($0 ~ /^#/) {next}
+        skip_header = 0
+    }
+
+    $0 ~ /^# DISABLED 2026-10-18/ {
+        skip_disabled = 1; skip_header = 0; next
+    }
+    skip_disabled {
+        if ($0 ~ /^## /) {skip_disabled = 0; next}
+        if ($0 ~ /^#/) {next}
+        skip_disabled = 0
+    }
+
+    /^[[:space:]]*$/ {blanks = blanks $0 "\n"; next}
+    {
+        if (printed) {printf "%s", blanks}
+        blanks = ""
+        print
+        printed = 1
+    }
+')"
+if [[ -n "$stripped" ]]; then
+    candidate="$(printf '%s\n\n%s\n' "$stripped" "$block")"
+else
+    candidate="$block"
+fi
 
 printf '%s\n' '--- live crontab' "$current" '--- candidate crontab' "$candidate" |
     sed -n '1,200p'

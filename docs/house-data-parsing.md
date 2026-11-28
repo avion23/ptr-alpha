@@ -146,12 +146,23 @@ the stored rows; `transaction_count` is a write-time receipt and never decides
 admission (a repair that removed rows without re-counting hid 13,090 canonical
 rows on 2026-11-17). A filing whose only read
 failed stays `needs_review` until it is named again
-(`pipeline --refresh-recipe --extract-doc-id ...`, selection in
-`scripts/reread_targets.py`), which queues one more attempt. A fresh validated
-read of a filing whose canonical rows are legacy first-generation OCR rows
-(no ingestion generation, no chamber) replaces them.
+(`pipeline --refresh-recipe --extract-doc-id ...`), which queues one more attempt;
+a `blocked` task with detail `'extraction recipe changed'` is also requeued by
+`--refresh-recipe --extract-doc-id ...`, whereas generic `blocked` states
+(missing artifact, wrong document) stay permanent. `pipeline --replay-stored`
+re-ingests stored results for unresolved documents without canonical rows. To
+explicitly re-read named already-canonical scanned filings and archive replaced
+rows to `transaction_versions`, use `scripts/reread_run.py` (`analyzer.ocr.reread`).
+A fresh validated read of a filing whose canonical rows are legacy
+first-generation OCR rows (no ingestion generation, no chamber) replaces them.
 
-For reparses, `preserve_existing_fields()` can carry forward an existing ticker or raw amount only when the old value is unambiguous for the transaction identity. It does not guess across conflicting historical rows.
+When registering a new House archive generation, `_carry_forward_house_rowsets()`
+rebinds unchanged filings' `transactions` and `ticker_overlay` rows in-place to
+the new `generation_id` (preserving original row IDs, `created_at`, and overlay
+`applied_at` rather than duplicating rows across generations). For explicit
+reparses, `preserve_existing_fields()` can carry forward an existing ticker or
+raw amount only when the old value is unambiguous for the transaction identity.
+It does not guess across conflicting historical rows.
 
 `Database.replace_transactions_for_docs()` is the persistence boundary:
 
@@ -207,7 +218,7 @@ The text path should do as much work as possible, but **uncertainty must not be 
 Run:
 
 ```bash
-ptr-alpha --verbose parse --year 2026
+PYTHONPATH=$PWD/src python3 -m analyzer.cli --verbose parse --year 2026
 ```
 
 Useful parser debug records now include bounded messages such as:

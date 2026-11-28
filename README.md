@@ -1,6 +1,6 @@
 # PTR Alpha
 
-PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. `recommend` has one stock-edge ranking; when tau² is zero or posterior estimation fails, it prints the reason and uses the raw fallback with the seller floor rather than withholding the list. With no matured units, it reports an empty list. These are research signals, not claims that any member used inside information or that a recommendation will be profitable.
+PTR Alpha ingests **public congressional financial disclosures**, resolves transactions to members and tickers, joins market prices, and estimates member purchase performance. `recommend` has one stock-edge ranking; when tau² is zero or posterior estimation fails, it prints a warning, sets every edge to zero, and orders by buyer count rather than withholding the list. With no active buyers, it reports an empty list. These are research signals, not claims that any member used inside information or that a recommendation will be profitable.
 
 ## What the project is for
 
@@ -25,14 +25,14 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/download.py` | House metadata/PDF acquisition and parse orchestration |
 | `src/analyzer/senate_efd.py` | Official Senate eFD ingestion |
 | `src/analyzer/parsing/cascade.py`, `src/analyzer/parsing/` | Deterministic PDF/table text extraction |
-| `src/analyzer/persistence/` | `database.py` (connection, writer lock, snapshot publishing), `schema.py` (tables and migrations), `canonical_view.py` (the as-of canonical view), and one repository per table family |
-| `src/analyzer/price_source.py`, `persistence/price_repository.py` | Price fetch, the generation store (the only price store), the one scale-agreement check and merge |
+| `src/analyzer/persistence/` | `database.py` (connection, bounded writer lock, snapshot publishing, in-place House carry-forward rebinding), `ownership.py` (exclusive `flock` lease and read snapshot resolution), `schema.py` (tables and migrations), `canonical_view.py` (the as-of canonical view), and one repository per table family |
+| `src/analyzer/price_source.py`, `persistence/price_repository.py` | Price fetch, the generation store (the only price store), `2e-2` cross-fetch path check, `UNKNOWN` promotion on valid fetch, merge, and automatic pruning of unserved generations |
 | `src/analyzer/excess_return.py` | The one return calculation (Q1, Q2) |
 | `src/analyzer/member_score.py`, `src/analyzer/member_score_eval.py` | Bayesian member posterior, summed stock signal, and walk-forward validity measurements |
-| `src/analyzer/trade_eligibility.py` | Which rows are usable equity purchases or sales, with the exclusion reason |
-| `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), row validation and admission |
+| `src/analyzer/trade_eligibility.py` | Which rows are usable equity or option trades, with the exclusion reason |
+| `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), explicit re-read (`reread.py`), row validation and admission |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
-| `scripts/` | Price refresh and certification, doctor, Senate sweep, audit and one-off migration tools |
+| `scripts/` | Price refresh/compaction/certification, `doctor.py`, Senate sweep, reread runner, and audit/migration tools |
 | `cron/` | The three scheduled jobs (weekly prices, House acquisition, daily doctor); `cron/crontab.txt` is the source of truth, see `cron/README.md` |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |
@@ -74,7 +74,7 @@ For `recommend --as-of t`, a purchase (or sale) is active when it was disclosed 
 edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0)
 ```
 
-where `A_buy`, `A_put` and `A_sell` mark active member-stock purchases, put purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). `recommend` ranks by this edge and reports uncertainty and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 or no score can be estimated, `recommend` prints a warning, every edge is 0 and stocks are ordered by their number of buyers; the list is never withheld. `recommend` reads the database read-only and appends one decision receipt under `<data-dir>/recommendations/`. The signal assumes conditionally independent buyers and a log-linear propensity model; herding can cause it to overcount.
+where `A_buy`, `A_put` and `A_sell` mark active member-stock purchases, put purchases and sales, and `m` is the member posterior mean (only an above-average seller counts against a stock). `recommend` ranks by this edge and prints `expected_excess` (`mu + edge`), `edge_sd`, `p_above_mu`, and entry/current prices. The entry rule is decided: `below_entry` is true when the current close is at or below the members' mean entry close. When tau^2 is 0 or no score can be estimated, `recommend` prints a warning, every edge is 0 and stocks are ordered by their number of buyers; the list is never withheld. `recommend` is strictly read-only on the database and writes no output files. The signal assumes conditionally independent buyers and a log-linear propensity model; herding can cause it to overcount.
 
 ## Return math and first-principles boundary
 
@@ -134,29 +134,24 @@ The local deterministic cascade does not perform image OCR. See [`docs/house-dat
 
 ## CLI
 
-Use a provisioned Python interpreter with this project's dependencies installed.
-For this checkout, the verification interpreter is
-`/home/ubuntu/insider-trading/.venv/bin/python`; the `ptr-alpha` examples below
-assume that environment's command is on `PATH`. A system `python3` may not have
-the project dependencies. Set up missing dependencies through the project's
-normal environment setup rather than bypassing OS-managed Python protections.
+Run the CLI directly with system `python3` from the repository root (`PYTHONPATH=$PWD/src`):
 
 Common commands:
 
 | Command | Purpose |
 | --- | --- |
-| `ptr-alpha fetch --year 2026` | Acquire/reconcile official House archive PDFs |
-| `ptr-alpha parse --year 2026` | Parse cached House PDFs into a generation |
-| `ptr-alpha parse --year 2026 --glm-workers 1` | The same with one billable Z.AI vision lane slot for filings the parser cannot read |
-| `ptr-alpha refresh --year 2026` | Official House fetch + deterministic parse (the cron job runs this; it calls no vision model) |
-| `ptr-alpha fill-tickers --manifest NEW.json [--sec-file FILE] [--data-dir data] [--dry-run]` | Fill missing canonical tickers by name against the current snapshot and SEC file; writes a new source-bound manifest and publishes one snapshot when a fill was applied (none when nothing changed) |
-| `ptr-alpha fetch-senate-efd ...` | Fetch official Senate eFD records |
-| `ptr-alpha member-score --as-of 2026-11-01 [--sources S] [--benchmark B] [--horizon D]` | Estimate members' Q1 purchase-return posteriors; prints the data-quality share of usable purchase rows |
-| `ptr-alpha recommend --as-of 2026-11-01 --top 25 [--sources S] [--benchmark B] [--horizon D]` | Rank active stocks by summed member posterior edge; appends a decision receipt |
-| `ptr-alpha member-score-eval [--sources S] [--benchmark B] [--horizon D]` | Measure member persistence, follower capture, calibration and stock adding-up for the same score; reports measurements, not a verdict |
-| `ptr-alpha pipeline --status [--year Y]` | Published document status; under `--year` the work queue counts are still global and printed as `work_all_years` |
-| `ptr-alpha pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |
-| `ptr-alpha health` | Candidate-window coverage and end-product freshness |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli fetch --year 2026` | Acquire/reconcile official House archive PDFs |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli parse --year 2026` | Parse cached House PDFs into a generation |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli parse --year 2026 --glm-workers 1` | The same with one billable Z.AI vision lane slot for filings the parser cannot read |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli refresh --year 2026` | Official House fetch + deterministic parse (the cron job runs this; it calls no vision model) |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli fill-tickers --manifest NEW.json [--sec-file FILE] [--data-dir data] [--dry-run]` | Fill missing canonical tickers by name against the current snapshot and SEC file; writes a new source-bound manifest and publishes one snapshot when a fill was applied (none when nothing changed) |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli fetch-senate-efd ...` | Fetch official Senate eFD records |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli member-score --as-of 2026-11-01 [--sources S] [--benchmark B] [--horizon D]` | Estimate members' Q1 purchase-return posteriors; prints the data-quality share of usable purchase rows |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli recommend --as-of 2026-11-01 --top 25 [--sources S] [--benchmark B] [--horizon D]` | Rank active stocks by summed member posterior edge (read-only; prints `expected_excess` alongside `edge`) |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli member-score-eval [--sources S] [--benchmark B] [--horizon D]` | Measure member persistence, follower capture, calibration and stock adding-up (matching `recommend`, including active sales and per-stock buyer deduplication); reports measurements, not a verdict |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli pipeline --status [--year Y]` | Published document status; under `--year` every count covers the named years |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli pipeline --year 2026` | Run the durable document coordinator (Z.AI vision lane for scanned filings), or inspect its status |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli health` | Candidate-window coverage and end-product freshness |
 
 `member-score`, `recommend`, `member-score-eval` and `health` read a pinned published
 database version when publication is configured, not the writer's working file.
@@ -165,37 +160,36 @@ read the working database. Unowned standalone databases without publication
 remain readable. Fetch/parse/refresh/fill-tickers are mutating paths; `fill-tickers` applies its new manifest and publishes one snapshot when at least one fill was applied.
 
 The database is single-owner, not a collection of independent writer services.
-Writable `Database` instances acquire ownership before connecting. Raw repair
-and promotion tools acquire the same maintenance lease, including filesystem
-replacement. One writer at a time: if the lock is busy, wait until it is released and
-retry, then publish a fresh snapshot. Never bypass the lease or infer
-permission from a process-name scan. Maintenance edits to a working
-database do not by themselves replace an already published read version.
+Writable `Database` instances acquire ownership (`database_owner`) with a bounded
+wait (`wait_seconds`, default 30s; 60s for `merge_price_database`) before
+connecting. Raw repair and promotion tools acquire the same exclusive `flock`
+lease. One writer at a time: if the lock remains busy past the timeout, wait and
+retry, then publish a fresh snapshot. Never bypass the lease, remove the lock
+file, or use `pgrep` to infer permission. Maintenance edits to a working database
+do not by themselves replace an already published read version.
 
 `scripts/certify_price_generations.py` dry-runs on a pinned published snapshot.
-Its `--apply` mode instead acquires the maintenance lease, makes a reflink copy of
+Its `--apply` mode instead acquires the writer lease, makes a reflink copy of
 the database under `data/backups/`, then computes, validates, and applies its plan
-using one working-database connection. A plan
-computed from an older published version is never reused for mutation. If
-the lock is busy, wait until it is released and retry; do not retry against a
-snapshot as a write substitute.
+using one working-database connection. A plan computed from an older published
+version is never reused for mutation.
 
 ## Data quality and validation status
 
-Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results) and `worklog.csv`. Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
+Current numbers and the latest validity measurements are in [`docs/core-algorithm.md`](docs/core-algorithm.md#results). Measurements are reported next to the ranking; they do not decide whether `recommend` prints one.
 
 ## Documentation
 
 - [`docs/core-algorithm.md`](docs/core-algorithm.md): member posterior, stock signal, and walk-forward validity checks.
 - [`docs/house-data-parsing.md`](docs/house-data-parsing.md): current House parser and persistence behavior.
 - [`docs/house-ingestion-error-catalog.md`](docs/house-ingestion-error-catalog.md): current ingestion risk register.
+- [`docs/option-scoring-spec.md`](docs/option-scoring-spec.md): option classification and delta-one scoring specification.
 
 ## Tests
 
 ```bash
-PYTHON="${PYTHON:-/home/ubuntu/insider-trading/.venv/bin/python}"
 default_status=0; slow_status=0
-PYTHONPATH=$PWD/src "$PYTHON" -m pytest -q || default_status=$?
-PYTHONPATH=$PWD/src "$PYTHON" -m pytest -q -m slow || slow_status=$?
+PYTHONPATH=$PWD/src python3 -m pytest -q || default_status=$?
+PYTHONPATH=$PWD/src python3 -m pytest -q -m slow || slow_status=$?
 test "$default_status" -eq 0 && test "$slow_status" -eq 0
 ```

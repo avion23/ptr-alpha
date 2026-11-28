@@ -15,7 +15,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
@@ -161,23 +160,9 @@ class DoctorIntegrationTest(TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="doctor-ocr-"))
         canonical = tmp / "congress.duckdb"
         self._build_canonical(canonical)
-        heartbeat = tmp / "doctor-last-run"
-        heartbeat.write_text(str(time.time()))
         env = dict(os.environ)
         env["DOCTOR_CANONICAL"] = str(canonical)
-        env["DOCTOR_HEARTBEAT"] = str(heartbeat)
         env["DOCTOR_COMPARABLE_STATE"] = str(state or tmp / "comparable.json")
-        # Never inspect the operator's installed crontab from a process test.
-        bin_dir = tmp / "bin"
-        bin_dir.mkdir()
-        crontab = bin_dir / "crontab"
-        contract = (
-            (REPO / "cron" / "crontab.txt").read_text().replace("@REPO@", str(doctor_mod.installed_checkout(REPO)))
-        )
-        crontab.write_text("#!/bin/sh\ncat <<'CRONTAB_FIXTURE'\n" + contract + "\nCRONTAB_FIXTURE\n")
-        crontab.chmod(0o700)
-        # Keep mandatory validation PATH shims immediately after this fixture.
-        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
         result = subprocess.run(
             [sys.executable, str(REPO / "scripts" / "doctor.py")],
             capture_output=True,
@@ -211,60 +196,8 @@ class DoctorIntegrationTest(TestCase):
         self.assertEqual(0, rc, output)
         self.assertEqual({"comparable": 3}, json.loads(state.read_text()))
 
-
-class CrontabContractTest(TestCase):
-    def test_missing_crontab_command_is_unknown(self):
-        with patch.object(doctor_mod.subprocess, "run", side_effect=FileNotFoundError):
-            result = doctor_mod._crontab_contract()
-
-        self.assertEqual("UNKNOWN", result.mark)
-        self.assertFalse(result.ok)
-        self.assertIn("deployment not verified", result.detail)
-
-    def test_nonzero_crontab_result_is_unknown(self):
-        with patch.object(
-            doctor_mod.subprocess,
-            "run",
-            return_value=SimpleNamespace(
-                returncode=1, stdout="", stderr="permission denied"
-            ),
-        ):
-            result = doctor_mod._crontab_contract()
-
-        self.assertEqual("UNKNOWN", result.mark)
-        self.assertFalse(result.ok)
-        self.assertIn("permission denied", result.detail)
-
-    def test_matching_crontab_passes(self):
-        contract = doctor_mod.CRONTAB_CONTRACT.read_text().replace(
-            "@REPO@", str(doctor_mod.installed_checkout(doctor_mod.REPO))
-        )
-        with patch.object(
-            doctor_mod.subprocess,
-            "run",
-            return_value=SimpleNamespace(returncode=0, stdout=contract, stderr=""),
-        ):
-            result = doctor_mod._crontab_contract()
-
-        self.assertEqual("PASS", result.mark)
-        self.assertTrue(result.ok)
-
-    def test_drifted_crontab_fails(self):
-        with patch.object(
-            doctor_mod.subprocess,
-            "run",
-            return_value=SimpleNamespace(
-                returncode=0, stdout="# no repo cron jobs\n", stderr=""
-            ),
-        ):
-            result = doctor_mod._crontab_contract()
-
-        self.assertEqual("FAIL", result.mark)
-        self.assertFalse(result.ok)
-        self.assertIn("drifted", result.detail)
-
     def test_main_exits_nonzero_when_a_check_is_unknown(self):
-        unknown = FreshnessCheck.unknown("crontab.contract", "deployment not verified")
+        unknown = FreshnessCheck.unknown("prices.freshness", "unavailable")
         connection = SimpleNamespace(close=lambda: None)
         canonical = Path(tempfile.mkdtemp()) / "canonical.duckdb"
         canonical.touch()

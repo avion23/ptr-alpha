@@ -537,11 +537,10 @@ _CANONICAL_DATE_OPTION = typer.Option(
     None, help="Replay frame: rows promoted by this date (YYYY-MM-DD; default today)"
 )
 _SOURCES_OPTION = typer.Option(
-    "electronic",
+    "all",
     "--sources",
-    help="Filings used: electronic (electronic House + Senate; default), scanned "
-    "(scanned House only) or all. Scanned rows are left out by default because a hand "
-    "audit found a wrong field in 51% of them (docs/core-algorithm.md, Data source)",
+    help="Filings used: all (electronic + scanned House + Senate; default), "
+    "electronic (excludes scanned House filings), or scanned (scanned House only)",
 )
 _HORIZON_OPTION = typer.Option(
     None, "--horizon", help="Outcome horizon in calendar days (default 180)"
@@ -955,7 +954,7 @@ def health(
     at least one chamber is missing or has no disclosure inside the requested
     window, which should trigger a refresh/investigation in operations.
     End-product freshness is always printed; pass --strict-freshness to make
-    its failures part of the exit code (the daily doctor cron is strict by
+    its failures part of the exit code (scripts/doctor.py is strict by
     default).
     """
     if window_days < 1:

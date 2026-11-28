@@ -563,13 +563,14 @@ def test_cli_recommend_sources_option_is_printed_and_selects_episodes(monkeypatc
     episodes.loc[scanned, "ticker"] = "SCAN" + episodes.loc[scanned, "ticker"]
     default = _cli(monkeypatch, tmp_path, episodes, ["recommend", "--as-of", "2018-12-20", "--top", "500"])
     assert default.exit_code == 0, default.output
-    assert "sources: electronic" in default.output and "SCANT34_0" not in default.output
-    assert "active purchases in the other sources, not used: 9" in default.output
-    everything = _cli(
-        monkeypatch, tmp_path, episodes, ["recommend", "--as-of", "2018-12-20", "--top", "500", "--sources", "all"]
+    assert "sources: all" in default.output and "SCANT34_0" in default.output
+    assert "(scan)" in default.output
+    electronic = _cli(
+        monkeypatch, tmp_path, episodes, ["recommend", "--as-of", "2018-12-20", "--top", "500", "--sources", "electronic"]
     )
-    assert "sources: all" in everything.output and "SCANT34_0" in everything.output
-    assert "(scan)" in everything.output
+    assert electronic.exit_code == 0, electronic.output
+    assert "sources: electronic" in electronic.output and "SCANT34_0" not in electronic.output
+    assert "active purchases in the other sources, not used: 9" in electronic.output
     bad = _cli(monkeypatch, tmp_path, episodes, ["recommend", "--as-of", "2018-12-20", "--sources", "paper"])
     assert bad.exit_code == 1 and "--sources must be" in bad.output
 
@@ -798,12 +799,12 @@ def test_cli_scoring_commands_share_sources_and_benchmark_options(monkeypatch, t
     monkeypatch.setattr("analyzer.member_score_data.add_follower_returns", lambda db, frame, horizon: frame)
     for command in (["member-score", "--as-of", "2018-12-20"], ["recommend", "--as-of", "2018-12-20"],
                     ["member-score-eval"]):
-        result = _cli(monkeypatch, tmp_path, episodes, [*command, "--sources", "all", "--benchmark", "spy"])
+        result = _cli(monkeypatch, tmp_path, episodes, [*command, "--sources", "electronic", "--benchmark", "spy"])
         assert result.exit_code == 0, result.output
-        assert "sources: all" in result.output and "vs SPY" in result.output
+        assert "sources: electronic" in result.output and "vs SPY" in result.output
         assert "data quality, purchase rows with person id, resolved ticker and price series" in result.output
         bad = _cli(monkeypatch, tmp_path, episodes, [*command, "--benchmark", "gold"])
         assert bad.exit_code == 1 and "--benchmark must be" in bad.output
     default = _cli(monkeypatch, tmp_path, episodes, ["member-score-eval"])
-    assert "sources: electronic" in default.output
+    assert "sources: all" in default.output
     assert "vs the stock's sector ETF (SPY for 0 of" in default.output

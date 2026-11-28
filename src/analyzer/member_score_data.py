@@ -408,7 +408,7 @@ def load_priced_episodes(
     people: list[dict],
     canonical_date: date,
     horizon_days: int = HORIZON_DAYS,
-    benchmark: Benchmark = Benchmark.SPY,
+    benchmark: Benchmark = Benchmark.SECTOR,
 ):
     """Return (priced episodes, person names, row funnel) from a read-only db.
 

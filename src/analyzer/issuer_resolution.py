@@ -18,15 +18,7 @@ from analyzer.persistence.price_repository import previous_nyse_session
 from analyzer.ticker_resolver import TickerResolver, _normalize_trade_date
 
 # True renames only: no acquired security inherits its acquirer's issuer ID.
-RENAMES = {
-    **TickerResolver.RENAME_MAP,
-    # https://www.sec.gov/Archives/edgar/data/1140536/000119312522004045/d267396d8k.htm
-    "WLTW": ("WTW", "2022-01-10"),
-    # https://www.cnh.com/media/press_releases/2024/may/CNH-is-changing-its-NYSE-ticker-symbol-to-CNH-on-May-20
-    "CNHI": ("CNH", "2024-05-20"),
-    # https://www.cencora.com/newsroom/amerisourcebergen-becomes-cencora
-    "ABC": ("COR", "2023-08-30"),
-}
+RENAMES = TickerResolver.RENAME_MAP
 # https://www.sec.gov/Archives/edgar/data/1166691/000095010315009516/dp61838_8k.htm
 # CMCSK was Class A Special, NOT Comcast's privately held Class B.
 COMCAST_CLASS_END = date(2015, 12, 11)

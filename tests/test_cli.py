@@ -69,14 +69,14 @@ class TestCliApp(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(json.loads(result.output), summary)
 
-    def test_help_names_the_zai_vision_lane_and_the_receipt(self):
+    def test_help_names_the_zai_vision_lane_and_read_only_recommend(self):
         parse_help = self.runner.invoke(app, ["parse", "--help"]).output
         self.assertIn("Z.AI", parse_help)
         self.assertNotIn("emini", parse_help)
         self.assertIn("Z.AI", self.runner.invoke(app, ["pipeline", "--help"]).output)
         recommend_help = " ".join(self.runner.invoke(app, ["recommend", "--help"]).output.split())
-        self.assertIn("appends one decision receipt", recommend_help)
-        self.assertNotIn("(read-only)", recommend_help)
+        self.assertIn("Read-only.", recommend_help)
+        self.assertNotIn("decision receipt", recommend_help)
 
     def setUp(self):
         self.runner = CliRunner()

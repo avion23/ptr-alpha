@@ -7,13 +7,15 @@ transaction date + HORIZON_DAYS (180) calendar days. Sales, follower returns
 and portfolio returns do not enter the member score.
 
 Population: Congress purchases (sources house_pdf, gemini_ocr, senate_efd);
-call-option purchases count as purchases of the underlying (episode flag
-``option``); puts, exchanges, Form 4 and 13F rows are excluded. An episode is
-(person, resolved ticker, transaction date); refilings keep the earliest
-disclosure date. Each episode carries ``scanned``: True when every row behind it
-comes from a scanned House filing (doc id starting 8 or 9). ``SourceSet``
-selects which episodes a run uses; the default leaves scanned episodes out
-(measured reason in docs/core-algorithm.md, "Data source").
+call-option purchases count as long purchases of the underlying (``side = +1``)
+and put-option purchases count as short bets against it (``side = -1``, episode
+flag ``option``); sold puts, exercises, exchanges, Form 4 and 13F rows are
+excluded. An episode is (person, resolved ticker, transaction date, side);
+refilings keep the earliest disclosure date. Each episode carries ``scanned``:
+True when every row behind it comes from a scanned House filing (doc id
+starting 8 or 9). ``SourceSet`` selects which episodes a run uses; the default
+leaves scanned episodes out (measured reason in docs/core-algorithm.md, "Data
+source").
 
 Member model (two-level normal, empirical Bayes). The unit is a member-month:
 x_im = mean winsorised Q1 of the k_im distinct tickers member i bought in
@@ -34,11 +36,13 @@ Stock model. Stock k has an unknown excess return alpha_k with prior
 N(a0, s0^2). Member i's propensity to buy k is log-linear in alpha_k, so
 alpha_k | {i buys} ~ N(a0 + (theta_i - a0), s0^2), and for buyers B_k that are
 independent given alpha_k the shifts add. a0 := mu, s0^2 := s_u^2 + s_e^2.
-With A_buy and A_sell the stocks x members 0/1 matrices of active purchases and
-sales (one entry per member and stock, however many rows the member filed):
-edge = A_buy (m - mu) - A_sell max(m - mu, 0), edge_var = A_buy v + A_sell (v
-where m > mu). A purchase or sale is active while disclosure date <= as_of <=
-disclosure date + ACTIVE_DAYS. Members without a posterior contribute 0.
+With A_buy, A_put and A_sell the stocks x members 0/1 matrices of active long
+purchases, active put purchases (members whose net side on the stock is
+negative) and sales (one entry per member and stock, however many rows the
+member filed): edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0),
+edge_var = (A_buy + A_put) v + A_sell (v where m > mu). A purchase or sale is
+active while disclosure date <= as_of <= disclosure date + ACTIVE_DAYS. Members
+without a posterior contribute 0.
 """
 
 from __future__ import annotations

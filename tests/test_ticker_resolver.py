@@ -109,10 +109,28 @@ class TestTickerResolver(unittest.TestCase):
             with self.subTest(ticker=ticker):
                 self.assertEqual(self.resolver.resolve(ticker).status, "unverified")
 
+    def test_unified_rename_map_dates_and_shared_issuer_map(self):
+        from analyzer.issuer_resolution import RENAMES
+
+        self.assertIs(RENAMES, TickerResolver.RENAME_MAP)
+        cases = [
+            ("ANTM", "ELV", date(2022, 6, 27), date(2022, 6, 28)),
+            ("MMC", "MRSH", date(2026, 1, 13), date(2026, 1, 14)),
+            ("WLTW", "WTW", date(2022, 1, 9), date(2022, 1, 10)),
+            ("CNHI", "CNH", date(2024, 5, 19), date(2024, 5, 20)),
+            ("ABC", "COR", date(2023, 8, 29), date(2023, 8, 30)),
+        ]
+        for old, new, before_day, on_day in cases:
+            with self.subTest(old=old, new=new):
+                before = self.resolver.resolve(old, before_day)
+                after = self.resolver.resolve(old, on_day)
+                self.assertEqual((before.price_symbol, before.status), (old, "pre_rename"))
+                self.assertEqual((after.price_symbol, after.status), (new, "renamed"))
+
     def test_real_pdf_pseudo_canaries_are_quarantined(self):
         # 20034095/20034670: ALLI was stale parse text for ARLP.
         # 20030630: MATT was a Matthews International mutual fund, not Mattel.
-        for ticker in ("ALLI", "MATT", "SP", "THE", "NEW"):
+        for ticker in ("ALLI", "MATT", "THE", "NORT", "SOUT", "MICH", "WISC", "MARY", "CITI", "BANK", "BERK", "KING", "TIPS"):
             with self.subTest(ticker=ticker):
                 result = self.resolver.resolve(ticker)
                 self.assertEqual(result.price_symbol, ticker)
@@ -120,6 +138,31 @@ class TestTickerResolver(unittest.TestCase):
                 self.assertFalse(
                     self.resolver.is_strategy_eligible(ticker, date(2025, 1, 1))
                 )
+
+    def test_real_listed_contextual_tokens_quarantine_only_on_parser_artifacts(self):
+        for ticker in ("DEL", "SP", "EAST", "FUND", "AMER", "LAKE", "NEW", "PORT"):
+            with self.subTest(bare=ticker):
+                self.assertEqual(self.resolver.resolve(ticker).status, "unverified")
+        self.assertEqual(
+            self.resolver.resolve("DEL", asset_description="Deltic Timber Corporation (DEL)").status,
+            "unverified",
+        )
+        self.assertEqual(
+            self.resolver.resolve("DEL", asset_description="A.O. SMITH CORP (DEL) CMN").status,
+            "quarantined",
+        )
+        self.assertEqual(
+            self.resolver.resolve("SP", asset_description="SP Plus Corporation (SP)").status,
+            "unverified",
+        )
+        self.assertEqual(
+            self.resolver.resolve("SP", asset_description="SP").status,
+            "quarantined",
+        )
+        self.assertEqual(
+            self.resolver.resolve("NEW", asset_description="MUNI BOND FILING STATUS: New").status,
+            "quarantined",
+        )
 
     def test_verified_roblox_parser_artifact(self):
         result = self.resolver.resolve("ROBL")

@@ -18,12 +18,13 @@ month, so no history window overlaps them.
    disclosure month: what someone acting on publication could capture.
 3. Calibration and stock adding-up, both in pp per pp (1 under the model).
    Calibration: the member cross-sections of check 1 with the posterior mean
-   unscaled. Adding-up: per transaction month and stock, edge = sum over the
-   month's distinct buyers of (m_i - mu); outcome = mean winsorised Q1 of the
-   month's purchases of the stock. Both are one pooled regression with month
-   fixed effects and month-clustered standard errors: months in which the
-   scores barely differ then carry little weight instead of an exploding
-   monthly slope (the Fama-MacBeth form had a standard error of 2.4 to 11.6).
+   unscaled. Adding-up: per transaction month and stock, edge = ``stock_signal``
+   over the month's purchases and (when supplied) sales; outcome = mean over
+   distinct buyers of each buyer's mean winsorised underlying excess return
+   for the stock. Both are one pooled regression with month fixed effects and
+   month-clustered standard errors: months in which the scores barely differ
+   then carry little weight instead of an exploding monthly slope (the
+   Fama-MacBeth form had a standard error of 2.4 to 11.6).
 4. Split-half. Each member with >= 5 traded months in each half: correlation
    across members of the mean of the first half of their member-months with the
    mean of the rest, next to the value the fitted model implies.
@@ -150,18 +151,27 @@ def pooled_slope(sample: pd.DataFrame, x: str) -> dict:
     }
 
 
-def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
+def walk_forward(
+    episodes: pd.DataFrame, sales: pd.DataFrame | None = None
+) -> dict[str, pd.DataFrame]:
     """Monthly cross-sections for checks 1-3, each scored with the model known at the month start.
 
     Returns ``members`` (month, person_id, x_score, y: the member's mean
     winsorised Q1 of purchases made in the month, precision: the model's
     1 / variance of that mean), ``followers`` (the same with
     y = mean winsorised Q2 of purchases DISCLOSED in the month; empty without a
-    ``q2`` column) and ``stocks`` (month, ticker, x: summed edge, n_buyers, y).
+    ``q2`` column) and ``stocks`` (month, ticker, x: summed edge including
+    ``sales`` when supplied, n_buyers, y: mean over distinct buyers of each
+    buyer's mean winsorised underlying excess return).
     Every frame carries between_member_variance_detected.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
     traded = priced["transaction_date"].dt.to_period("M")
+    sold_months = (
+        pd.to_datetime(sales["transaction_date"]).dt.to_period("M")
+        if sales is not None and len(sales)
+        else None
+    )
     has_q2 = "q2" in episodes.columns
     followed = episodes.loc[episodes["q2"].notna()] if has_q2 else episodes.iloc[0:0]
     disclosed = followed["disclosure_date"].dt.to_period("M")
@@ -195,11 +205,18 @@ def walk_forward(episodes: pd.DataFrame) -> dict[str, pd.DataFrame]:
         bought = priced.loc[traded == month]
         if len(bought):
             members.append(cross_section(bought, "q1"))
-            signal = stock_signal(bought.assign(q1_entry_close=math.nan), table, hyper)
+            sold = sales.loc[sold_months == month] if sold_months is not None else None
+            signal = stock_signal(bought.assign(q1_entry_close=math.nan), table, hyper, sold)
             signal = signal.loc[signal["n_scored"] >= 1]
-            # The stock's own excess return: a put's q1 is the negative of it.
+            # The stock's own excess return (a put's q1 is the negative of it),
+            # winsorised on the underlying return and averaged per (person, ticker)
+            # first so each member counts once per stock, matching stock_signal.
+            stock_excess = (bought["q1"] * bought["side"]).clip(*limits)
             outcome = (
-                (bought["q1"].clip(*limits) * bought["side"]).groupby(bought["ticker"]).mean()
+                stock_excess.groupby([bought["person_id"], bought["ticker"]])
+                .mean()
+                .groupby("ticker")
+                .mean()
             )
             stocks.append(
                 pd.DataFrame(

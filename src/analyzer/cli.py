@@ -698,8 +698,7 @@ def recommend(
 ):
     """Rank stocks by summed member edge.
 
-    Reads the database read-only and appends one decision receipt under
-    <data-dir>/recommendations/ (a rerun of the same decision writes nothing).
+    Read-only.
 
     Purchases and sales are active from disclosure through disclosure
     date + 90 days; a member counts once per stock; a sale counts against the
@@ -797,47 +796,18 @@ def recommend(
     signal["members_scored/unscored"] = signal["n_scored"].astype(str) + "/" + signal["n_unscored"].astype(str)
     shown = signal.head(top).rename(columns={"p_above_baseline": "p_above_mu"}).reset_index()
     print(
-        shown[["ticker", "edge", "edge_sd", "p_above_mu", "members_scored/unscored", "n_put_buyers", "n_sellers",
+        shown[["ticker", "edge", "expected_excess", "edge_sd", "p_above_mu", "members_scored/unscored", "n_put_buyers", "n_sellers",
                "entry_ref", "current", "ratio", "below_entry",
                "buyers", "put_buyers", "sellers"]].to_string(
             index=False, float_format=lambda x: f"{x:.3f}"
         )
     )
     print(
-        f"edge, edge_sd: pp over mu per {horizon_days} days; p_above_mu: P(stock excess return > mu); "
+        f"edge, edge_sd: pp over mu per {horizon_days} days; expected_excess: mu + edge (pp over benchmark); "
+        "p_above_mu: P(stock excess return > mu); "
         "buyers and sellers show (m - mu), each member once per stock; a seller's (m - mu) counts "
         "against the stock, as does a put buyer's (put_buyers); below_entry: current <= entry_ref (no_current / no_entry when a price is missing). "
         "Validity of the score: run member-score-eval"
-    )
-    # Receipt failures remain visible, but never withhold the ranked list.
-    from analyzer.decision_receipts import record_recommend_safely
-
-    record_recommend_safely(
-        data_dir,
-        decision.date(),
-        shown,
-        {
-            "sources": source_set.value,
-            "benchmark": bench.value,
-            "horizon_days": horizon_days,
-            "mu": None if hyper is None else float(hyper["mu"]),
-            "tau": None if hyper is None else float(hyper["tau2"] ** 0.5),
-            "month_sd": None if hyper is None else float(hyper["month_var"] ** 0.5),
-            "episode_sd": None if hyper is None else float(hyper["episode_var"] ** 0.5),
-            "between_member_variance_detected": bool(
-                hyper is not None and hyper["between_member_variance_detected"]
-            ),
-            "funnel": funnel,
-            "snapshot_path": str(snapshot_path),
-            "roster_label": roster_label,
-            "episodes": len(episodes),
-            "active_purchases": len(active),
-            "active_call_options": int((active["option"] & (active["side"] > 0)).sum()),
-            "active_put_options": int((active["side"] < 0).sum()),
-            "active_sales": len(active_sales),
-            "stocks_with_signal": len(signal),
-            "shown_rows": len(shown),
-        },
     )
 
 
@@ -857,7 +827,7 @@ def member_score_eval(
     the measurement describes the score those commands use.
     """
     from analyzer.member_score import select_sources
-    from analyzer.member_score_data import add_follower_returns
+    from analyzer.member_score_data import add_follower_returns, load_roster, load_sale_episodes
     from analyzer.member_score_eval import (
         fama_macbeth,
         overlap_lag,
@@ -867,11 +837,14 @@ def member_score_eval(
     )
 
     source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
+    replay_date = _replay_date(ctx, canonical_date)
     all_episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, _replay_date(ctx, canonical_date), horizon_days, bench
+        data_dir, roster, replay_date, horizon_days, bench
     )
     try:
         all_episodes = add_follower_returns(db, all_episodes, horizon_days)
+        people, _ = load_roster(Path(roster) if roster else None)
+        sale_episodes, _ = load_sale_episodes(db, people, replay_date)
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
@@ -899,8 +872,9 @@ def member_score_eval(
         )
 
     episodes = select_sources(all_episodes, source_set)
+    sales = select_sources(sale_episodes, source_set)
     print(f"sources: {source_set.value} ({len(episodes)} episodes)")
-    frames = walk_forward(episodes)
+    frames = walk_forward(episodes, sales=sales)
     stocks = frames["stocks"]
     report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
            fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)

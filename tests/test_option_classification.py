@@ -57,8 +57,8 @@ def _classify(description, instrument=None, raw_asset_class=None):
             "put",
         ),
         ("CALL/MSFT FLEX EURO PM 460 EXP 09/04/2026", None, None, "call"),
-        ("Microsoft Corporation - Common Stock (MSFT) [OP]", None, None, "call"),
-        ("SPY Option [OT]", None, None, "call"),
+        ("Microsoft Corporation - Common Stock (MSFT) [OP]", None, None, "unclassifiable"),
+        ("SPY Option [OT]", None, None, "unclassifiable"),
         ("Oaktree Strategic Credit Fund Class S [OT]", None, None, "none"),
         (
             "ACME NOTE CALL MAKE WHOLE 5.62500% MAT 2/15/2036 [CS]",
@@ -110,7 +110,7 @@ def test_t1_soybean_call_is_call_but_not_an_equity_row():
         ("call option", "call"),
         ("call options", "call"),
         ("call (option)", "call"),
-        ("option", "call"),
+        ("option", "unclassifiable"),
         ("put", "put"),
         ("Put", "put"),
         ("put option", "put"),
@@ -243,8 +243,10 @@ def test_explicit_put_with_incidental_note_is_a_purchased_put():
 
 
 def test_lowercase_markers_and_precedence():
-    # R15 boundary vectors: lowercase [op], and [ST] + [OP] together.
-    assert _classify("Apple (AAPL) [op]") == "call"
+    # R15 boundary vectors: lowercase [op] without direction is unclassifiable,
+    # lowercase [op] with explicit direction classifies, and [ST] + [OP] stays stock.
+    assert _classify("Apple (AAPL) [op]") == "unclassifiable"
+    assert _classify("Apple (AAPL) [op] call option") == "call"
     assert _classify("Apple (AAPL) [ST] [OP]", "stock") == "none"
 
 

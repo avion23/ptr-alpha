@@ -45,8 +45,6 @@ EXEMPT = {
     "scripts/reread_run.py:canonical_counts": 1,  # Per-batch row counts of the filings being re-read, for the progress log.
     "scripts/reread_run.py:ticker_coverage": 1,  # Per-batch ticker coverage of the filings being re-read, for the progress log.
     "src/analyzer/ticker_fill_model.py:load_filler": 1,  # Name->ticker reference pairs from the published snapshot; fills rows, not a decision reader.
-    "scripts/normalize_expiry_dates_2026-11-18.py:main": 3,  # One-off data repair of the stored transactions table it rewrites (archives what it changes).
-    "scripts/reparse_electronic_2026-11-18.py:vision_only_electronic": 1,  # Read-only selection of electronic filings whose canonical rows are all vision rows.
     "scripts/refresh_prices.py:_source_tickers": 1,  # Download universe, not decision selection.
     "scripts/refresh_prices.py:_recent_active_tickers": 1,  # Dividend-download universe, not decision selection.
     "scripts/import_dolthub_prices.py:missing_tickers": 1,  # Price-import universe, not decision selection.

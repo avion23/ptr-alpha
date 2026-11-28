@@ -109,7 +109,17 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 ## Current live run (2026-11-28)
 
-_Pending live pipeline refresh: coordinator will stamp post-pipeline database, data-quality, and `recommend` / `member-score-eval` numbers here._
+Snapshot `a7962610` (watermark `2026-11-28T23:38:25Z`), after compacting `58.35M` unserved price rows (`price_generation_values` `72.79M -> 11.77M`, `comparable` `4,515 -> 4,583`, `unknown` `69 -> 1`), unfreezing live tickers under the `2e-2` path tolerance (`OTIS`, `LLY`, `XOM`, `CVX`, `BNY` all current through `2026-11-27`), applying `DWDP`/`KAR` spin-off adjustments, normalizing `175` expiry dates to ISO, reparsing all `1,787` vision-only electronic House filings deterministically, running `refresh --year 2026`, and filling `265` tickers:
+
+- **Data quality (purchase rows with person id, resolved ticker, and price series)**: `55,185` of `79,138` (`69.7%`); electronic House + Senate `26,744` of `35,449` (`75.4%`), scanned House `28,441` of `43,689` (`65.1%`). Eligible purchases `57,196` -> `49,748` episodes (`24,991` electronic, `24,757` scanned-only).
+- **Hyperparameters (`electronic`, `sector`, 180d, `--as-of 2026-11-28`)**: `mu = -0.733 pp`, `tau = 1.675 pp`, member-month shock `3.495 pp`, single purchase `21.092 pp`, winsor `[-56.76, 76.94]`.
+- **Active signal (`--as-of 2026-11-28`)**: `309` active electronic purchases (`+366` scanned not used by default), `540` active sales, `375` stocks (`177` seller/put-only hidden, `198` listed). Top stock `BHE` (`edge +0.714 pp`, `expected_excess -0.019 pp`, `below_entry True`); `OTIS` (`edge +0.547 pp`, `expected_excess -0.186 pp`, `current 79.500`, `below_entry False`).
+- **Walk-forward validity (`member-score-eval`, `electronic`, `sector`, 180d, sales included in check 3)**:
+  - Check 1 persistence (equal-weight): `+0.517 pp/SD`, SE `0.367` (`t = 1.41`, `109` months); precision-weighted `+0.041`, SE `0.245` (`t = 0.17`).
+  - Check 2 follower capture (equal-weight): `+0.265 pp/SD`, SE `0.309` (`t = 0.86`); precision-weighted `-0.088`, SE `0.211` (`t = -0.42`).
+  - Check 3 calibration: `0.050`, SE `0.325`; stock adding-up all stocks `-0.221`, SE `0.249` (`9,976` obs); `>= 2` buyers `+0.334`, SE `0.407` (`1,628` obs).
+  - Check 4 split-half (`111` members): Pearson `0.035` (`[-0.152, 0.220]`), Spearman `0.129` (`[-0.059, 0.308]`), model-implied `0.153`.
+- **Health (`scripts/doctor.py`)**: `5/5 PASS` (`prices.freshness`: `66/3,631` active frozen behind alternate = `1.8%` vs `10%` limit; `house.ingestion.freshness`: `2026-11-24`; `prices.comparable`: `4,583`; `doctor.alive`: `PASS`; `crontab.contract`: `PASS`). Note: Senate eFD returned external `HTTP 403` (latest Senate disclosure remains `2026-10-01`).
 
 ## Results
 

@@ -28,13 +28,17 @@ from pathlib import Path
 import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if __name__ == "__main__":
+if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
-    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
 from analyzer.listings import listed_securities
 from analyzer.name_directory import name_tokens
-from build_sec_issuers import CIK_LOOKUP_URL, RESOURCES, _get, fetch_submissions
+if __package__:
+    from .build_sec_issuers import CIK_LOOKUP_URL, RESOURCES, _get, fetch_submissions
+else:
+    if str(_REPO_ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+    from build_sec_issuers import CIK_LOOKUP_URL, RESOURCES, _get, fetch_submissions
 
 
 def _joined(name: str) -> str:

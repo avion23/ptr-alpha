@@ -316,55 +316,180 @@ def test_refresh_accounts_for_parsed_and_verified_paper_reports(monkeypatch):
     )
 
 
-def test_unavailable_report_is_inventoried_but_refresh_is_incomplete(monkeypatch):
+def test_unavailable_report_is_inventoried_without_discarding_parsed_siblings(monkeypatch):
+    parsed = {
+        key: value
+        for key, value in _raw_trade().items()
+        if key
+        not in {
+            "doc_id",
+            "source_record_id",
+            "source_report_path",
+            "senator",
+            "filed_date",
+            "official_filing_date",
+            "available_date",
+            "amends_source_record_id",
+            "ingestion_generation",
+            "artifact_sha256",
+        }
+    }
     source = _source()
     source._open_session = lambda: None
     source._search_reports = lambda start, end: [
         {
+            "senator": "Katie Britt",
+            "report_path": KATIE_REPORT_PATH,
+            "filed_date": pd.Timestamp("2026-01-29"),
+        },
+        {
             "senator": "Unavailable Senator",
-            "report_path": "/search/view/ptr/unavailable/",
+            "report_path": "/search/view/ptr/22222222-2222-2222-2222-222222222222/",
             "filed_date": pd.Timestamp("2026-01-31"),
-        }
+        },
     ]
-    source._fetch_report_transactions = lambda path: SenateReportFetchResult(
-        outcome=ReportOutcome.UNAVAILABLE, landing_sha256="d" * 64
+    outcomes = iter(
+        [
+            SenateReportFetchResult(
+                outcome=ReportOutcome.PARSED,
+                transactions=(parsed,),
+                landing_sha256="a" * 64,
+            ),
+            SenateReportFetchResult(
+                outcome=ReportOutcome.UNAVAILABLE, landing_sha256="d" * 64
+            ),
+        ]
     )
+    source._fetch_report_transactions = lambda path: next(outcomes)
     monkeypatch.setattr("analyzer.senate_efd.time.sleep", lambda _: None)
 
-    with pytest.raises(SenateEFDError, match="unavailable=1"):
-        source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
+    result = source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
 
+    assert len(result) == 1
     assert source.last_refresh_summary.complete is False
-    assert source.report_inventory[0]["outcome"] == "unavailable"
-    assert source.report_inventory[0]["landing_sha256"] == "d" * 64
+    assert source.last_refresh_summary == SenateRefreshSummary(
+        found=2, parsed=1, paper_only=0, unavailable=1, failed=0
+    )
+    assert source.report_inventory[1]["outcome"] == "unavailable"
+    assert source.report_inventory[1]["landing_sha256"] == "d" * 64
+    with pytest.raises(SenateEFDError, match="unavailable=1"):
+        source.last_refresh_summary.require_complete()
 
 
-def test_refresh_rejects_any_failed_report(monkeypatch):
+def test_partial_refresh_returns_and_persists_parsed_reports_when_one_fails(
+    tmp_path, monkeypatch, caplog
+):
+    from analyzer.persistence.database import Database
+
+    parsed = {
+        key: value
+        for key, value in _raw_trade().items()
+        if key
+        not in {
+            "doc_id",
+            "source_record_id",
+            "source_report_path",
+            "senator",
+            "filed_date",
+            "official_filing_date",
+            "available_date",
+            "amends_source_record_id",
+            "ingestion_generation",
+            "artifact_sha256",
+        }
+    }
+    broken_path = "/search/view/ptr/33333333-3333-3333-3333-333333333333/"
     reports = [
         {
-            "senator": "Broken Senator",
-            "report_path": "/search/view/ptr/broken/",
+            "senator": "Katie Britt",
+            "report_path": KATIE_REPORT_PATH,
             "filed_date": pd.Timestamp("2026-01-29"),
-        }
+        },
+        {
+            "senator": "Broken Senator",
+            "report_path": broken_path,
+            "filed_date": pd.Timestamp("2026-01-29"),
+        },
     ]
-    source = _source()
-    source._open_session = lambda: None
-    source._search_reports = lambda start, end: reports
-    source._fetch_report_transactions = lambda path: (_ for _ in ()).throw(
-        SenateEFDError("layout changed")
-    )
+
+    def fetch(path):
+        if path == broken_path:
+            raise SenateEFDError("layout changed")
+        return SenateReportFetchResult(
+            outcome=ReportOutcome.PARSED,
+            transactions=(parsed,),
+            landing_sha256="a" * 64,
+        )
+
     monkeypatch.setattr("analyzer.senate_efd.time.sleep", lambda _: None)
+    with Database(tmp_path / "senate.duckdb") as db:
+        source = SenateEFDSource(
+            data_dir=tmp_path,
+            db=db,
+            ingestion_generation="generation-2026-08-09",
+            today=date(2026, 11, 17),
+        )
+        source._open_session = lambda: None
+        source._search_reports = lambda start, end: reports
+        source._fetch_report_transactions = fetch
 
-    with pytest.raises(SenateEFDError, match="failed=1"):
-        source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
+        with caplog.at_level("WARNING"):
+            frame = source.fetch_all_trades(date(2026, 1, 1), date(2026, 2, 1))
+            inserted = source.save_to_db(frame)
 
-    assert source.last_refresh_summary == SenateRefreshSummary(
-        found=1,
-        parsed=0,
-        paper_only=0,
-        unavailable=0,
-        failed=1,
+        assert len(frame) == 1
+        assert inserted == 1
+        assert source.last_refresh_summary == SenateRefreshSummary(
+            found=2, parsed=1, paper_only=0, unavailable=0, failed=1
+        )
+        assert broken_path in caplog.text
+        assert db.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 1
+        assert db.conn.execute("SELECT COUNT(*) FROM source_reports").fetchone()[0] == 1
+
+
+def test_request_with_retry_retries_all_attempts_on_401_and_403(monkeypatch):
+    from types import SimpleNamespace
+    from analyzer import senate_efd
+
+    monkeypatch.setattr(senate_efd.time, "sleep", lambda _: None)
+    source = _source()
+    opens = []
+    seen_tokens = []
+
+    class FakeSession:
+        def __init__(self, responses):
+            self._responses = responses
+
+        def request(self, method, url, **kwargs):
+            seen_tokens.append((kwargs.get("headers") or {}).get("X-CSRFToken"))
+            return SimpleNamespace(status_code=next(self._responses))
+
+    responses = iter([403, 401, 403, 200])
+    source._session = FakeSession(responses)
+    source._csrf_token = "tok-0"
+
+    def fake_open():
+        opens.append(len(opens) + 1)
+        source._csrf_token = f"tok-{len(opens)}"
+        source._session = FakeSession(responses)
+        return source._csrf_token
+
+    source._open_session = fake_open
+    resp = source._request_with_retry(
+        "POST", KATIE_REPORT_URL, headers={"X-CSRFToken": "tok-0"}
     )
+    assert resp.status_code == 200
+    assert opens == [1, 2, 3]
+    assert seen_tokens == ["tok-0", "tok-1", "tok-2", "tok-3"]
+
+    # Exhausting all 4 attempts raises SenateEFDBlockedError.
+    always_403 = iter([403, 403, 403, 403])
+    source._session = FakeSession(always_403)
+    opens.clear()
+    source._open_session = lambda: opens.append(1) or setattr(source, "_session", FakeSession(always_403))
+    with pytest.raises(senate_efd.SenateEFDBlockedError, match="after 4 attempts"):
+        source._request_with_retry("GET", KATIE_REPORT_URL)
+    assert len(opens) == 3
 
 
 def test_summary_rejects_unaccounted_reports():
@@ -872,7 +997,7 @@ def test_save_rejects_duplicate_source_row_identity_and_incomplete_refresh():
     source.last_refresh_summary = SenateRefreshSummary(
         found=1, parsed=0, paper_only=0, unavailable=1, failed=0
     )
-    with pytest.raises(SenateEFDError, match="complete Senate report inventory"):
+    with pytest.raises(SenateEFDError, match="no parsed or paper-only reports to persist"):
         source.save_to_db(frame)
 
 

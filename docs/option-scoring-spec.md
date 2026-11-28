@@ -1,6 +1,6 @@
 # Option scoring
 
-Chain link: filings -> rows -> ticker, member, price -> member score -> stock signal. Option rows enter the same member score and stock signal as stock rows; there is no second path. Code: `classify_option`, `prepare_trades` (`trade_eligibility.py`), `add_returns` and `stock_signal` (`member_score.py`). Measured 2026-11-17 on snapshot `71ce7f8a`, sources `house_pdf`, `gemini_ocr`, `senate_efd`; harness and logs in `/home/ubuntu/worktrees/scratch-20261117/options/`.
+Chain link: filings -> rows -> ticker, member, price -> member score -> stock signal. Option rows enter the same member score and stock signal as stock rows; there is no second path. Code: `classify_option`, `prepare_trades` (`trade_eligibility.py`), `add_returns` and `stock_signal` (`member_score.py`). Baseline measurements below are from 2026-11-17 on snapshot `71ce7f8a` (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Note: subsequent hardening changed bare `[OP]`/`option` rows without explicit call/put direction from defaulting to `call` to `OptionClass.UNCLASSIFIABLE` (excluded as `option_unclassifiable`).
 
 ## Measurements
 
@@ -32,7 +32,7 @@ Funnel for the 70,720 purchase rows (`member-score` header, `option purchase row
 
 **Stock signal.** A member counts once per stock: long if the net `side` of the active purchases is positive, put buyer if negative, nothing if they cancel. Edge = long buyers (m - mu) - put buyers (m - mu) - above-average sellers. A put is a deliberate bearish bet and is not clipped at zero. A stock with only put buyers or sellers is not listed by `recommend` (nothing to buy; the count is printed). `entry_ref` is the long buyers' mean entry close of the underlying; the owner's rule (buy at or below the price the members paid) applies to the underlying's close at the transaction date for a call buyer. Put buyers have no entry.
 
-**Exclusions named** (each option row has one outcome): `put_sale`, `option_exercise`, `option_short_sale_type` (typed as a short sale), `option_unclassifiable` (call and put in one row, unknown type), `option_no_underlying_series` (index options: SPX, XSP and similar), then the ordinary ticker reasons (`no_ticker`, `malformed_ticker`, ...). `member-score` prints the option rows by class and outcome.
+**Exclusions named** (each option row has one outcome): `put_sale`, `option_exercise`, `option_short_sale_type` (typed as a short sale), `option_unclassifiable` (bare `[OP]`/`option` without explicit `call` or `put` direction, conflicting call and put markers, or unknown `Option Type`), `option_no_underlying_series` (index options: SPX, XSP and similar), then the ordinary ticker reasons (`no_ticker`, `malformed_ticker`, ...). `member-score` prints the option rows by class and outcome.
 
 ## Leverage: measured, not used in the score
 
@@ -51,6 +51,6 @@ See `docs/core-algorithm.md` ("Options") for the evaluation table. Option-only p
 ## Not done
 
 - Expiry and exercise outcomes of the member's own option (needs the matching later row).
-- Strike/expiry parsing is not in the product code: with delta-one nothing consumes them. The regexes are in `scratch-20261117/options/parse.py` should leverage be revisited.
+- Strike/expiry parsing is not in the product code: with delta-one nothing consumes them.
 - Index options (SPX and similar, 115 rows) have no share series; SPY could stand in for them.
 - Company-name-only option rows ("Microsoft Call Options") need the name resolver (ticker module).

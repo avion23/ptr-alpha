@@ -17,7 +17,7 @@ Terminal exit: when a stock's price series has its last close after the entry se
 
 ## Observations
 
-- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call purchases count as purchases of the underlying and put purchases as short bets on it (`side` -1; Q1 is the negative of the underlying's excess return); the entry close is the underlying's. Sold puts, exercises and index options are excluded by name. Exchanges, Form 4 and 13F are excluded. See "Options" below and `docs/option-scoring-spec.md`.
+- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call purchases count as purchases of the underlying and put purchases as short bets on it (`side` -1; Q1 is the negative of the underlying's excess return); the entry close is the underlying's. Sold puts, exercises, index options, and bare `[OP]`/`option` rows without call/put direction (`option_unclassifiable`) are excluded by name. Exchanges, Form 4 and 13F are excluded. Authoritative `[ST]` listed MLPs and contextual listed tickers (`DEL`, `SP`, `EAST`, `FUND`, `AMER`, `LAKE`, `NEW`, `PORT` when not parser artifacts such as `(DEL)` or `OWNER: SP`) are admitted. See "Options" below and `docs/option-scoring-spec.md`.
 - Sales never enter the member score. They enter only the stock signal.
 - Person: Bioguide id from the roster resolver in `src/analyzer/member_names.py`.
 - Episode: (person, resolved ticker, transaction date). Re-filings and duplicate rows collapse into one episode, which keeps the earliest disclosure date. Dollar amounts are not used.
@@ -88,10 +88,11 @@ Stock k has unknown excess return alpha_k with prior N(a0, s0^2); member i's pro
 With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long purchases, active put purchases (a member whose net side on the stock is negative) and sales:
 
 - edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0)
+- expected_excess = mu + edge
 - edge variance = (A_buy + A_put) v + A_sell (v where m > mu)
 - P(alpha_k > mu | trades) = Phi(edge / sqrt(s0^2 + edge variance))
 
-A member counts once per stock, however many rows or dates the member filed. Confidence enters through the posterior mean: a member with little history is shrunk toward mu and adds little. A purchase or sale is active while disclosure date <= as_of <= disclosure date + 90 days (`ACTIVE_DAYS`). A sale counts against the stock only when the seller is above average; a member who bought and sold nets to zero. Members without a posterior add 0. `recommend` lists stocks with at least one active buyer, ordered by edge, then by number of buyers.
+A member counts once per stock, however many rows or dates the member filed. Confidence enters through the posterior mean: a member with little history is shrunk toward mu and adds little. A purchase or sale is active while disclosure date <= as_of <= disclosure date + 90 days (`ACTIVE_DAYS`). A sale counts against the stock only when the seller is above average; a member who bought and sold nets to zero. Members without a posterior add 0. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
 
 Each line shows `entry_ref` (mean over distinct buyers of the buyer's mean entry close, the first adjusted close on or after the transaction date), `current` (last adjusted close on or before `as_of`) and `below_entry` (`current <= entry_ref`). The owner buys only while the price is at or below what the members paid; the ranking stays by edge.
 
@@ -103,12 +104,16 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 1. Member persistence. Each member's mean winsorised Q1 over the month's purchases, regressed across members on the z-score of the posterior mean. Fama-MacBeth mean of monthly slopes, Newey-West lag 6 (months of window overlap). Reported with each member counting once per month, and with each member-month weighted by its model precision 1 / (s_u^2 + s_e^2 / k). Months with fewer than 10 members or with tau^2 = 0 are skipped and counted.
 2. Follower capture. The same with Q2 and the disclosure month.
-3. Calibration and adding-up in pp per pp (1 under the model): pooled regression with month fixed effects, month-clustered standard errors. Calibration uses the member cross-sections; adding-up uses, per month and stock, the buyers' mean Q1 on the summed edge, for all stocks and for stocks with at least two buyers.
+3. Calibration and adding-up in pp per pp (1 under the model): pooled regression with month fixed effects, month-clustered standard errors. Calibration uses the member cross-sections; adding-up uses, per month and stock, `stock_signal` including active sales, regressed against the mean over distinct buyers of each buyer's mean winsorised underlying excess return, for all stocks and for stocks with at least two buyers.
 4. Split-half. Members with at least 5 traded months in each half: correlation of the mean of the first half of their months with the mean of the rest, next to the model-implied value.
+
+## Current live run (2026-11-28)
+
+_Pending live pipeline refresh: coordinator will stamp post-pipeline database, data-quality, and `recommend` / `member-score-eval` numbers here._
 
 ## Results
 
-Snapshot `b411cf63`, 2026-11-17, 180 days, terminal exits included; the functions `member-score-eval` runs, driven for every cell by `/home/ubuntu/worktrees/scratch-20261117/sector/measure.py` (log `measure_180.log`). Standard errors are over months (checks 1 to 3) or members (check 4).
+Historical baseline: snapshot `b411cf63`, 2026-11-17, 180 days, terminal exits included (run across benchmark and source cells using the same walk-forward functions as `member-score-eval`). Standard errors are over months (checks 1 to 3) or members (check 4).
 
 | Check | electronic, sector (default) | electronic, SPY | all, sector | all, SPY |
 |---|---|---|---|---|
@@ -140,7 +145,7 @@ Change against the previous snapshot (`71ce7f8a`, SPY, electronic: +0.81, SE 0.5
 
 ### Committee test (2026-11-17)
 
-Question: are a member's purchases in industries under the jurisdiction of the member's committees better than the same member's other purchases? Script and log: `/home/ubuntu/worktrees/scratch-20261117/sector/committee.py`, `committee_180.log`.
+Question: are a member's purchases in industries under the jurisdiction of the member's committees better than the same member's other purchases?
 
 Mapping, from House Rule X and Senate Rule XXV, restricted to committees whose jurisdiction is a whole industry: Financial Services (HSBA) and Banking (SSBK) to XLF and XLRE; Energy and Commerce (HSIF) to XLE, XLU, XLV and XLC; Senate Energy (SSEG) to XLE and XLU; House Natural Resources (HSII) to XLE; Senate HELP (SSHR) to XLV; Senate Commerce (SSCM) to XLC and transport (SIC 4000-4799); Transportation and Infrastructure (HSPW) to transport; Armed Services (HSAS, SSAS) to aerospace and defence (SIC 3720-3729, 3760-3769, 3795, 3812). Appropriations, Ways and Means, Finance, Budget, Judiciary, Science, Agriculture and Oversight are not mapped: they touch every industry or none in particular. Membership is the quarterly public list (`committee_assignments`); an episode with unknown membership or no sector is left out. The mapping is a judgment and coarse; the SIC code is current, not point in time.
 
@@ -178,7 +183,7 @@ Positive control (snapshot `71ce7f8a`, SPY; not rerun on `b411cf63`): adding a c
 
 ### Variants tried (2026-11-17, about 170 persistence regressions)
 
-Research harness on snapshot `9639346a` (scripts and logs in `/home/ubuntu/worktrees/scratch-20261117/scoring/`, `r1.log`, `r2.log`, `r3.log`); slope in pp per SD of score, equal weight per member and month, t in brackets; "member-month" and "episode" are the unit of the score's history. With this many correlated tests about eight |t| > 2 are expected by chance; more were seen and almost all are positive, at 180 days. None reaches the Bonferroni level (|t| > 3.6).
+Empirical sweep on snapshot `9639346a`; slope in pp per SD of score, equal weight per member and month, t in brackets; "member-month" and "episode" are the unit of the score's history. With this many correlated tests about eight |t| > 2 are expected by chance; more were seen and almost all are positive, at 180 days. None reaches the Bonferroni level (|t| > 3.6).
 
 | Variant | member-month unit | episode unit |
 |---|---|---|
@@ -207,7 +212,7 @@ Research harness on snapshot `9639346a` (scripts and logs in `/home/ubuntu/workt
 | Vision-read electronic House only | +0.13 (0.3) / -0.31 (-0.4) / -0.43 (-0.2) | +0.39 (1.2) / +0.70 (1.2) / -0.99 (-0.8) |
 | Scanned House only (11 to 23 months) | -0.83 (-1.0) / -0.18 (-0.2) / -2.35 (-1.3) | -0.24 (-0.4) / -0.64 (-0.7) / -1.63 (-1.2) |
 
-Weighting and benchmark at long horizons (`r4.log`, 78 runs; score = the member's weighted past mean without shrinkage; slope with t, then chronological split-half correlation of member means). An independent clean-room recomputation (`/home/ubuntu/worktrees/scratch-20261117/cleanroom/results.csv`, 768 runs) found the same pattern: null at 90 days, positive amount-weighted estimates at 180 and 365 days.
+Weighting and benchmark at long horizons (78 runs; score = the member's weighted past mean without shrinkage; slope with t, then chronological split-half correlation of member means). An independent clean-room recomputation (768 runs) found the same pattern: null at 90 days, positive amount-weighted estimates at 180 and 365 days.
 
 | 180 days, all sources | vs SPY | beta-adjusted | vs best-correlated sector ETF |
 |---|---|---|---|
@@ -247,13 +252,13 @@ What the variants say:
 
 Question: are there individual members whose trades are informed, hidden from the pooled tests above by about 400 uninformed members and by long horizons? And if the search finds some, is that more than the same search finds in noise? This is a measurement. It decides nothing about what `recommend` prints.
 
-Code: `scripts/hunt_extract.py` (snapshot to flat files), `scripts/hunt_fetch_8k.py` (EDGAR 8-K dates and items for 2,221 issuers, 270,282 filings; 76% of electronic trades are in a covered ticker), `scripts/hunt.py` (`discover`, `placebo`, `calibrate`, `plant`, `freeze`, `confirm`). Snapshot `e7a1e9db` throughout. Outputs: `/home/ubuntu/worktrees/scratch-20261117/hunt/`; the frozen file and the two result files are in `docs/hunt/`.
+Evaluated across snapshot `e7a1e9db` joined with EDGAR 8-K filings (2,221 issuers, 270,282 filings; 76% of electronic trades are in a covered ticker); the retired one-off search scripts were removed after the measurement was recorded.
 
 ### Protocol
 
-1. Split by disclosure date. Discovery: disclosed before 2023-01-01 (electronic House and Senate: 29,668 priced trades, 146 members with at least 10). Confirmation: disclosed on or after (17,001 priced trades). `discover` and `placebo` never load a confirmation trade.
-2. Freeze: `docs/hunt/frozen.json`, sha256 `10359a52…4f6c`, committed as `62164bfb` (`8ba2576c` before a rebase onto main; same file) before `confirm` was run. It holds the statistics, the member list with discovery evidence, three tests and their alphas (family 0.05).
-3. `confirm` was run once. Nothing was re-tuned afterwards.
+1. Split by disclosure date. Discovery: disclosed before 2023-01-01 (electronic House and Senate: 29,668 priced trades, 146 members with at least 10). Confirmation: disclosed on or after (17,001 priced trades). Discovery and placebo searches never loaded confirmation trades.
+2. Freeze: frozen parameter/target specification (sha256 `10359a52…4f6c`, committed before confirmation was run), holding the statistics, member list with discovery evidence, three tests, and their alphas (family 0.05).
+3. Confirmation was run once. Nothing was re-tuned afterwards.
 4. Placebo for the search: the whole discovery search, unchanged, on 60 data sets in which every member's trades are moved together by a random 3 to 24 months, and on 40 in which every (member, stock) is replaced by a random stock of the same sector priced on the same dates.
 5. Controls: documented cases looked up without tuning, and planted informed members.
 
@@ -305,7 +310,7 @@ Power: had the six members kept their discovery effect, the expected Stouffer Z 
 
 Documented cases, discovery set (member p; best cell): Kevin Hern 0.07, Mark Green 0.10, Tommy Tuberville 0.21, David Perdue 0.30, Kelly Loeffler 0.33 (her sales of January and February 2020: market timing at 20 sessions Z 1.2, at 60 sessions -0.2, the rebound is inside the window), Brian Mast 0.33, Josh Gottheimer 0.34, Dan Crenshaw 0.50 (purchases of March 2020: market timing Z 2.0), Pat Fallon 0.68, Tom Malinowski 0.74, Nancy Pelosi 0.76 (options alone Z -0.9), James Inhofe 0.92, Marjorie Taylor Greene 0.96. None is flagged and none is below 0.05: sensitivity 0 of 13. Not testable: Richard Burr and Dianne Feinstein have no rows in the database at all (a capture gap in the Senate data: 61 senators are present); Chris Collins (4 rows) and Tom Price (108 rows) are only in scanned filings, and Innate Immunotherapeutics has no price series; Steve Buyer left Congress in 2011, before the data starts.
 
-Planted members (`plant`, 6 runs per level, 10 members per run in random-stock placebo data; an informed trade is a same-sector stock from the top decile of the next 20 sessions, median +17 pp against its sector):
+Planted members (6 runs per level, 10 members per run in random-stock placebo data; an informed trade is a same-sector stock from the top decile of the next 20 sessions, median +17 pp against its sector):
 
 | Share of the member's trades that are informed | Flagged at q 0.10 | By number of trades: 30-60 / 61-150 / 151-400 / over 400 |
 |---|---|---|

@@ -44,7 +44,6 @@ from analyzer.ocr.normalization import (
 
 DB_PATH = str(DATA_DIR / "congress.duckdb")
 PROGRESS_PATH = str(DATA_DIR / "ocr_progress_gemini_manual.json")
-COOLDOWN = 3  # seconds between requests (Lite model allows rapid fire)
 # Z.AI vision lane (internal name ``glm``): each reading is also published as a
 # staging record under data/staging/glm-backlog for provenance. Its rows are
 # admitted per row through this module's gemini_ocr source family.

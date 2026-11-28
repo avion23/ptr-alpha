@@ -1,3 +1,4 @@
+# BEGIN insider-trading (managed block; rewritten by cron/install.sh)
 # Source of truth for this repo's cron jobs (insider-trading).
 # Install / update with:  bash cron/install.sh        (dry run, shows diff)
 #                         bash cron/install.sh -y     (apply, backs up first)
@@ -6,7 +7,6 @@
 # (check: crontab.contract) — editing the live crontab by hand will be
 # reported as drift within one day.
 CRON_TZ=UTC
-# BEGIN insider-trading (managed block; rewritten by cron/install.sh)
 # Tue/Thu/Sat 00:17 UTC: offset from the OCR/acquisition windows.
 17 0 * * 2,4,6 @REPO@/cron/weekly_prices.sh
 30 4 * * 2,6 @REPO@/cron/acquire_house.sh

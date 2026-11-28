@@ -19,13 +19,7 @@ printf 'acquire-house start: %s UTC (repo %s @ %s, year %s)\n' \
     "$(date -u --iso-8601=seconds)" "$repo" "$git_sha" "$year"
 cd "$repo"
 
-# Refuse to run while another canonical writer is active (best-effort: the
-# all-years refresh and the backlog drain hold long write windows).
-if pgrep -f 'refresh --all-years' >/dev/null 2>&1; then
-    printf 'another canonical writer is active; skipping this window\n'
-    exit 0
-fi
-
+# The canonical DB owner lock serializes concurrent writers cleanly.
 timeout 10000 python3 -m analyzer.cli refresh --year "$year"
 rc=$?
 printf 'acquire-house done: exit=%d\n' "$rc"

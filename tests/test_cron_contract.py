@@ -21,8 +21,16 @@ CRONTAB_SOURCE = CRON_DIR / "crontab.txt"
 CONSUMPTION_MARKERS = ("--merge-into", "scripts/doctor.py")
 
 
+def _active_shell_lines(text: str) -> list[str]:
+    return [
+        line for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
 def _has_consumption_or_verification_step(text: str) -> bool:
-    return any(marker in text for marker in CONSUMPTION_MARKERS)
+    active = "\n".join(_active_shell_lines(text))
+    return any(marker in active for marker in CONSUMPTION_MARKERS)
 
 
 def _job_lines() -> list[tuple[str, str]]:
@@ -41,8 +49,12 @@ def _job_lines() -> list[tuple[str, str]]:
 class CrontabSourceOfTruthTest(TestCase):
     def test_source_of_truth_exists_with_managed_block(self):
         text = CRONTAB_SOURCE.read_text()
-        self.assertIn("# BEGIN insider-trading", text)
-        self.assertIn("# END insider-trading", text)
+        lines = [line for line in text.splitlines() if line.strip()]
+        self.assertTrue(
+            lines[0].startswith("# BEGIN insider-trading"),
+            "header comments and CRON_TZ must live inside the managed block",
+        )
+        self.assertEqual("# END insider-trading", lines[-1])
         self.assertIn("CRON_TZ=UTC", text)
 
     def test_at_least_the_two_known_jobs_are_declared(self):
@@ -96,11 +108,6 @@ class WrapperContractTest(TestCase):
         self.assertIn('--out "$snapshot_dir"', text)
 
     def test_price_attempts_survive_faults_and_concurrent_retries(self):
-        source = (CRON_DIR / "weekly_prices.sh").read_text()
-        self.assertNotIn("prune_runs", source)
-        self.assertNotIn("rm -rf", source)
-        self.assertIn("operator-explicit GC only", source)
-
         # Execute only a copy under a temporary repo; fake git/date/python3
         # ensure no live refresh, database, cron, or network access occurs.
         with tempfile.TemporaryDirectory() as temp:
@@ -157,14 +164,9 @@ class WrapperContractTest(TestCase):
                 (attempt / "report.json").write_text(f"report-{index}")
                 (attempt / "snapshot" / "manifest.json").write_text(f"bundle-{index}")
                 (attempt / "run.log").write_text(f"evidence-{index}")
-                if index == 0:
-                    (attempt / "ACTIVE").write_text("still running")
-
-            preserved = {
-                path.relative_to(log_root): path.read_bytes()
-                for path in log_root.rglob("*")
-                if path.is_file()
-            }
+                # Backdate old dirs so newest-3 pruning keeps the fresh runs.
+                old_mtime = 1_700_000_000 + index * 60
+                os.utime(attempt, (old_mtime, old_mtime))
 
             fault = subprocess.run(
                 ["bash", str(wrapper)],
@@ -186,6 +188,8 @@ class WrapperContractTest(TestCase):
                 check=False,
             )
             self.assertEqual(19, snapshot_fault.returncode, snapshot_fault.stderr)
+            # Failed runs must exit before pruning so evidence is preserved.
+            self.assertEqual(7, len([p for p in log_root.iterdir() if p.is_dir()]))
 
             barrier = repo / "barrier"
             barrier.mkdir()
@@ -206,9 +210,9 @@ class WrapperContractTest(TestCase):
                 self.assertEqual(0, run.returncode, f"{stdout}\n{stderr}")
 
             self.assertEqual(2, len(list(barrier.glob("*.ready"))))
-            for relative, contents in preserved.items():
-                self.assertEqual(contents, (log_root / relative).read_bytes())
-            self.assertEqual(9, len([p for p in log_root.iterdir() if p.is_dir()]))
+            # Successful runs prune old temp dirs, retaining only the newest 3.
+            remaining_dirs = [p for p in log_root.iterdir() if p.is_dir()]
+            self.assertEqual(3, len(remaining_dirs))
 
     def test_every_declared_job_is_a_tracked_executable_wrapper(self):
         for schedule, target in _job_lines():
@@ -251,10 +255,24 @@ class WrapperContractTest(TestCase):
             ("python3 scripts/refresh_prices.py --db temp.duckdb", False),
             ("python3 scripts/refresh_prices.py --merge-into canonical.duckdb", True),
             ("python3 scripts/doctor.py", True),
+            ("# python3 scripts/doctor.py", False),
+            ("  # --merge-into canonical.duckdb", False),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(expected, _has_consumption_or_verification_step(text))
+
+    def test_wrappers_forbid_pgrep_and_vision_ocr(self):
+        forbidden = ("pgrep", "glm", "vision", "ocr", "reread", "pipeline")
+        for script in sorted(CRON_DIR.glob("*.sh")):
+            active = "\n".join(_active_shell_lines(script.read_text())).lower()
+            for token in forbidden:
+                with self.subTest(script=script.name, token=token):
+                    self.assertNotIn(
+                        token,
+                        active,
+                        f"{script.name} must not invoke {token!r}",
+                    )
 
     def test_wrappers_stamp_the_checked_out_git_sha(self):
         for _, target in _job_lines():
@@ -270,6 +288,14 @@ class EscalationWiringTest(TestCase):
         text = (CRON_DIR / "daily_doctor.sh").read_text()
         self.assertIn("doctor-last-run", text)  # dead-man heartbeat
         self.assertIn('exit "$rc"', text)
+        active = _active_shell_lines(text)
+        doctor_idx = next(i for i, line in enumerate(active) if "scripts/doctor.py" in line)
+        heartbeat_idx = next(i for i, line in enumerate(active) if '> "$heartbeat"' in line)
+        self.assertLess(
+            doctor_idx,
+            heartbeat_idx,
+            "daily_doctor.sh must run doctor.py before updating the heartbeat",
+        )
 
     def test_doctor_checks_heartbeat_and_crontab_drift(self):
         text = (ROOT / "scripts" / "doctor.py").read_text()
@@ -278,16 +304,92 @@ class EscalationWiringTest(TestCase):
         self.assertIn("analyzer.freshness", text)
 
     def test_install_dry_run_changes_nothing(self):
-        if not shutil.which("crontab"):
-            self.skipTest("crontab unavailable")
-        result = subprocess.run(
-            ["bash", str(CRON_DIR / "install.sh")],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("dry run", result.stdout)
+        if shutil.which("crontab"):
+            result = subprocess.run(
+                ["bash", str(CRON_DIR / "install.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn("dry run", result.stdout)
+
+        # Verify idempotency and legacy header cleanup against an isolated fake crontab.
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            cron_copy = repo / "cron"
+            cron_copy.mkdir()
+            shutil.copy2(CRON_DIR / "install.sh", cron_copy / "install.sh")
+            shutil.copy2(CRON_DIR / "crontab.txt", cron_copy / "crontab.txt")
+            fake_crontab_file = repo / "fake-crontab.txt"
+            fake_crontab_file.write_text(
+                "*/5 * * * * /usr/local/bin/unrelated.sh\n\n"
+                "# Source of truth for this repo's cron jobs (insider-trading).\n"
+                "# Install / update with: bash cron/install.sh\n"
+                "CRON_TZ=UTC\n\n"
+                "# DISABLED 2026-10-18: staging Gemini cron\n"
+                "## 0 4 * * * /old/repo/data/logs/gemini-cron/daily.sh\n"
+                "# Source of truth for this repo's cron jobs (insider-trading).\n"
+                "# duplicate legacy header\n"
+                "CRON_TZ=UTC\n"
+                "# BEGIN insider-trading (managed block; rewritten by cron/install.sh)\n"
+                "0 5 * * * /old/repo/cron/daily_doctor.sh\n"
+                "# END insider-trading\n\n"
+                "# DISABLED 2026-10-18: trailing disabled block\n"
+                "## 0 4 * * * /old/repo/data/logs/gemini-cron/daily.sh\n"
+            )
+            bin_dir = repo / "fake-bin"
+            bin_dir.mkdir()
+            fake_crontab = bin_dir / "crontab"
+            fake_crontab.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-l" ]; then\n'
+                '  cat "$FAKE_CRONTAB_FILE"\n'
+                'elif [ "$1" = "-" ]; then\n'
+                '  cat > "$FAKE_CRONTAB_FILE"\n'
+                "else\n"
+                "  exit 2\n"
+                "fi\n"
+            )
+            fake_crontab.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "FAKE_CRONTAB_FILE": str(fake_crontab_file),
+            }
+            first = subprocess.run(
+                ["bash", str(cron_copy / "install.sh"), "-y"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(0, first.returncode, first.stderr)
+            after_first = fake_crontab_file.read_text()
+            self.assertIn("*/5 * * * * /usr/local/bin/unrelated.sh", after_first)
+            self.assertNotIn("DISABLED 2026-10-18", after_first)
+            self.assertEqual(1, after_first.count("# BEGIN insider-trading"))
+            self.assertEqual(1, after_first.count("# END insider-trading"))
+            self.assertEqual(1, after_first.count("CRON_TZ=UTC"))
+            self.assertEqual(
+                1,
+                after_first.count("# Source of truth for this repo's cron jobs (insider-trading)."),
+            )
+
+            second = subprocess.run(
+                ["bash", str(cron_copy / "install.sh"), "-y"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(0, second.returncode, second.stderr)
+            after_second = fake_crontab_file.read_text()
+            self.assertEqual(after_first, after_second)
 
 

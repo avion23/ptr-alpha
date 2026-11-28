@@ -292,7 +292,34 @@ def test_unconfigured_endpoint_and_broken_binding(tmp_path, monkeypatch, post):
     Path(work.artifact_path).write_bytes(make_pdf(tmp_path / "other.pdf", pages=2).read_bytes())
     result = workers.load_result(workers.extract_document(work, str(tmp_path / "pipeline")))
     assert (result.outcome, result.evidence["failure_kind"]) == (ExtractionOutcome.BLOCKED, "wrong_document")
+    assert result.detail != "extraction recipe changed"
     assert calls == []
+
+
+def test_recipe_changed_blocked_detail_matches_requeue_contract(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from analyzer.ocr import coordinator
+    from analyzer.persistence.database import Database
+
+    work = bound_work(tmp_path, monkeypatch)
+    stale = replace(work, extraction_recipe=work.extraction_recipe + ":stale")
+    path = workers.extract_document(stale, str(tmp_path / "pipeline"))
+    result = workers.load_result(path)
+    assert result.outcome is ExtractionOutcome.BLOCKED
+    assert result.evidence["failure_kind"] == "wrong_document"
+    assert result.detail == "extraction recipe changed"
+    with Database(tmp_path / "requeue.duckdb") as db:
+        db.work.register(stale)
+        claimed = db.work.claim(stale.task_id)
+        stale_res = replace(result, work=claimed)
+        res_path = workers._publish(stale_res, str(tmp_path / "pipeline"))
+        receipt, _ = coordinator._register_receipt(db, stale_res, Path(res_path))
+        db.work.finish(receipt, "blocked", stale_res.detail)
+        db.work.requeue(claimed.task_id)
+        status = db.conn.execute(
+            "SELECT status FROM extraction_work WHERE task_id = ?", [claimed.task_id]
+        ).fetchone()[0]
+        assert status == "pending"
 
 
 def test_parse_run_identity_of_the_lane_is_pinned(tmp_path, monkeypatch):

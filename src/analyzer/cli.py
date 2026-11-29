@@ -517,14 +517,43 @@ def _replay_date(ctx: typer.Context, canonical_date: str | None) -> date:
 
 
 def _load_member_score_inputs(
-    data_dir: str, roster: str | None, replay_date: date, horizon_days: int, benchmark
+    data_dir: str,
+    roster: str | None,
+    replay_date: date,
+    horizon_days: int,
+    benchmark,
+    shared_state: dict | None = None,
 ):
-    from analyzer.member_score_data import load_priced_episodes, load_roster
+    from analyzer.member_names import MemberResolver
+    from analyzer.member_score import MEMBER_SOURCES
+    from analyzer.member_score_data import (
+        _END_OF_DATA,
+        _CachedResolver,
+        load_priced_episodes,
+        load_roster,
+    )
 
     people, roster_label = load_roster(Path(roster) if roster else None)
     db = Database(resolve_read_path(Path(data_dir) / "congress.duckdb"), read_only=True)
     try:
-        episodes, names, funnel = load_priced_episodes(db, people, replay_date, horizon_days, benchmark)
+        with db.canonical_as_of(replay_date):
+            trades = db.get_transactions_by_date_range(
+                date.min, _END_OF_DATA, sources=MEMBER_SOURCES
+            )
+        resolver = _CachedResolver(MemberResolver(people))
+        if shared_state is not None:
+            shared_state["trades"] = trades
+            shared_state["people"] = people
+            shared_state["resolver"] = resolver
+        episodes, names, funnel = load_priced_episodes(
+            db,
+            people,
+            replay_date,
+            horizon_days,
+            benchmark,
+            trades=trades,
+            resolver=resolver,
+        )
     except BaseException:
         db.close()
         raise
@@ -720,8 +749,9 @@ def recommend(
     decision = pd.Timestamp(_parse_cli_date(as_of, "Error: --as-of must be YYYY-MM-DD"))
     replay_date = _replay_date(ctx, canonical_date)
     source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
+    shared_state: dict = {}
     all_episodes, names, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, replay_date, horizon_days, bench
+        data_dir, roster, replay_date, horizon_days, bench, shared_state
     )
     episodes = select_sources(all_episodes, source_set)
     no_score: str | None = None
@@ -732,8 +762,12 @@ def recommend(
             # The ranked list is never withheld: without a score every edge
             # is 0 and stocks are ordered by their number of buyers.
             table, hyper, no_score = None, None, str(error)
-        people, _ = load_roster(Path(roster) if roster else None)
-        sale_episodes, sale_funnel = load_sale_episodes(db, people, replay_date)
+        people = shared_state.get("people")
+        if people is None:
+            people, _ = load_roster(Path(roster) if roster else None)
+        sale_episodes, sale_funnel = load_sale_episodes(
+            db, people, replay_date, shared_state.get("trades"), shared_state.get("resolver")
+        )
         sale_episodes = select_sources(sale_episodes, source_set)
         active = active_purchases(episodes, decision)
         active_sales = active_purchases(sale_episodes, decision)
@@ -837,13 +871,18 @@ def member_score_eval(
 
     source_set, horizon_days, bench = _source_set(sources), _horizon(horizon), _benchmark(benchmark)
     replay_date = _replay_date(ctx, canonical_date)
+    shared_state: dict = {}
     all_episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
-        data_dir, roster, replay_date, horizon_days, bench
+        data_dir, roster, replay_date, horizon_days, bench, shared_state
     )
     try:
         all_episodes = add_follower_returns(db, all_episodes, horizon_days)
-        people, _ = load_roster(Path(roster) if roster else None)
-        sale_episodes, _ = load_sale_episodes(db, people, replay_date)
+        people = shared_state.get("people")
+        if people is None:
+            people, _ = load_roster(Path(roster) if roster else None)
+        sale_episodes, _ = load_sale_episodes(
+            db, people, replay_date, shared_state.get("trades"), shared_state.get("resolver")
+        )
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)

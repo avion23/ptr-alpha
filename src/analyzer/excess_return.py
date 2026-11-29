@@ -83,83 +83,63 @@ def endpoint_closes(
     unknown, which is never comparable. Rows on or after ``before`` are ignored.
     Duplicate ticker/date rows keep the last row. Keys are (TICKER, ns-timestamp).
     """
+    if prices.empty or not needed:
+        return {}
     price_dates = pd.to_datetime(prices["date"], errors="coerce")
     price_values = pd.to_numeric(prices["close"], errors="coerce")
+    vals_f64 = price_values.to_numpy(dtype="float64")
     keep = (
-        price_dates.notna()
-        & price_values.notna()
-        & np.isfinite(price_values.to_numpy(dtype="float64"))
-        & price_values.gt(0)
+        price_dates.notna().to_numpy()
+        & np.isfinite(vals_f64)
+        & (vals_f64 > 0)
     )
     if before is not None:
-        keep &= price_dates < before
-    eligible = prices.loc[keep].copy()
-    eligible["_date"] = price_dates.loc[eligible.index].dt.normalize()
-    eligible["_close"] = price_values.loc[eligible.index]
+        keep &= (price_dates < before).to_numpy()
+    if not keep.any():
+        return {}
+
+    dt_idx = pd.DatetimeIndex(price_dates.to_numpy()[keep])
+    if dt_idx.tz is not None:
+        dt_idx = dt_idx.tz_localize(None)
+    day_ints = dt_idx.normalize().as_unit("ns").asi8
+    closes_arr = vals_f64[keep]
+    raw_tickers = prices["ticker"].to_numpy()[keep]
+    n_keep = len(day_ints)
+
     if {"price_generation_id", "comparability_status"}.issubset(prices.columns):
-        eligible["_generation_id"] = prices.loc[eligible.index, "price_generation_id"]
-        eligible["_comparability_status"] = prices.loc[
-            eligible.index, "comparability_status"
-        ]
+        gen_list = prices["price_generation_id"].to_numpy()[keep].tolist()
+        comp_list = prices["comparability_status"].to_numpy()[keep].tolist()
     else:
         # Missing provenance is uncertainty, not evidence of comparability.
-        eligible["_generation_id"] = None
-        eligible["_comparability_status"] = Comparability.UNKNOWN
+        gen_list = [None] * n_keep
+        comp_list = [Comparability.UNKNOWN] * n_keep
     if "price_generation_basis" in prices.columns:
-        eligible["_generation_basis"] = prices.loc[
-            eligible.index, "price_generation_basis"
-        ]
+        basis_list = prices["price_generation_basis"].to_numpy()[keep].tolist()
     else:
-        eligible["_generation_basis"] = None
+        basis_list = [None] * n_keep
 
-    # Hash join on the consulted pairs instead of a per-row Python scan.
-    ticker_codes, ticker_keys = pd.factorize(
-        eligible["ticker"].astype(str).str.strip().str.upper(), sort=False
-    )
-    code_of = {ticker: code for code, ticker in enumerate(ticker_keys)}
-    day_ints = (
-        pd.DatetimeIndex(eligible["_date"])
-        .to_numpy(dtype="datetime64[ns]")
-        .view("int64")
-    )
-    # Needed pairs whose ticker never appears in the price rows match nothing.
-    known_pairs = [
-        (code_of[ticker], day) for ticker, day in needed if ticker in code_of
-    ]
-    wanted = pd.DataFrame(
-        {
-            "_code": np.fromiter(
-                (code for code, _ in known_pairs), dtype="int64", count=len(known_pairs)
-            ),
-            "_day": np.fromiter(
-                (day.value for _, day in known_pairs),
-                dtype="int64",
-                count=len(known_pairs),
-            ),
-        }
-    ).drop_duplicates()
-    matched = pd.DataFrame(
-        {
-            "_code": np.asarray(ticker_codes),
-            "_day": day_ints,
-            "_close": eligible["_close"].to_numpy(),
-            "_generation_id": eligible["_generation_id"].to_numpy(),
-            "_comparability_status": eligible["_comparability_status"].to_numpy(),
-            "_generation_basis": eligible["_generation_basis"].to_numpy(),
-        }
-    ).merge(wanted, on=["_code", "_day"], how="inner")
-    matched = matched.drop_duplicates(["_code", "_day"], keep="last")
-    return {
-        (ticker_keys[code], day_int): (float(close), generation_id, status, basis)
-        for code, day_int, close, generation_id, status, basis in zip(
-            matched["_code"].tolist(),
-            matched["_day"].tolist(),
-            matched["_close"].tolist(),
-            matched["_generation_id"].tolist(),
-            matched["_comparability_status"].tolist(),
-            matched["_generation_basis"].tolist(),
-        )
+    needed_pairs = {
+        (ticker, day.value if hasattr(day, "value") else pd.Timestamp(day).value)
+        for ticker, day in needed
     }
+    norm_cache: dict[object, str] = {}
+    result: dict[tuple[str, int], tuple[float, object, object, object]] = {}
+    for raw_t, day_int, close_val, gen_id, comp_status, gen_basis in zip(
+        raw_tickers.tolist(),
+        day_ints.tolist(),
+        closes_arr.tolist(),
+        gen_list,
+        comp_list,
+        basis_list,
+    ):
+        ticker = norm_cache.get(raw_t)
+        if ticker is None:
+            ticker = raw_t.strip().upper() if type(raw_t) is str else str(raw_t).strip().upper()
+            norm_cache[raw_t] = ticker
+        key = (ticker, day_int)
+        if key in needed_pairs:
+            result[key] = (float(close_val), gen_id, comp_status, gen_basis)
+    return result
 
 
 def excess_return_for_window(
@@ -218,7 +198,20 @@ def session_close(
 def _certified_generation(state: tuple[float, object, object, object]) -> str | None:
     """Generation id of an endpoint close, or None unless it is a certified adjusted close."""
     _, generation_id, status, basis = state
-    if status is None or pd.isna(status):
+    if status is None:
+        return None
+    if type(status) is str:
+        if status == "comparable":
+            if basis != PRICE_BASIS or generation_id is None:
+                return None
+            if type(generation_id) is str:
+                return generation_id.strip() or None
+            if pd.isna(generation_id):
+                return None
+            return str(generation_id).strip() or None
+        if status == "unknown":
+            return None
+    if pd.isna(status):
         return None
     match Comparability(status):
         case Comparability.UNKNOWN:

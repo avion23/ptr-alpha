@@ -63,9 +63,8 @@ from analyzer.excess_return import (
     Benchmark,
     ReturnStatus,
     StartRule,
-    excess_return_for_window,
+    _certified_generation,
     return_window,
-    session_close,
 )
 from analyzer.price_index import historical_price_exclusion
 from analyzer.sectors import sector_benchmark
@@ -112,49 +111,92 @@ def build_episodes(purchases: pd.DataFrame, resolver) -> tuple[pd.DataFrame, dic
     when every merged row comes from a scanned House filing).
     """
     day_cache: dict[tuple, tuple[str | None, str]] = {}
-    person_ids, reasons = [], []
-    for member, source, chamber, day in zip(
-        purchases["member"],
-        purchases["source"],
-        purchases["chamber"],
-        pd.to_datetime(purchases["transaction_date"]).dt.date,
+    excluded: dict[str, int] = {}
+    keep_indices: list[int] = []
+    kept_persons: list[str] = []
+
+    tx_series = pd.to_datetime(purchases["transaction_date"])
+    disc_series = pd.to_datetime(purchases["disclosure_date"])
+    members_col = purchases["member"].tolist()
+    sources_col = purchases["source"].tolist()
+    chambers_col = purchases["chamber"].tolist()
+    tx_dates = tx_series.dt.date.tolist()
+
+    for idx, (member, source, chamber, day) in enumerate(
+        zip(members_col, sources_col, chambers_col, tx_dates)
     ):
         chamber = chamber if isinstance(chamber, str) else None
         key = (member, source, chamber, day)
-        if key not in day_cache:
+        cached = day_cache.get(key)
+        if cached is None:
             resolution = resolver.resolve(member, source, chamber, day)
-            day_cache[key] = (resolution.person_id, resolution.reason)
-        person_id, reason = day_cache[key]
-        person_ids.append(person_id)
-        reasons.append(reason)
-    # A frame without a doc id column (no filing identity) has no scanned rows.
-    doc_ids = purchases["doc_id"] if "doc_id" in purchases.columns else [None] * len(purchases)
-    resolved = pd.DataFrame(
+            cached = (resolution.person_id, resolution.reason)
+            day_cache[key] = cached
+        person_id, reason = cached
+        if person_id is None:
+            excluded[reason] = excluded.get(reason, 0) + 1
+        else:
+            keep_indices.append(idx)
+            kept_persons.append(person_id)
+
+    if not keep_indices:
+        empty = pd.DataFrame(
+            {
+                "person_id": pd.Series(dtype=object),
+                "ticker": pd.Series(dtype=object),
+                "transaction_date": pd.Series(dtype="datetime64[ns]"),
+                "side": pd.Series(dtype="int64"),
+                "disclosure_date": pd.Series(dtype="datetime64[ns]"),
+                "option": pd.Series(dtype="bool"),
+                "scanned": pd.Series(dtype="bool"),
+            }
+        )
+        return empty, excluded
+
+    pos = np.asarray(keep_indices, dtype=np.int64)
+    p_codes, people = pd.factorize(pd.Series(kept_persons, dtype=object), sort=True)
+    t_codes, tickers = pd.factorize(purchases["_resolved_symbol"].to_numpy()[pos], sort=True)
+    tx_ns = pd.DatetimeIndex(tx_series.to_numpy()[pos]).as_unit("ns").asi8
+    disc_ns = pd.DatetimeIndex(disc_series.to_numpy()[pos]).as_unit("ns").asi8
+    sides = purchases["_direction"].to_numpy(dtype=np.int64)[pos]
+    options = purchases["_is_option"].to_numpy(dtype=bool)[pos]
+    doc_ids = purchases["doc_id"].tolist() if "doc_id" in purchases.columns else [None] * len(purchases)
+    scanned = np.fromiter(
+        (is_scanned_house_row(sources_col[i], doc_ids[i]) for i in keep_indices),
+        dtype=bool,
+        count=len(keep_indices),
+    )
+
+    order = np.lexsort((sides, tx_ns, t_codes, p_codes))
+    p_s = p_codes[order]
+    t_s = t_codes[order]
+    tx_s = tx_ns[order]
+    s_s = sides[order]
+    d_s = disc_ns[order]
+    o_s = options[order]
+    sc_s = scanned[order]
+
+    changed = np.empty(len(order), dtype=bool)
+    changed[0] = True
+    changed[1:] = (
+        (p_s[1:] != p_s[:-1])
+        | (t_s[1:] != t_s[:-1])
+        | (tx_s[1:] != tx_s[:-1])
+        | (s_s[1:] != s_s[:-1])
+    )
+    idx_grp = np.flatnonzero(changed)
+    episodes = pd.DataFrame(
         {
-            "person_id": person_ids,
-            "reason": reasons,
-            "ticker": purchases["_resolved_symbol"].to_numpy(),
-            "transaction_date": pd.to_datetime(purchases["transaction_date"]).to_numpy(),
-            "disclosure_date": pd.to_datetime(purchases["disclosure_date"]).to_numpy(),
-            "side": purchases["_direction"].to_numpy(dtype=int),
-            "option": purchases["_is_option"].to_numpy(dtype=bool),
-            "scanned": [
-                is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"], doc_ids)
-            ],
+            "person_id": np.asarray(people)[p_s[idx_grp]],
+            "ticker": np.asarray(tickers)[t_s[idx_grp]],
+            "transaction_date": pd.to_datetime(tx_s[idx_grp], unit="ns"),
+            "side": s_s[idx_grp],
+            "disclosure_date": pd.to_datetime(np.minimum.reduceat(d_s, idx_grp), unit="ns"),
+            "option": np.logical_and.reduceat(o_s, idx_grp),
+            "scanned": np.logical_and.reduceat(sc_s, idx_grp),
         }
     )
-    excluded = resolved.loc[resolved["person_id"].isna(), "reason"].value_counts()
-    episodes = (
-        resolved.dropna(subset=["person_id"])
-        .groupby(_EPISODE_KEY, as_index=False)
-        .agg(
-            disclosure_date=("disclosure_date", "min"),
-            option=("option", "all"),
-            scanned=("scanned", "all"),
-        )
-        .sort_values(_EPISODE_KEY, ignore_index=True)
-    )
-    return episodes, excluded.to_dict()
+    return episodes, excluded
 
 
 def assign_benchmarks(episodes: pd.DataFrame, benchmark: Benchmark) -> pd.DataFrame:
@@ -186,11 +228,16 @@ def episode_benchmarks(episodes: pd.DataFrame) -> pd.Series:
     return pd.Series(BENCHMARK, index=episodes.index)
 
 
-def _windows(days: pd.Series, horizon_days: int, rule: StartRule) -> dict:
-    return {
-        day: return_window(day, rule, horizon_days)
-        for day in pd.DatetimeIndex(days.unique())
-    }
+def _windows_by_ns(days: pd.Series, horizon_days: int, rule: StartRule) -> tuple[list[int], dict[int, tuple[pd.Timestamp, pd.Timestamp, int, int]]]:
+    tx_idx = pd.DatetimeIndex(days)
+    if tx_idx.tz is not None:
+        tx_idx = tx_idx.tz_localize(None)
+    tx_ns = tx_idx.as_unit("ns").asi8
+    windows: dict[int, tuple[pd.Timestamp, pd.Timestamp, int, int]] = {}
+    for ns in np.unique(tx_ns).tolist():
+        entry_ts, exit_ts = return_window(pd.Timestamp(ns), rule, horizon_days)
+        windows[ns] = (entry_ts, exit_ts, entry_ts.value, exit_ts.value)
+    return tx_ns.tolist(), windows
 
 
 def return_keys(
@@ -199,14 +246,18 @@ def return_keys(
     rule: StartRule = StartRule.ON_OR_AFTER,
 ) -> set[tuple[str, pd.Timestamp]]:
     """Every (ticker, session) close that the outcome windows of these episodes consult."""
-    windows = _windows(episodes["transaction_date"], horizon_days, rule)
+    tx_ns_list, windows = _windows_by_ns(episodes["transaction_date"], horizon_days, rule)
     keys: set[tuple[str, pd.Timestamp]] = set()
-    for ticker, benchmark, day in zip(
-        episodes["ticker"], episode_benchmarks(episodes), episodes["transaction_date"]
+    for ticker, benchmark, day_ns in zip(
+        episodes["ticker"].tolist(),
+        episode_benchmarks(episodes).tolist(),
+        tx_ns_list,
     ):
-        for session in windows[day]:
-            keys.add((ticker, session))
-            keys.add((benchmark, session))
+        entry_ts, exit_ts, _, _ = windows[day_ns]
+        keys.add((ticker, entry_ts))
+        keys.add((ticker, exit_ts))
+        keys.add((benchmark, entry_ts))
+        keys.add((benchmark, exit_ts))
     return keys
 
 
@@ -235,64 +286,166 @@ def add_returns(
     """
     out = episodes.copy()
     selections = selections or {}
-    windows = _windows(out["transaction_date"], horizon_days, rule)
-    results, entries, exits, selected_closes = [], [], [], []
-    window_statuses, exclusion_reasons, terminal_exits, priced_exits = [], [], [], []
-    for (index, row), benchmark in zip(out.iterrows(), episode_benchmarks(out)):
-        selection = selections.get(index, {})
-        scheduled_entry, scheduled_exit = windows[row["transaction_date"]]
-        entry = pd.Timestamp(selection.get("entry_date", scheduled_entry)).normalize()
-        exit_date = pd.Timestamp(selection.get("exit_date", scheduled_exit)).normalize()
-        terminal = selection.get("terminal_exit")
-        priced_exit = exit_date if terminal is None else pd.Timestamp(terminal).normalize()
-        row_closes = closes
-        if selection.get("endpoint_closes"):
-            row_closes = ChainMap(selection["endpoint_closes"], closes)
-        exclusion = historical_price_exclusion(row["ticker"], row["transaction_date"])
-        result = (
-            (math.nan, ReturnStatus.NONCOMPARABLE)
-            if exclusion
-            else excess_return_for_window(row_closes, row["ticker"], entry, priced_exit, benchmark)
-        )
-        results.append(result)
+    tx_ns_list, windows = _windows_by_ns(out["transaction_date"], horizon_days, rule)
+    indices = out.index.tolist()
+    tickers = out["ticker"].tolist()
+    benchmarks = episode_benchmarks(out).tolist()
+    sides = out["side"].tolist()
+    tx_dates = out["transaction_date"].tolist()
+
+    q1_values: list[float] = []
+    q1_statuses: list[str] = []
+    entries: list[pd.Timestamp] = []
+    exits: list[pd.Timestamp] = []
+    entry_closes: list[float] = []
+    exit_closes: list[float] = []
+    terminal_exits: list[object] = []
+    window_statuses: list[str] = []
+    exclusion_reasons: list[str | None] = []
+    exclusion_cache: dict[tuple[str, int], str | None] = {}
+    norm_ts_cache: dict[object, tuple[pd.Timestamp, int]] = {}
+
+    ok_status = ReturnStatus.OK.value
+    empty_status = ReturnStatus.EMPTY_WINDOW.value
+    missing_status = ReturnStatus.MISSING_PRICE.value
+    noncomp_status = ReturnStatus.NONCOMPARABLE.value
+    nan = math.nan
+
+    for index, ticker, benchmark, side, day_ns, tx_day in zip(
+        indices, tickers, benchmarks, sides, tx_ns_list, tx_dates
+    ):
+        sched_entry, sched_exit, sched_entry_ns, sched_exit_ns = windows[day_ns]
+        selection = selections.get(index)
+        if selection:
+            raw_entry = selection.get("entry_date")
+            if raw_entry is None:
+                entry, entry_ns = sched_entry, sched_entry_ns
+            else:
+                cached = norm_ts_cache.get(raw_entry)
+                if cached is None:
+                    ts = pd.Timestamp(raw_entry).normalize()
+                    cached = (ts, ts.value)
+                    norm_ts_cache[raw_entry] = cached
+                entry, entry_ns = cached
+
+            raw_exit = selection.get("exit_date")
+            if raw_exit is None:
+                exit_date, exit_ns = sched_exit, sched_exit_ns
+            else:
+                cached = norm_ts_cache.get(raw_exit)
+                if cached is None:
+                    ts = pd.Timestamp(raw_exit).normalize()
+                    cached = (ts, ts.value)
+                    norm_ts_cache[raw_exit] = cached
+                exit_date, exit_ns = cached
+
+            terminal = selection.get("terminal_exit")
+            if terminal is None:
+                priced_exit_ns = exit_ns
+                terminal_val: object = pd.NaT
+            else:
+                cached = norm_ts_cache.get(terminal)
+                if cached is None:
+                    ts = pd.Timestamp(terminal).normalize()
+                    cached = (ts, ts.value)
+                    norm_ts_cache[terminal] = cached
+                terminal_val, priced_exit_ns = cached
+            ep_closes = selection.get("endpoint_closes")
+            sel_window_status = selection.get("window_status")
+        else:
+            entry, entry_ns = sched_entry, sched_entry_ns
+            exit_date, exit_ns = sched_exit, sched_exit_ns
+            priced_exit_ns = exit_ns
+            terminal_val = pd.NaT
+            ep_closes = None
+            sel_window_status = None
+
+        excl_key = (ticker, day_ns)
+        exclusion = exclusion_cache.get(excl_key)
+        if exclusion is None and excl_key not in exclusion_cache:
+            exclusion = historical_price_exclusion(ticker, tx_day)
+            exclusion_cache[excl_key] = exclusion
+
+        if exclusion:
+            excess = nan
+            status_val = noncomp_status
+            entry_close = nan
+            exit_close = nan
+        else:
+            if ep_closes:
+                se = ep_closes.get((ticker, entry_ns))
+                if se is None:
+                    se = closes.get((ticker, entry_ns))
+                sx = ep_closes.get((ticker, priced_exit_ns))
+                if sx is None:
+                    sx = closes.get((ticker, priced_exit_ns))
+                be = ep_closes.get((benchmark, entry_ns))
+                if be is None:
+                    be = closes.get((benchmark, entry_ns))
+                bx = ep_closes.get((benchmark, priced_exit_ns))
+                if bx is None:
+                    bx = closes.get((benchmark, priced_exit_ns))
+            else:
+                se = closes.get((ticker, entry_ns))
+                sx = closes.get((ticker, priced_exit_ns))
+                be = closes.get((benchmark, entry_ns))
+                bx = closes.get((benchmark, priced_exit_ns))
+
+            se_gen = _certified_generation(se) if se is not None else None
+            sx_gen = _certified_generation(sx) if sx is not None else None
+            entry_close = se[0] if se_gen is not None else nan
+            exit_close = sx[0] if sx_gen is not None else nan
+
+            if priced_exit_ns < entry_ns:
+                excess = nan
+                status_val = empty_status
+            elif se is None or sx is None or be is None or bx is None:
+                excess = nan
+                status_val = missing_status
+            else:
+                be_gen = _certified_generation(be)
+                bx_gen = _certified_generation(bx)
+                if (
+                    se_gen is None
+                    or sx_gen is None
+                    or be_gen is None
+                    or bx_gen is None
+                    or se_gen != sx_gen
+                    or be_gen != bx_gen
+                ):
+                    excess = nan
+                    status_val = noncomp_status
+                else:
+                    raw_excess = (
+                        (sx[0] / se[0] - 1.0) - (bx[0] / be[0] - 1.0)
+                    ) * 100.0
+                    if not math.isfinite(raw_excess):
+                        excess = nan
+                        status_val = missing_status
+                    else:
+                        excess = raw_excess
+                        status_val = ok_status
+
+        q1_values.append(excess * side)
+        q1_statuses.append(status_val)
         entries.append(entry)
         exits.append(exit_date)
-        priced_exits.append(priced_exit)
-        terminal_exits.append(pd.NaT if terminal is None else priced_exit)
-        selected_closes.append(row_closes)
+        entry_closes.append(entry_close)
+        exit_closes.append(exit_close)
+        terminal_exits.append(terminal_val)
         window_statuses.append(
-            selection.get("window_status", "not_attempted" if result[1] is not ReturnStatus.OK else "not_needed")
+            sel_window_status
+            if sel_window_status is not None
+            else ("not_needed" if status_val == ok_status else "not_attempted")
         )
         exclusion_reasons.append(exclusion)
 
-    out["q1"] = [value * side for (value, _), side in zip(results, out["side"])]
-    out["q1_status"] = [status.value for _, status in results]
+    out["q1"] = q1_values
+    out["q1_status"] = q1_statuses
     out["q1_entry_date"] = entries
     out["q1_exit"] = exits
-    out["q1_entry_close"] = [
-        math.nan
-        if exclusion
-        else session_close(
-            row_closes,
-            row.ticker,
-            entry,
-        )
-        for row, entry, exclusion, row_closes in zip(
-            out.itertuples(), entries, exclusion_reasons, selected_closes
-        )
-    ]
-    out["q1_exit_close"] = [
-        math.nan
-        if exclusion
-        else session_close(
-            row_closes,
-            row.ticker,
-            exit_date,
-        )
-        for row, exit_date, exclusion, row_closes in zip(
-            out.itertuples(), priced_exits, exclusion_reasons, selected_closes
-        )
-    ]
+    out["q1_entry_close"] = entry_closes
+    out["q1_exit_close"] = exit_closes
     out["q1_terminal_exit"] = pd.to_datetime(pd.Series(terminal_exits, index=out.index))
     out["q1_window_status"] = window_statuses
     out["q1_exclusion_reason"] = exclusion_reasons
@@ -319,6 +472,60 @@ def winsor_limits(values: pd.Series) -> tuple[float, float]:
     return float(low), float(high)
 
 
+def _month_ordinals(dates: pd.Series) -> np.ndarray:
+    """Months since 1970-01 (matches ``pd.Period(..., 'M').ordinal``) as int32."""
+    idx = pd.DatetimeIndex(dates)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return idx.to_numpy(dtype="datetime64[M]").astype(np.int32)
+
+
+def _member_months_arrays(
+    person_codes: np.ndarray,
+    month_ints: np.ndarray,
+    ticker_codes: np.ndarray,
+    y_clipped: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy two-level aggregation for ``member_months``."""
+    n = len(y_clipped)
+    if n == 0:
+        empty_i32 = np.empty(0, dtype=np.int32)
+        empty_i64 = np.empty(0, dtype=np.int64)
+        empty_f64 = np.empty(0, dtype=np.float64)
+        return empty_i32, empty_i32, empty_f64, empty_i64, empty_i64, empty_f64
+
+    order = np.lexsort((ticker_codes, month_ints, person_codes))
+    p_s = person_codes[order]
+    m_s = month_ints[order]
+    t_s = ticker_codes[order]
+    y_s = y_clipped[order]
+
+    changed_pmt = np.empty(n, dtype=bool)
+    changed_pmt[0] = True
+    changed_pmt[1:] = (p_s[1:] != p_s[:-1]) | (m_s[1:] != m_s[:-1]) | (t_s[1:] != t_s[:-1])
+    idx_pmt = np.flatnonzero(changed_pmt)
+    cnt_pmt = np.empty(len(idx_pmt), dtype=np.int64)
+    cnt_pmt[:-1] = idx_pmt[1:] - idx_pmt[:-1]
+    cnt_pmt[-1] = n - idx_pmt[-1]
+    mean_y_pmt = np.add.reduceat(y_s, idx_pmt) / cnt_pmt
+    p_pmt = p_s[idx_pmt]
+    m_pmt = m_s[idx_pmt]
+
+    n_pmt = len(p_pmt)
+    changed_pm = np.empty(n_pmt, dtype=bool)
+    changed_pm[0] = True
+    changed_pm[1:] = (p_pmt[1:] != p_pmt[:-1]) | (m_pmt[1:] != m_pmt[:-1])
+    idx_pm = np.flatnonzero(changed_pm)
+    k = np.empty(len(idx_pm), dtype=np.int64)
+    k[:-1] = idx_pm[1:] - idx_pm[:-1]
+    k[-1] = n_pmt - idx_pm[-1]
+    y_pm = np.add.reduceat(mean_y_pmt, idx_pm) / k
+    sum_y2_pm = np.add.reduceat(mean_y_pmt * mean_y_pmt, idx_pm)
+    n_episodes = np.add.reduceat(cnt_pmt, idx_pm)
+    within_ss = np.maximum(0.0, sum_y2_pm - k * (y_pm * y_pm))
+    return p_pmt[idx_pm], m_pmt[idx_pm], y_pm, k, n_episodes, within_ss
+
+
 def member_months(
     episodes: pd.DataFrame, limits: tuple[float, float], outcome: str = "q1"
 ) -> pd.DataFrame:
@@ -328,41 +535,107 @@ def member_months(
     calendar month (of the transaction date) are averaged; y is the mean over
     the month's k distinct tickers and within_ss their sum of squares around y.
     """
-    frame = pd.DataFrame(
+    if episodes.empty:
+        return pd.DataFrame(columns=["person_id", "month", "y", "k", "n_episodes", "within_ss"])
+    person_codes, people = pd.factorize(episodes["person_id"], sort=True)
+    ticker_codes, _ = pd.factorize(episodes["ticker"], sort=False)
+    month_ints = _month_ordinals(episodes["transaction_date"])
+    y_clipped = np.clip(episodes[outcome].to_numpy(dtype=np.float64), limits[0], limits[1])
+    p_pm, m_pm, y_pm, k, n_episodes, within_ss = _member_months_arrays(
+        person_codes, month_ints, ticker_codes, y_clipped
+    )
+    return pd.DataFrame(
         {
-            "person_id": episodes["person_id"].to_numpy(),
-            "month": episodes["transaction_date"].dt.to_period("M").to_numpy(),
-            "ticker": episodes["ticker"].to_numpy(),
-            "y": episodes[outcome].clip(*limits).to_numpy(dtype=float),
+            "person_id": people.take(p_pm).to_numpy(),
+            "month": pd.arrays.PeriodArray(m_pm.astype(np.int64), dtype=pd.PeriodDtype("M")),
+            "y": y_pm,
+            "k": k,
+            "n_episodes": n_episodes,
+            "within_ss": within_ss,
         }
     )
-    if frame.empty:
-        return pd.DataFrame(columns=["person_id", "month", "y", "k", "n_episodes", "within_ss"])
-    names = frame.groupby(["person_id", "month", "ticker"], as_index=False).agg(
-        y=("y", "mean"), n_episodes=("y", "size")
-    )
-    names["y2"] = names["y"] ** 2
-    units = names.groupby(["person_id", "month"]).agg(
-        y=("y", "mean"), k=("y", "size"), n_episodes=("n_episodes", "sum"), y2=("y2", "sum")
-    )
-    units["within_ss"] = (units.pop("y2") - units["k"] * units["y"] ** 2).clip(lower=0.0)
-    return units.reset_index()
 
 
-def _negative_log_likelihood(parameters, x, k, member, episode_var) -> float:
-    """Marginal likelihood of the member-month means (theta integrated out)."""
+def _negative_log_likelihood_and_grad(
+    parameters, x, k, member, episode_var
+) -> tuple[float, np.ndarray]:
+    """Marginal likelihood and analytical gradient (theta integrated out)."""
     mu, tau2, month_var = parameters
     variance = month_var + episode_var / k
     weight = 1.0 / variance
     residual = x - mu
     total_weight = np.bincount(member, weights=weight)
     weighted_sum = np.bincount(member, weights=weight * residual)
-    return 0.5 * float(
+    inv_d = 1.0 / (1.0 + tau2 * total_weight)
+    nll = 0.5 * float(
         np.log(variance).sum()
         + np.log1p(tau2 * total_weight).sum()
-        + (weight * residual**2).sum()
-        - (tau2 * weighted_sum**2 / (1.0 + tau2 * total_weight)).sum()
+        + (weight * residual * residual).sum()
+        - (tau2 * weighted_sum * weighted_sum * inv_d).sum()
     )
+    d_mu = -float((weighted_sum * inv_d).sum())
+    d_tau2 = 0.5 * float(((total_weight - weighted_sum * weighted_sum * inv_d) * inv_d).sum())
+    w2 = weight * weight
+    m_tilde = tau2 * weighted_sum * inv_d
+    centred = residual - m_tilde[member]
+    d_month_var = 0.5 * float(
+        weight.sum()
+        - (tau2 * inv_d * np.bincount(member, weights=w2)).sum()
+        - (w2 * centred * centred).sum()
+    )
+    return nll, np.array([d_mu, d_tau2, d_month_var], dtype=np.float64)
+
+
+def _negative_log_likelihood(parameters, x, k, member, episode_var) -> float:
+    """Marginal likelihood of the member-month means (theta integrated out)."""
+    return _negative_log_likelihood_and_grad(parameters, x, k, member, episode_var)[0]
+
+
+def _estimate_hyperparameters_arrays(
+    x: np.ndarray,
+    k: np.ndarray,
+    member: np.ndarray,
+    n_persons: int,
+    within_ss_sum: float,
+) -> dict:
+    if not len(x) or not np.isfinite(x).all():
+        raise ValueError("no finite member-month units")
+    if n_persons < 2 or len(x) - n_persons < 1:
+        raise ValueError(f"cannot estimate: {n_persons} persons, {len(x)} member-months")
+    within_df = float((k - 1).sum())
+    episode_var = within_ss_sum / within_df if within_df > 0 else 0.0
+    total_var = float(x.var(ddof=1))
+    if not total_var > 0:
+        raise ValueError("cannot estimate: member-month means do not vary")
+    # month_var stays strictly positive so every unit variance is, even for k -> infinity.
+    floor = 1e-6 * total_var
+    start = np.array(
+        [x.mean(), 0.1 * total_var, max(total_var - episode_var * float((1.0 / k).mean()), 0.1 * total_var)]
+    )
+    fit = minimize(
+        _negative_log_likelihood_and_grad,
+        start,
+        args=(x, k, member, episode_var),
+        method="L-BFGS-B",
+        jac=True,
+        bounds=[(None, None), (0.0, None), (floor, None)],
+    )
+    mu, tau2, month_var = (float(value) for value in fit.x)
+    if not np.isfinite(fit.fun):
+        raise ValueError("cannot estimate: likelihood is not finite")
+    # A between-member variance below a millionth of the unit variance is zero.
+    if tau2 < floor:
+        tau2 = 0.0
+    return {
+        "mu": mu,
+        "tau2": tau2,
+        "month_var": month_var,
+        "episode_var": episode_var,
+        "outcome_var": month_var + episode_var,
+        "n_persons": n_persons,
+        "n_units": len(x),
+        "between_member_variance_detected": tau2 > 0,
+    }
 
 
 def estimate_hyperparameters(units: pd.DataFrame) -> dict:
@@ -380,41 +653,9 @@ def estimate_hyperparameters(units: pd.DataFrame) -> dict:
     if not len(x) or not np.isfinite(x).all():
         raise ValueError("no finite member-month units")
     member, people = pd.factorize(units["person_id"])
-    if len(people) < 2 or len(x) - len(people) < 1:
-        raise ValueError(f"cannot estimate: {len(people)} persons, {len(x)} member-months")
-    within_df = float((k - 1).sum())
-    episode_var = float(units["within_ss"].sum()) / within_df if within_df > 0 else 0.0
-    total_var = float(x.var(ddof=1))
-    if not total_var > 0:
-        raise ValueError("cannot estimate: member-month means do not vary")
-    # month_var stays strictly positive so every unit variance is, even for k -> infinity.
-    floor = 1e-6 * total_var
-    start = np.array(
-        [x.mean(), 0.1 * total_var, max(total_var - episode_var * float((1 / k).mean()), 0.1 * total_var)]
+    return _estimate_hyperparameters_arrays(
+        x, k, member, len(people), float(units["within_ss"].sum())
     )
-    fit = minimize(
-        _negative_log_likelihood,
-        start,
-        args=(x, k, member, episode_var),
-        method="L-BFGS-B",
-        bounds=[(None, None), (0.0, None), (floor, None)],
-    )
-    mu, tau2, month_var = (float(value) for value in fit.x)
-    if not np.isfinite(fit.fun):
-        raise ValueError("cannot estimate: likelihood is not finite")
-    # A between-member variance below a millionth of the unit variance is zero.
-    if tau2 < floor:
-        tau2 = 0.0
-    return {
-        "mu": mu,
-        "tau2": tau2,
-        "month_var": month_var,
-        "episode_var": episode_var,
-        "outcome_var": month_var + episode_var,
-        "n_persons": len(people),
-        "n_units": len(x),
-        "between_member_variance_detected": tau2 > 0,
-    }
 
 
 def member_posteriors(units: pd.DataFrame, hyper: dict) -> pd.DataFrame:
@@ -518,19 +759,13 @@ def active_purchases(episodes: pd.DataFrame, as_of) -> pd.DataFrame:
     ]
 
 
-def _pair_matrix(pairs: pd.DataFrame, stocks: pd.Index, members: pd.Index) -> np.ndarray:
-    """0/1 stocks x members matrix with a 1 for every (ticker, person) in ``pairs``."""
-    matrix = np.zeros((len(stocks), len(members)))
-    if len(pairs):
-        matrix[stocks.get_indexer(pairs["ticker"]), members.get_indexer(pairs["person_id"])] = 1.0
-    return matrix
-
-
 def stock_signal(
     purchases: pd.DataFrame,
     table: pd.DataFrame | None,
     hyper: dict | None,
     sales: pd.DataFrame | None = None,
+    *,
+    include_details: bool = True,
 ) -> pd.DataFrame:
     """Stock edge from buyers', put buyers' and sellers' member posteriors (model in the module docstring).
 
@@ -550,72 +785,168 @@ def stock_signal(
     scanned one whose purchases all come from scanned filings) and entry_ref
     (mean over long buyers of their mean entry close).
     """
-    sales = purchases.iloc[0:0] if sales is None else sales
-    pairs = purchases.groupby(["person_id", "ticker"], as_index=False).agg(
-        side=("side", "sum"), option=("option", "all"), scanned=("scanned", "all")
+    net_side: dict[tuple[str, str], int] = {}
+    opt_all: dict[tuple[str, str], bool] = {}
+    scan_all: dict[tuple[str, str], bool] = {}
+    entry_sum: dict[tuple[str, str], float] = {}
+    entry_cnt: dict[tuple[str, str], int] = {}
+
+    if len(purchases):
+        p_col = purchases["person_id"].tolist()
+        t_col = purchases["ticker"].tolist()
+        s_col = purchases["side"].tolist()
+        if include_details:
+            o_col = purchases["option"].tolist()
+            sc_col = purchases["scanned"].tolist()
+            c_col = (
+                purchases["q1_entry_close"].tolist()
+                if "q1_entry_close" in purchases.columns
+                else [math.nan] * len(purchases)
+            )
+            for p, t, s, o, sc, c in zip(p_col, t_col, s_col, o_col, sc_col, c_col):
+                key = (p, t)
+                net_side[key] = net_side.get(key, 0) + int(s)
+                opt_all[key] = opt_all.get(key, True) and bool(o)
+                scan_all[key] = scan_all.get(key, True) and bool(sc)
+                if s > 0 and c is not None and math.isfinite(c):
+                    entry_sum[key] = entry_sum.get(key, 0.0) + float(c)
+                    entry_cnt[key] = entry_cnt.get(key, 0) + 1
+        else:
+            for p, t, s in zip(p_col, t_col, s_col):
+                key = (p, t)
+                net_side[key] = net_side.get(key, 0) + int(s)
+
+    sell_pairs_set: set[tuple[str, str]] = (
+        set(zip(sales["person_id"].tolist(), sales["ticker"].tolist()))
+        if sales is not None and len(sales)
+        else set()
     )
-    buy_pairs = pairs.loc[pairs["side"] > 0]
-    put_pairs = pairs.loc[pairs["side"] < 0]
-    sell_pairs = sales.drop_duplicates(["person_id", "ticker"])
-    stocks = pd.Index(
-        sorted(set(buy_pairs["ticker"]) | set(put_pairs["ticker"]) | set(sell_pairs["ticker"])),
-        name="ticker",
-    )
-    members = pd.Index(
-        sorted(set(buy_pairs["person_id"]) | set(put_pairs["person_id"]) | set(sell_pairs["person_id"]))
-    )
-    buy = _pair_matrix(buy_pairs, stocks, members)
-    put = _pair_matrix(put_pairs, stocks, members)
-    sell = _pair_matrix(sell_pairs, stocks, members)
+
+    tickers_set: set[str] = {t for (_, t), s in net_side.items() if s != 0}
+    tickers_set.update(t for _, t in sell_pairs_set)
+    stocks_list = sorted(tickers_set)
+    stocks_index = pd.Index(stocks_list, name="ticker")
+    if not stocks_list:
+        cols = (
+            ["edge", "edge_sd", "expected_excess", "p_above_baseline",
+             "n_scored", "n_unscored", "n_buyers", "n_put_buyers", "n_sellers",
+             "buyers", "put_buyers", "sellers", "entry_ref"]
+            if include_details
+            else ["edge", "n_scored", "n_buyers"]
+        )
+        return pd.DataFrame(columns=cols, index=stocks_index)
+
+    stock_idx = {t: i for i, t in enumerate(stocks_list)}
+    n_stocks = len(stocks_list)
+
     if table is None or hyper is None:
-        scored = np.zeros(len(members), dtype=bool)
-        delta = variance = np.zeros(len(members))
-        mu, outcome_var = math.nan, math.nan
+        mu = math.nan
+        outcome_var = math.nan
+        informative = False
+        member_stats: dict[str, tuple[bool, float, float]] = {}
     else:
-        known = table.reindex(members)
-        scored = known["posterior_mean"].notna().to_numpy()
+        mu = hyper["mu"]
+        outcome_var = hyper["outcome_var"]
         informative = hyper["between_member_variance_detected"]
-        mu, outcome_var = hyper["mu"], hyper["outcome_var"]
-        delta = np.where(scored, known["posterior_mean"] - mu, 0.0)
-        variance = np.where(scored & informative, known["posterior_sd"] ** 2, 0.0)
-    # A sale is evidence against the stock only when the seller is better than
-    # average; a below-average member's sale carries no positive information.
-    # A bought put is a deliberate bet against the stock and counts in full.
-    sell_delta = np.maximum(delta, 0.0)
-    edge = buy @ delta - put @ delta - sell @ sell_delta
-    edge_var = (buy + put) @ variance + sell @ np.where(sell_delta > 0, variance, 0.0)
-    n_scored = (buy + put) @ scored.astype(float)
-    long_episodes = purchases.loc[purchases["side"] > 0]
-    entry = (
-        long_episodes.groupby(["person_id", "ticker"])["q1_entry_close"].mean().groupby("ticker").mean()
-    )
-    marks = {
-        (p, t): (bool(o), bool(s))
-        for p, t, o, s in zip(pairs["person_id"], pairs["ticker"], pairs["option"], pairs["scanned"])
-    }
+        means = table["posterior_mean"].tolist()
+        sds = table["posterior_sd"].tolist()
+        member_stats = {}
+        for p, m, sd in zip(table.index.tolist(), means, sds):
+            if m is not None and math.isfinite(m):
+                var = (float(sd) ** 2) if (informative and sd is not None and math.isfinite(sd)) else 0.0
+                member_stats[p] = (True, float(m) - mu, var)
 
-    def listing(matrix: np.ndarray, i: int, pairs: dict) -> list[tuple[str, float, bool, bool]]:
-        return [
-            (members[j], delta[j], *pairs.get((members[j], stocks[i]), (False, False)))
-            for j in np.flatnonzero(matrix[i])
-        ]
+    edge = np.zeros(n_stocks, dtype=np.float64)
+    n_scored = np.zeros(n_stocks, dtype=np.int64)
+    n_buyers = np.zeros(n_stocks, dtype=np.int64)
+    if include_details:
+        edge_var = np.zeros(n_stocks, dtype=np.float64)
+        n_unscored = np.zeros(n_stocks, dtype=np.int64)
+        n_put_buyers = np.zeros(n_stocks, dtype=np.int64)
+        n_sellers = np.zeros(n_stocks, dtype=np.int64)
+        buyers_lists: list[list[tuple[str, float, bool, bool]]] = [[] for _ in range(n_stocks)]
+        put_lists: list[list[tuple[str, float, bool, bool]]] = [[] for _ in range(n_stocks)]
+        sellers_lists: list[list[tuple[str, float, bool, bool]]] = [[] for _ in range(n_stocks)]
 
-    out = pd.DataFrame(
-        {
-            "edge": edge,
-            "edge_sd": np.sqrt(edge_var),
-            "expected_excess": mu + edge,
-            "p_above_baseline": norm.cdf(edge / np.sqrt(outcome_var + edge_var)),
-            "n_scored": n_scored.astype(int),
-            "n_unscored": ((buy + put).sum(axis=1) - n_scored).astype(int),
-            "n_buyers": buy.sum(axis=1).astype(int),
-            "n_put_buyers": put.sum(axis=1).astype(int),
-            "n_sellers": sell.sum(axis=1).astype(int),
-            "buyers": [listing(buy, i, marks) for i in range(len(stocks))],
-            "put_buyers": [listing(put, i, marks) for i in range(len(stocks))],
-            "sellers": [listing(sell, i, {}) for i in range(len(stocks))],
-            "entry_ref": entry.reindex(stocks).to_numpy(),
-        },
-        index=stocks,
+        for (p, t) in sorted(net_side):
+            s = net_side[(p, t)]
+            if s == 0:
+                continue
+            i = stock_idx[t]
+            scored, d, var = member_stats.get(p, (False, 0.0, 0.0))
+            if scored:
+                n_scored[i] += 1
+            else:
+                n_unscored[i] += 1
+            edge_var[i] += var
+            if s > 0:
+                edge[i] += d
+                n_buyers[i] += 1
+                buyers_lists[i].append((p, d, opt_all[(p, t)], scan_all[(p, t)]))
+            else:
+                edge[i] -= d
+                n_put_buyers[i] += 1
+                put_lists[i].append((p, d, opt_all[(p, t)], scan_all[(p, t)]))
+
+        for p, t in sorted(sell_pairs_set):
+            i = stock_idx[t]
+            _, d, var = member_stats.get(p, (False, 0.0, 0.0))
+            sell_d = d if d > 0.0 else 0.0
+            edge[i] -= sell_d
+            if sell_d > 0.0:
+                edge_var[i] += var
+            n_sellers[i] += 1
+            sellers_lists[i].append((p, d, False, False))
+
+        t_entry_sum = np.zeros(n_stocks, dtype=np.float64)
+        t_entry_cnt = np.zeros(n_stocks, dtype=np.int64)
+        for (p, t), total in entry_sum.items():
+            i = stock_idx.get(t)
+            if i is not None:
+                t_entry_sum[i] += total / entry_cnt[(p, t)]
+                t_entry_cnt[i] += 1
+        entry_ref = np.where(t_entry_cnt > 0, t_entry_sum / np.maximum(t_entry_cnt, 1), math.nan)
+
+        out = pd.DataFrame(
+            {
+                "edge": edge,
+                "edge_sd": np.sqrt(edge_var),
+                "expected_excess": mu + edge,
+                "p_above_baseline": norm.cdf(edge / np.sqrt(outcome_var + edge_var)),
+                "n_scored": n_scored,
+                "n_unscored": n_unscored,
+                "n_buyers": n_buyers,
+                "n_put_buyers": n_put_buyers,
+                "n_sellers": n_sellers,
+                "buyers": buyers_lists,
+                "put_buyers": put_lists,
+                "sellers": sellers_lists,
+                "entry_ref": entry_ref,
+            },
+            index=stocks_index,
+        )
+        return out.sort_values(["edge", "n_buyers"], ascending=False, kind="stable")
+
+    for (p, t), s in net_side.items():
+        if s == 0:
+            continue
+        i = stock_idx[t]
+        scored, d, _ = member_stats.get(p, (False, 0.0, 0.0))
+        if scored:
+            n_scored[i] += 1
+        if s > 0:
+            edge[i] += d
+            n_buyers[i] += 1
+        else:
+            edge[i] -= d
+
+    for p, t in sell_pairs_set:
+        i = stock_idx[t]
+        _, d, _ = member_stats.get(p, (False, 0.0, 0.0))
+        if d > 0.0:
+            edge[i] -= d
+
+    return pd.DataFrame(
+        {"edge": edge, "n_scored": n_scored, "n_buyers": n_buyers},
+        index=stocks_index,
     )
-    return out.sort_values(["edge", "n_buyers"], ascending=False, kind="stable")

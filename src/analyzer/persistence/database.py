@@ -48,6 +48,21 @@ class TransactionReplacementCounts:
     total_raw_rows: int | None
 
 
+def _normalize_utc_naive(value: datetime | date | str | None) -> datetime | None:
+    """Normalize a timestamp-like value to a naive UTC datetime."""
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, pd.Timestamp):
+        value = value.to_pydatetime()
+    elif isinstance(value, str):
+        value = pd.Timestamp(value).to_pydatetime()
+    elif isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day)
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 class DatabaseError(AnalysisError):
     pass
 
@@ -267,6 +282,47 @@ class Database:
             [archive_year],
         ).fetchall()
         return {str(doc_id): str(sha256) for doc_id, sha256 in rows if sha256}
+
+    def get_house_first_seen_utc(self, doc_ids: list[str]) -> dict[str, datetime]:
+        """Return earliest observed naive UTC timestamp per House doc_id."""
+        unique_ids = list(
+            dict.fromkeys(str(doc_id) for doc_id in doc_ids if doc_id is not None)
+        )
+        if not unique_ids:
+            return {}
+        result: dict[str, datetime] = {}
+        rows = self.conn.execute(
+            """
+            SELECT doc_id, MIN(acquired_at)
+            FROM house_pdf_artifacts
+            WHERE doc_id IN (SELECT UNNEST(?))
+              AND acquired_at IS NOT NULL
+            GROUP BY doc_id
+            """,
+            [unique_ids],
+        ).fetchall()
+        for doc_id, acquired_at in rows:
+            normalized = _normalize_utc_naive(acquired_at)
+            if normalized is not None:
+                result[str(doc_id)] = normalized
+
+        missing_ids = [doc_id for doc_id in unique_ids if doc_id not in result]
+        if missing_ids:
+            meta_rows = self.conn.execute(
+                """
+                SELECT doc_id, MIN(fetched_at)
+                FROM house_generation_metadata
+                WHERE doc_id IN (SELECT UNNEST(?))
+                  AND fetched_at IS NOT NULL
+                GROUP BY doc_id
+                """,
+                [missing_ids],
+            ).fetchall()
+            for doc_id, fetched_at in meta_rows:
+                normalized = _normalize_utc_naive(fetched_at)
+                if normalized is not None:
+                    result[str(doc_id)] = normalized
+        return result
 
     def get_latest_house_generation(self, archive_year: int) -> str | None:
         row = self.conn.execute(
@@ -572,13 +628,40 @@ class Database:
                        filing_date, filing_type, fetched_at
                 FROM generation_metadata_df
             """)
+            existing_acquired_at: dict[str, datetime] = {}
+            if artifacts:
+                artifact_doc_ids = list(
+                    dict.fromkeys(str(artifact["doc_id"]) for artifact in artifacts)
+                )
+                rows = self.conn.execute(
+                    """
+                    SELECT doc_id, MIN(acquired_at)
+                    FROM house_pdf_artifacts
+                    WHERE doc_id IN (SELECT UNNEST(?))
+                      AND acquired_at IS NOT NULL
+                    GROUP BY doc_id
+                    """,
+                    [artifact_doc_ids],
+                ).fetchall()
+                existing_acquired_at = {
+                    str(doc_id): normalized
+                    for doc_id, acquired_at in rows
+                    if (normalized := _normalize_utc_naive(acquired_at)) is not None
+                }
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             for artifact in artifacts:
+                doc_id = str(artifact["doc_id"])
+                acquired_at = (
+                    existing_acquired_at.get(doc_id)
+                    or _normalize_utc_naive(artifact.get("acquired_at"))
+                    or now_utc
+                )
                 self.conn.execute(
                     """
                     INSERT INTO house_pdf_artifacts (
                         archive_year, doc_id, generation_id, artifact_sha256,
-                        http_status, etag, last_modified, content_length
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        http_status, etag, last_modified, content_length, acquired_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         archive_year,
@@ -589,6 +672,7 @@ class Database:
                         artifact.get("etag"),
                         artifact.get("last_modified"),
                         artifact.get("content_length"),
+                        acquired_at,
                     ],
                 )
             self._carry_forward_house_rowsets(archive_year, generation_id)

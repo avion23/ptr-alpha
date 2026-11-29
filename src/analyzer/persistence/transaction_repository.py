@@ -327,15 +327,18 @@ def acceptance_datetime_violations(df: pd.DataFrame) -> pd.Series:
     Unknown legacy knowledge times are not violations. Report, never repair,
     inconsistent source timestamps.
     """
-    if "acceptance_datetime" not in df:
+    if "acceptance_datetime" not in df or df.empty:
         return pd.Series(False, index=df.index)
-    accepted = pd.to_datetime(df["acceptance_datetime"])
+    accepted = pd.to_datetime(
+        df["acceptance_datetime"], utc=True, errors="coerce"
+    ).dt.tz_localize(None)
     disclosed = pd.to_datetime(df["disclosure_date"])
     traded = pd.to_datetime(df["transaction_date"])
-    return accepted.notna() & (
-        (accepted > disclosed + pd.Timedelta(days=1))
-        | (accepted < traded - pd.Timedelta(days=1))
-    )
+    too_early = accepted < (traded - pd.Timedelta(days=1))
+    too_late = accepted > (disclosed + pd.Timedelta(days=1))
+    if "source" in df.columns:
+        too_late = too_late & (df["source"] == "form4")
+    return accepted.notna() & (too_late | too_early)
 
 
 class TransactionRepository:
@@ -436,6 +439,7 @@ class TransactionRepository:
         """Insert previously unseen canonical rows and return their count."""
         df = df.copy()
         for column in [
+            "acceptance_datetime",
             "owner_code",
             "amount_raw",
             "amount_midpoint",

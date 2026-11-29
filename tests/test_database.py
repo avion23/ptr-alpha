@@ -3087,7 +3087,9 @@ def test_only_generations_repeating_the_served_one_are_removed(tmp_path):
                 "VALUES ('AAA', ?, ?, 'h')", [generation, PRICE_BASIS])
             for day, close in zip(days, closes):
                 db.conn.execute(
-                    "INSERT INTO price_generation_values VALUES ('AAA', ?, ?, ?, 1.0, ?)",
+                    "INSERT INTO price_generation_values "
+                    "(ticker, generation, date, close, adjustment_factor, basis) "
+                    "VALUES ('AAA', ?, ?, ?, 1.0, ?)",
                     [generation, day, close, PRICE_BASIS])
         db.conn.execute(
             "INSERT INTO price_generation_state VALUES "

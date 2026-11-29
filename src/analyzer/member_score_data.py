@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Mapping
 from datetime import date
 from importlib import resources
 from pathlib import Path
@@ -35,6 +36,7 @@ from analyzer.member_score import (
 from analyzer.models import TransactionType
 from analyzer.persistence.price_repository import (
     PRICE_BASIS,
+    SERVED_CLOSE_COLUMNS,
     Comparability,
     ComparablePriceWindow,
     ComparableWindowEvidence,
@@ -72,8 +74,129 @@ def load_roster(override: Path | None = None) -> tuple[list[dict], str]:
         return read_pinned_roster(roster, provenance)
 
 
+def _has_price_store(db) -> bool:
+    conn = getattr(db, "conn", None)
+    if conn is None:
+        return False
+    return PriceRepository(conn).has_generation_store()
+
+
+def _served_last_dates(
+    db, tickers: list[str], start, end_exclusive, *, comparable_only: bool = False
+) -> dict[str, pd.Timestamp]:
+    repo = PriceRepository(db.conn)
+    if hasattr(repo, "served_last_dates"):
+        raw = repo.served_last_dates(
+            tickers, start, end_exclusive, comparable_only=comparable_only
+        )
+        return {str(ticker): pd.Timestamp(day).normalize() for ticker, day in raw.items()}
+    if not tickers or not repo.has_generation_store():
+        return {}
+    comp_sql = "AND s.comparability = ? AND g.basis = ? " if comparable_only else ""
+    params: list = [tickers, start, end_exclusive]
+    if comparable_only:
+        params.extend([Comparability.COMPARABLE.value, PRICE_BASIS])
+    rows = db.conn.execute(
+        "SELECT v.ticker, MAX(v.date) "
+        "FROM price_generation_values v "
+        "JOIN price_generation_state s "
+        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
+        "JOIN price_generations g "
+        "  ON g.ticker = v.ticker AND g.generation = v.generation AND g.basis = v.basis "
+        "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ? "
+        "  AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+        f"{comp_sql}"
+        "GROUP BY v.ticker",
+        params,
+    ).fetchall()
+    return {str(ticker): pd.Timestamp(day).normalize() for ticker, day in rows}
+
+
+def _served_closes_for_pairs(db, pairs: list[tuple[str, date]]) -> pd.DataFrame:
+    if not pairs:
+        return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
+    repo = PriceRepository(db.conn)
+    if hasattr(repo, "served_closes_for_pairs"):
+        return repo.served_closes_for_pairs(pairs)
+    if not repo.has_generation_store():
+        return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
+    tickers_col = [ticker for ticker, _ in pairs]
+    dates_col = [day for _, day in pairs]
+    return db.conn.execute(
+        "WITH pairs AS ("
+        "    SELECT DISTINCT ticker, dt FROM ("
+        "        SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS dt"
+        "    )"
+        ") "
+        "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
+        "s.comparability AS comparability_status, g.basis AS price_generation_basis "
+        "FROM pairs p "
+        "JOIN price_generation_values v "
+        "  ON v.ticker = p.ticker AND v.date = p.dt "
+        "JOIN price_generation_state s "
+        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
+        "JOIN price_generations g "
+        "  ON g.ticker = v.ticker AND g.generation = v.generation AND g.basis = v.basis",
+        [tickers_col, dates_col],
+    ).fetchdf()
+
+
+def _session_bounds(db) -> dict[str, tuple[int, int]]:
+    if not _has_price_store(db):
+        return {}
+    repo = PriceRepository(db.conn)
+    if hasattr(repo, "session_bounds"):
+        return repo.session_bounds()
+    rows = db.conn.execute(
+        "SELECT v.ticker, "
+        "       CAST(MIN(v.date) - DATE '1970-01-01' AS INTEGER), "
+        "       CAST(MAX(v.date) - DATE '1970-01-01' AS INTEGER) "
+        "FROM price_generation_values v "
+        "JOIN price_generation_state s "
+        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
+        "WHERE v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+        "GROUP BY v.ticker"
+    ).fetchall()
+    return {str(ticker): (int(first_day), int(last_day)) for ticker, first_day, last_day in rows}
+
+
+def _terminal_exits_from_last_dates(
+    episodes: pd.DataFrame,
+    last: Mapping[str, pd.Timestamp],
+    horizon_days: int,
+    rule: StartRule,
+) -> dict:
+    store_end = last.get(BENCHMARK)
+    if store_end is None or episodes.empty:
+        return {}
+    tx_idx = pd.DatetimeIndex(episodes["transaction_date"])
+    if tx_idx.tz is not None:
+        tx_idx = tx_idx.tz_localize(None)
+    tx_ns = tx_idx.as_unit("ns").asi8
+    windows = {
+        ns: return_window(pd.Timestamp(ns), rule, horizon_days)
+        for ns in np.unique(tx_ns).tolist()
+    }
+    selections: dict = {}
+    for index, ticker, day_ns in zip(
+        episodes.index.tolist(),
+        episodes["ticker"].tolist(),
+        tx_ns.tolist(),
+    ):
+        last_close = last.get(ticker)
+        if last_close is None:
+            continue
+        entry, scheduled_exit = windows[day_ns]
+        if entry < last_close < scheduled_exit <= store_end:
+            selections[index] = {"terminal_exit": last_close}
+    return selections
+
+
 def terminal_exits(
-    episodes: pd.DataFrame, prices: pd.DataFrame, horizon_days: int, rule: StartRule
+    episodes: pd.DataFrame,
+    prices: pd.DataFrame | Mapping[str, pd.Timestamp],
+    horizon_days: int,
+    rule: StartRule,
 ) -> dict:
     """Selections ``{episode index: {"terminal_exit": session}}`` for series that end in the window.
 
@@ -88,28 +211,19 @@ def terminal_exits(
     series that merely stopped being fetched is closed at its last close too,
     which is a true return over a shorter window.
     """
+    if isinstance(prices, Mapping):
+        return _terminal_exits_from_last_dates(episodes, prices, horizon_days, rule)
     close = pd.to_numeric(prices["close"], errors="coerce")
     valid = np.isfinite(close.to_numpy(dtype="float64")) & (close > 0).to_numpy()
     days = pd.to_datetime(prices.loc[valid, "date"], errors="coerce").dt.normalize()
-    last = days.groupby(prices.loc[valid, "ticker"].to_numpy()).max()
-    store_end = last.get(BENCHMARK)
-    if store_end is None:
-        return {}
-    selections: dict = {}
-    for index, ticker, day in zip(episodes.index, episodes["ticker"], episodes["transaction_date"]):
-        last_close = last.get(ticker)
-        if last_close is None:
-            continue
-        entry, scheduled_exit = return_window(day, rule, horizon_days)
-        if entry < last_close < scheduled_exit <= store_end:
-            selections[index] = {"terminal_exit": last_close}
-    return selections
+    last = days.groupby(prices.loc[valid, "ticker"].to_numpy()).max().to_dict()
+    return _terminal_exits_from_last_dates(episodes, last, horizon_days, rule)
 
 
 def _price_selections(
     db,
     episodes: pd.DataFrame,
-    prices: pd.DataFrame,
+    prices_or_latest_spy: pd.DataFrame | pd.Timestamp | None,
     initial: pd.DataFrame,
     horizon_days: int,
     rule: StartRule,
@@ -118,34 +232,52 @@ def _price_selections(
     """Select bounded, locally certified windows for unresolved Q1 episodes."""
     selections: dict = {}
     requested: dict[int, tuple[str, pd.Timestamp, pd.Timestamp]] = {}
-    spy = prices.loc[
-        prices["ticker"].eq(BENCHMARK)
-        & prices["comparability_status"].eq(Comparability.COMPARABLE.value)
-        & prices["price_generation_basis"].eq(PRICE_BASIS),
-        "date",
-    ]
-    latest_spy = pd.to_datetime(spy, errors="coerce").max()
-    repository = PriceRepository(db.conn)
+    if isinstance(prices_or_latest_spy, pd.DataFrame):
+        spy = prices_or_latest_spy.loc[
+            prices_or_latest_spy["ticker"].eq(BENCHMARK)
+            & prices_or_latest_spy["comparability_status"].eq(Comparability.COMPARABLE.value)
+            & prices_or_latest_spy["price_generation_basis"].eq(PRICE_BASIS),
+            "date",
+        ]
+        latest_spy = pd.to_datetime(spy, errors="coerce").max()
+    else:
+        latest_spy = prices_or_latest_spy
 
-    for index, row in episodes.iterrows():
-        if initial.at[index, "q1_status"] == "ok":
+    tx_idx = pd.DatetimeIndex(episodes["transaction_date"])
+    if tx_idx.tz is not None:
+        tx_idx = tx_idx.tz_localize(None)
+    tx_ns = tx_idx.as_unit("ns").asi8
+    windows = {
+        ns: return_window(pd.Timestamp(ns), rule, horizon_days)
+        for ns in np.unique(tx_ns).tolist()
+    }
+    has_latest_spy = pd.notna(latest_spy)
+
+    for index, ticker, day_ns, tx_day, status in zip(
+        episodes.index.tolist(),
+        episodes["ticker"].tolist(),
+        tx_ns.tolist(),
+        episodes["transaction_date"].tolist(),
+        initial["q1_status"].tolist(),
+    ):
+        if status == "ok":
             continue
         selection = selections.setdefault(index, dict(terminal.get(index, {})))
-        identity_issue = historical_price_exclusion(row["ticker"], row["transaction_date"])
+        identity_issue = historical_price_exclusion(ticker, tx_day)
         if identity_issue:
             selection["window_status"] = "historical_issuer_unavailable"
             continue
 
-        entry, scheduled_exit = return_window(row["transaction_date"], rule, horizon_days)
-        expired = pd.notna(latest_spy) and scheduled_exit <= latest_spy
-        if expired:
-            requested[index] = (row["ticker"], entry, selection.get("terminal_exit", scheduled_exit))
+        entry, scheduled_exit = windows[day_ns]
+        if has_latest_spy and scheduled_exit <= latest_spy:
+            requested[index] = (ticker, entry, selection.get("terminal_exit", scheduled_exit))
         else:
             selection["window_status"] = "outcome_not_yet_observable"
 
     if not requested:
         return selections
 
+    repository = PriceRepository(db.conn)
     tickers = sorted({ticker for ticker, _, _ in requested.values()})
     start = min(entry.date() for _, entry, _ in requested.values())
     end = max(exit_date.date() for _, _, exit_date in requested.values())
@@ -206,15 +338,31 @@ def price_episodes(
         return add_returns(episodes, {}, None, horizon_days, rule)
     benchmarks = episode_benchmarks(episodes)
     tickers = sorted(set(episodes["ticker"]) | {BENCHMARK} | set(benchmarks))
-    prices = comparable_price_rows(db, tickers, episodes["transaction_date"].min().date(), _END_OF_DATA)
-    terminal = terminal_exits(episodes, prices, horizon_days, rule)
-    keys = return_keys(episodes, horizon_days, rule)
-    for index, selection in terminal.items():
-        keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))
-        keys.add((benchmarks.at[index], selection["terminal_exit"]))
-    closes = endpoint_closes(prices, keys)
-    initial = add_returns(episodes, closes, terminal, horizon_days, rule)
-    selections = _price_selections(db, episodes, prices, initial, horizon_days, rule, terminal)
+    min_date = pd.Timestamp(episodes["transaction_date"].min()).date()
+    if _has_price_store(db):
+        last_dates = _served_last_dates(db, tickers, min_date, _END_OF_DATA, comparable_only=False)
+        terminal = _terminal_exits_from_last_dates(episodes, last_dates, horizon_days, rule)
+        keys = return_keys(episodes, horizon_days, rule)
+        for index, selection in terminal.items():
+            keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))
+            keys.add((benchmarks.at[index], selection["terminal_exit"]))
+        pairs = [(str(ticker).strip().upper(), day.date()) for ticker, day in keys]
+        prices = _served_closes_for_pairs(db, pairs)
+        closes = endpoint_closes(prices, keys)
+        initial = add_returns(episodes, closes, terminal, horizon_days, rule)
+        spy_dates = _served_last_dates(db, [BENCHMARK], min_date, _END_OF_DATA, comparable_only=True)
+        latest_spy = spy_dates.get(BENCHMARK, pd.NaT)
+        selections = _price_selections(db, episodes, latest_spy, initial, horizon_days, rule, terminal)
+    else:
+        prices = comparable_price_rows(db, tickers, min_date, _END_OF_DATA)
+        terminal = terminal_exits(episodes, prices, horizon_days, rule)
+        keys = return_keys(episodes, horizon_days, rule)
+        for index, selection in terminal.items():
+            keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))
+            keys.add((benchmarks.at[index], selection["terminal_exit"]))
+        closes = endpoint_closes(prices, keys)
+        initial = add_returns(episodes, closes, terminal, horizon_days, rule)
+        selections = _price_selections(db, episodes, prices, initial, horizon_days, rule, terminal)
     recovered = [
         index for index, selection in selections.items() if selection.get("endpoint_closes")
     ]
@@ -332,7 +480,7 @@ class _CachedResolver:
 
 
 def purchase_row_quality(
-    purchases: pd.DataFrame, prepared: pd.DataFrame, resolver, series_days: dict[str, list[int]]
+    purchases: pd.DataFrame, prepared: pd.DataFrame, resolver, series_days: dict[str, list[int] | tuple[int, int]]
 ) -> dict[str, dict[str, int]]:
     """The main data-quality number, in purchase rows: who, what and a price are all known.
 
@@ -345,29 +493,35 @@ def purchase_row_quality(
     (scanned House) rows: rows, usable, no_person_id, no_ticker,
     no_price_series (a row can lack several, so the three do not sum to
     rows - usable). ``series_days`` maps a ticker to its sorted served session
-    days since 1970-01-01 (``PriceRepository.session_days``).
+    days since 1970-01-01 (``PriceRepository.session_days``) or ``(min, max)``
+    bounds (``session_bounds``).
     """
     epoch = pd.Timestamp("1970-01-01")
+    tx_dates = pd.to_datetime(prepared["transaction_date"])
+    day_numbers = (tx_dates - epoch).dt.days.tolist()
+    py_dates = tx_dates.dt.date.tolist()
     has_person, has_ticker, has_series = [], [], []
-    for member, source, chamber, day, symbol in zip(
-        prepared["member"],
-        prepared["source"],
-        prepared["chamber"],
-        pd.to_datetime(prepared["transaction_date"]),
-        prepared["_resolved_symbol"],
+    for member, source, chamber, tx_date, day_num, symbol in zip(
+        prepared["member"].tolist(),
+        prepared["source"].tolist(),
+        prepared["chamber"].tolist(),
+        py_dates,
+        day_numbers,
+        prepared["_resolved_symbol"].tolist(),
     ):
         chamber = chamber if isinstance(chamber, str) else None
-        has_person.append(resolver.resolve(member, source, chamber, day.date()).person_id is not None)
-        has_ticker.append(symbol is not None and not pd.isna(symbol))
-        days = series_days.get(symbol) if has_ticker[-1] else None
-        has_series.append(bool(days) and days[0] <= (day - epoch).days <= days[-1])
+        has_person.append(resolver.resolve(member, source, chamber, tx_date).person_id is not None)
+        has_sym = symbol is not None and (type(symbol) is str or not pd.isna(symbol))
+        has_ticker.append(has_sym)
+        days = series_days.get(symbol) if has_sym else None
+        has_series.append(bool(days) and days[0] <= day_num <= days[-1])
     person, ticker, series = (
         pd.Series(flags, index=prepared.index, dtype=bool).reindex(purchases.index, fill_value=False)
         for flags in (has_person, has_ticker, has_series)
     )
-    doc_ids = purchases["doc_id"] if "doc_id" in purchases.columns else [None] * len(purchases)
+    doc_ids = purchases["doc_id"].tolist() if "doc_id" in purchases.columns else [None] * len(purchases)
     scanned = pd.Series(
-        [is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"], doc_ids)],
+        [is_scanned_house_row(source, doc_id) for source, doc_id in zip(purchases["source"].tolist(), doc_ids)],
         index=purchases.index,
     )
 
@@ -387,14 +541,32 @@ def purchase_row_quality(
     }
 
 
-def option_funnel(rows: pd.DataFrame, outcomes: pd.Series) -> dict[str, dict[str, int]]:
+def option_funnel(
+    rows: pd.DataFrame, outcomes: pd.Series, prepared: pd.DataFrame | None = None
+) -> dict[str, dict[str, int]]:
     """Option rows by class (call, put, exercise, ...) and funnel outcome.
 
     ``rows`` is the frame ``outcomes`` was computed for (``purchase_funnel_outcomes``
     output); the class is the one option grammar's, so each option row is in
     exactly one class and one outcome. Rows that are not options are not listed.
     """
-    classes = option_classes(rows).map(lambda option_class: option_class.value)
+    if prepared is not None and "_option_class" in prepared.columns:
+        if len(prepared) == len(rows) and prepared.index.equals(rows.index):
+            raw_classes = prepared["_option_class"]
+        else:
+            raw_classes = prepared["_option_class"].reindex(rows.index)
+            missing = rows.index.difference(prepared.index)
+            if len(missing):
+                raw_classes.loc[missing] = option_classes(rows.loc[missing])
+    elif "_option_class" in rows.columns:
+        raw_classes = rows["_option_class"]
+    else:
+        raw_classes = option_classes(rows)
+    classes = raw_classes.map(
+        lambda option_class: option_class.value
+        if isinstance(option_class, OptionClass)
+        else str(option_class)
+    )
     options = classes.ne(OptionClass.NONE.value)
     result: dict[str, dict[str, int]] = {}
     for option_class, outcome in zip(classes.loc[options], outcomes.loc[options]):
@@ -409,6 +581,8 @@ def load_priced_episodes(
     canonical_date: date,
     horizon_days: int = HORIZON_DAYS,
     benchmark: Benchmark = Benchmark.SECTOR,
+    trades: pd.DataFrame | None = None,
+    resolver=None,
 ):
     """Return (priced episodes, person names, row funnel) from a read-only db.
 
@@ -422,29 +596,31 @@ def load_priced_episodes(
     source are returned with their ``scanned`` flag; the caller selects a
     ``SourceSet``.
     """
-    with db.canonical_as_of(canonical_date):
-        trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
-        purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
-        prepared = prepare_trades(trades, include_below_floor=True, keep_excluded=True)
-        outcomes = purchase_funnel_outcomes(purchases, prepared)
-        eligible = prepared.loc[outcomes.loc[prepared.index].eq("admitted")]
+    if trades is None:
+        with db.canonical_as_of(canonical_date):
+            trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
+    purchases = trades.loc[trades["transaction_type"] == TransactionType.PURCHASE.value]
+    prepared = prepare_trades(trades, include_below_floor=True, keep_excluded=True)
+    outcomes = purchase_funnel_outcomes(purchases, prepared)
+    eligible = prepared.loc[outcomes.loc[prepared.index].eq("admitted")]
 
+    if resolver is None:
         resolver = _CachedResolver(MemberResolver(people))
-        episodes, no_person = build_episodes(eligible, resolver)
-        names = {
-            person["id"]: person["name"].get("official_full")
-            or f"{person['name'].get('first', '')} {person['name']['last']}"
-            for person in people
-        }
-        funnel = purchase_funnel(outcomes, no_person, len(episodes))
-        funnel["option_rows"] = option_funnel(purchases, outcomes)
-        funnel["episodes_scanned"] = int(episodes["scanned"].sum())
-        funnel["row_quality"] = purchase_row_quality(
-            purchases, prepared, resolver, PriceRepository(db.conn).session_days()
-        )
+    episodes, no_person = build_episodes(eligible, resolver)
+    names = {
+        person["id"]: person["name"].get("official_full")
+        or f"{person['name'].get('first', '')} {person['name']['last']}"
+        for person in people
+    }
+    funnel = purchase_funnel(outcomes, no_person, len(episodes))
+    funnel["option_rows"] = option_funnel(purchases, outcomes, prepared)
+    funnel["episodes_scanned"] = int(episodes["scanned"].sum())
+    funnel["row_quality"] = purchase_row_quality(
+        purchases, prepared, resolver, _session_bounds(db)
+    )
 
-        priced = price_episodes(db, assign_benchmarks(episodes, benchmark), horizon_days)
-        return priced, names, funnel
+    priced = price_episodes(db, assign_benchmarks(episodes, benchmark), horizon_days)
+    return priced, names, funnel
 
 
 def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON_DAYS) -> pd.DataFrame:
@@ -464,26 +640,35 @@ def add_follower_returns(db, episodes: pd.DataFrame, horizon_days: int = HORIZON
     return episodes.assign(q2=follower["q1"].to_numpy())
 
 
-def load_sale_episodes(db, people: list[dict], canonical_date: date):
+def load_sale_episodes(
+    db,
+    people: list[dict],
+    canonical_date: date,
+    trades: pd.DataFrame | None = None,
+    resolver=None,
+):
     """Return (sale episodes, funnel) from a read-only db; sales are never priced.
 
     Same rows, person resolution and equity/option rules as the purchases (a
     sold put is excluded as ``put_sale``); sale episodes only feed the stock signal.
     """
-    with db.canonical_as_of(canonical_date):
-        trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
-        prepared = prepare_trades(
-            trades, keep_excluded=True, transaction_type=TransactionType.SALE
-        )
-        unusable = prepared["_exclusion_reason"].notna()
-        episodes, no_person = build_episodes(prepared.loc[~unusable], MemberResolver(people))
-        funnel = {
-            "sale_rows": len(prepared),
-            "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
-            "no_person_id": sum(no_person.values()),
-            "episodes": len(episodes),
-        }
-        return episodes, funnel
+    if trades is None:
+        with db.canonical_as_of(canonical_date):
+            trades = db.get_transactions_by_date_range(date.min, _END_OF_DATA, sources=MEMBER_SOURCES)
+    prepared = prepare_trades(
+        trades, keep_excluded=True, transaction_type=TransactionType.SALE
+    )
+    unusable = prepared["_exclusion_reason"].notna()
+    if resolver is None:
+        resolver = _CachedResolver(MemberResolver(people))
+    episodes, no_person = build_episodes(prepared.loc[~unusable], resolver)
+    funnel = {
+        "sale_rows": len(prepared),
+        "excluded_by_reason": dict(Counter(prepared.loc[unusable, "_exclusion_reason"])),
+        "no_person_id": sum(no_person.values()),
+        "episodes": len(episodes),
+    }
+    return episodes, funnel
 
 
 def latest_closes(db, tickers: list[str], as_of) -> pd.Series:

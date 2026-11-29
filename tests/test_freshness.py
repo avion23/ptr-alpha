@@ -37,7 +37,9 @@ def _add_frozen_ticker(con, ticker: str, served_day: date, alt_day: date) -> Non
         [ticker, PRICE_BASIS],
     )
     con.execute(
-        "INSERT INTO price_generation_values VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
+        "INSERT INTO price_generation_values "
+        "(ticker, generation, date, close, adjustment_factor, basis) "
+        "VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
         [ticker, alt_day, PRICE_BASIS],
     )
     con.execute(

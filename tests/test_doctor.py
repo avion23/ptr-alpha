@@ -36,7 +36,9 @@ def _build_canonical(path: Path, *, freeze_tickers: bool = False) -> None:
                 [ticker, PRICE_BASIS],
             )
             con.execute(
-                "INSERT INTO price_generation_values VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
+                "INSERT INTO price_generation_values "
+                "(ticker, generation, date, close, adjustment_factor, basis) "
+                "VALUES (?, 'alt', ?, 2.0, 1.0, ?)",
                 [ticker, fresh, PRICE_BASIS],
             )
             con.execute(

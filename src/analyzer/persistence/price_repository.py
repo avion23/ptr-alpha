@@ -138,6 +138,13 @@ SERVED_CLOSE_COLUMNS: Final = (
     "comparability_status", "price_generation_basis",
 )
 
+SERVED_OHLCV_COLUMNS: Final = (
+    "ticker", "date", "open", "high", "low", "close", "volume",
+    "price_generation_id", "comparability_status", "price_generation_basis",
+)
+
+_OHLCV_VALUE_COLUMNS: Final = ("open", "high", "low", "volume")
+
 
 class Comparability(str, Enum):
     """Whether returns read from a ticker's served generation are certified."""
@@ -733,6 +740,116 @@ class PriceRepository:
             [tickers, start, end_exclusive],
         ).fetchdf()
 
+    def served_ohlcv(self, tickers: list[str], start, end_exclusive) -> pd.DataFrame:
+        """OHLCV rows of each ticker's served generation in [start, end), with provenance.
+
+        Gracefully returns ``NaN`` for OHLCV columns absent on legacy read-only
+        fixtures. Columns: ``SERVED_OHLCV_COLUMNS``.
+        """
+        if not self.has_generation_store() or not tickers:
+            return pd.DataFrame(columns=list(SERVED_OHLCV_COLUMNS))
+        existing_cols = {
+            row[1]
+            for row in self.conn.execute(
+                "PRAGMA table_info('price_generation_values')"
+            ).fetchall()
+        }
+        ohlcv_select = ", ".join(
+            f"v.{col}" if col in existing_cols else f"CAST(NULL AS DOUBLE) AS {col}"
+            for col in _OHLCV_VALUE_COLUMNS
+        )
+        open_expr, high_expr, low_expr, volume_expr = ohlcv_select.split(", ")
+        return self.conn.execute(
+            f"SELECT v.ticker, v.date, {open_expr}, {high_expr}, {low_expr}, "
+            f"v.close, {volume_expr}, v.generation AS price_generation_id, "
+            "s.comparability AS comparability_status, g.basis AS price_generation_basis "
+            "FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker "
+            "AND s.served_generation=v.generation "
+            "JOIN price_generations g ON g.ticker=v.ticker "
+            "AND g.generation=v.generation AND g.basis=v.basis "
+            "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ? "
+            "ORDER BY v.ticker, v.date",
+            [tickers, start, end_exclusive],
+        ).fetchdf()
+
+    def served_closes_for_pairs(self, pairs: list[tuple[str, date]]) -> pd.DataFrame:
+        """Fetch only the requested ``(ticker, date)`` pairs from served generations.
+
+        Returns exact ``SERVED_CLOSE_COLUMNS`` schema and provenance matching
+        ``served_closes()``. Safe on read-only DuckDB connections.
+        """
+        if not self.has_generation_store() or not pairs:
+            return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
+        clean_pairs: list[tuple[str, date]] = []
+        seen: set[tuple[str, date]] = set()
+        for ticker, day in pairs:
+            if ticker is None:
+                continue
+            symbol = str(ticker)
+            day_norm = _terminal_date(day)
+            if not symbol or day_norm is None:
+                continue
+            key = (symbol, day_norm)
+            if key not in seen:
+                seen.add(key)
+                clean_pairs.append(key)
+        if not clean_pairs:
+            return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
+        req_tickers = [t for t, _ in clean_pairs]
+        req_dates = [d for _, d in clean_pairs]
+        return self.conn.execute(
+            "WITH req AS ("
+            "    SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS date"
+            ") "
+            "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
+            "s.comparability AS comparability_status, g.basis AS price_generation_basis "
+            "FROM req r "
+            "JOIN price_generation_state s ON s.ticker = r.ticker "
+            "JOIN price_generations g ON g.ticker = s.ticker "
+            "AND g.generation = s.served_generation "
+            "JOIN price_generation_values v ON v.ticker = s.ticker "
+            "AND v.generation = s.served_generation "
+            "AND v.date = r.date AND v.basis = g.basis "
+            "ORDER BY v.ticker, v.date",
+            [req_tickers, req_dates],
+        ).fetchdf()
+
+    def served_last_dates(
+        self,
+        tickers: list[str],
+        start: date,
+        end_exclusive: date,
+        *,
+        comparable_only: bool = False,
+    ) -> dict[str, pd.Timestamp]:
+        """Return ``MAX(v.date)`` per ticker with finite positive served closes in ``[start, end_exclusive)``."""
+        if not self.has_generation_store() or not tickers:
+            return {}
+        params: list = [list(tickers), start, end_exclusive]
+        comparable_sql = ""
+        if comparable_only:
+            comparable_sql = "AND s.comparability = ? AND g.basis = ? "
+            params.extend([Comparability.COMPARABLE.value, PRICE_BASIS])
+        rows = self.conn.execute(
+            "SELECT v.ticker, MAX(v.date) "
+            "FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker "
+            "AND s.served_generation=v.generation "
+            "JOIN price_generations g ON g.ticker=v.ticker "
+            "AND g.generation=v.generation AND g.basis=v.basis "
+            "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ? "
+            "AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+            f"{comparable_sql}"
+            "GROUP BY v.ticker",
+            params,
+        ).fetchall()
+        return {
+            str(ticker): pd.Timestamp(max_date).normalize()
+            for ticker, max_date in rows
+            if max_date is not None
+        }
+
     def close_matrix(self, tickers: list[str], start_date: date, end_date: date) -> pd.DataFrame:
         """Positive finite served closes as a date-by-ticker matrix, inclusive dates."""
         if not tickers:
@@ -771,6 +888,25 @@ class PriceRepository:
                 "WHERE isfinite(v.close) AND v.close > 0 GROUP BY v.ticker"
             ).fetchall()
         )
+
+    def session_bounds(self) -> dict[str, tuple[int, int]]:
+        """Per ticker, ``(min_epoch_day, max_epoch_day)`` since 1970-01-01 for positive served closes."""
+        if not self.has_generation_store():
+            return {}
+        rows = self.conn.execute(
+            "SELECT v.ticker, "
+            "CAST(MIN(v.date) - DATE '1970-01-01' AS INTEGER), "
+            "CAST(MAX(v.date) - DATE '1970-01-01' AS INTEGER) "
+            "FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker "
+            "AND s.served_generation=v.generation "
+            "WHERE v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+            "GROUP BY v.ticker"
+        ).fetchall()
+        return {
+            str(ticker): (int(first_day), int(last_day))
+            for ticker, first_day, last_day in rows
+        }
 
     def has_generation_store(self) -> bool:
         return (
@@ -842,10 +978,22 @@ class PriceRepository:
             if generations_removed or value_rows_removed:
                 if tickers is None and value_rows_removed > 100_000:
                     # Bulk table rebuild avoids slow row-by-row ART PK deletions on tens of millions of rows.
+                    existing_cols = {
+                        row[1]
+                        for row in self.conn.execute(
+                            "PRAGMA table_info('price_generation_values')"
+                        ).fetchall()
+                    }
+                    ohlcv_select = ", ".join(
+                        f"v.{col}"
+                        if col in existing_cols
+                        else f"CAST(NULL AS DOUBLE) AS {col}"
+                        for col in _OHLCV_VALUE_COLUMNS
+                    )
                     self.conn.execute(
                         "CREATE OR REPLACE TEMP TABLE _kept_price_values AS "
                         "SELECT v.ticker, v.generation, v.date, v.close, "
-                        "       v.adjustment_factor, v.basis "
+                        f"       v.adjustment_factor, v.basis, {ohlcv_select} "
                         "FROM price_generation_values v "
                         "JOIN price_generation_state s "
                         "  ON s.ticker = v.ticker "
@@ -857,12 +1005,16 @@ class PriceRepository:
                         "CREATE TABLE price_generation_values ("
                         "    ticker VARCHAR, generation VARCHAR, date DATE, "
                         "    close DOUBLE, adjustment_factor DOUBLE, basis VARCHAR, "
+                        "    open DOUBLE, high DOUBLE, low DOUBLE, volume DOUBLE, "
                         "    PRIMARY KEY (ticker, generation, date)"
                         ")"
                     )
                     self.conn.execute(
                         "INSERT INTO price_generation_values "
-                        "SELECT ticker, generation, date, close, adjustment_factor, basis "
+                        "(ticker, generation, date, close, adjustment_factor, basis, "
+                        "open, high, low, volume) "
+                        "SELECT ticker, generation, date, close, adjustment_factor, basis, "
+                        "open, high, low, volume "
                         "FROM _kept_price_values"
                     )
                     self.conn.execute("DROP TABLE _kept_price_values")

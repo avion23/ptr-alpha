@@ -309,9 +309,45 @@ class YFinancePriceSource:
             adjustment_factors, raw_to_yf
         ).reindex(index=new_prices.index, columns=new_prices.columns)
 
+        ohlcv_fields: dict[str, pd.DataFrame] = {}
+        for yf_field, col_name in (
+            ("Open", "open"),
+            ("High", "high"),
+            ("Low", "low"),
+            ("Volume", "volume"),
+        ):
+            extracted = self._extract_field_prices(
+                data, yf_field, fetch_resolved, required=False
+            )
+            if extracted is None:
+                continue
+            extracted = self._normalize_price_index(extracted)
+            extracted = _clip_price_window(extracted, start, end)
+            extracted = extracted.apply(pd.to_numeric, errors="coerce")
+            extracted = self._rename_yf_columns(extracted, raw_to_yf).reindex(
+                index=new_prices.index, columns=new_prices.columns
+            )
+            if col_name == "volume":
+                invalid_vol = extracted.notna() & (
+                    ~np.isfinite(extracted) | extracted.lt(0)
+                )
+                ohlcv_fields[col_name] = extracted.mask(invalid_vol)
+            else:
+                adjusted_field = extracted.multiply(adjustment_factors).replace(
+                    [np.inf, -np.inf], np.nan
+                )
+                invalid_field = adjusted_field.notna() & (
+                    ~np.isfinite(adjusted_field) | adjusted_field.le(0)
+                )
+                ohlcv_fields[col_name] = adjusted_field.mask(invalid_field)
+
         prices = _merge_fetched_generations(
-            self.db, new_prices, adjustment_factors, cached_prices,
+            self.db,
+            new_prices,
+            adjustment_factors,
+            cached_prices,
             persist=not self.db.is_read_only,
+            ohlcv_fields=ohlcv_fields or None,
         )
         return _validate_and_log_prices(prices, all_tickers)
 
@@ -407,6 +443,9 @@ class YFinancePriceSource:
         return result
 
 
+_OHLCV_COLUMNS = ("open", "high", "low", "volume")
+
+
 def ensure_price_generation_schema(db: Database) -> None:
     """Create additive, versioned price evidence tables (never rewrite prices)."""
     db.conn.execute("""
@@ -427,9 +466,24 @@ def ensure_price_generation_schema(db: Database) -> None:
             close DOUBLE,
             adjustment_factor DOUBLE,
             basis VARCHAR,
+            open DOUBLE,
+            high DOUBLE,
+            low DOUBLE,
+            volume DOUBLE,
             PRIMARY KEY (ticker, generation, date)
         )
     """)
+    existing_cols = {
+        row[1]
+        for row in db.conn.execute(
+            "PRAGMA table_info('price_generation_values')"
+        ).fetchall()
+    }
+    for col in _OHLCV_COLUMNS:
+        if col not in existing_cols:
+            db.conn.execute(
+                f"ALTER TABLE price_generation_values ADD COLUMN {col} DOUBLE"
+            )
     db.conn.execute("""
         CREATE TABLE IF NOT EXISTS price_generation_state (
             ticker VARCHAR PRIMARY KEY,
@@ -439,6 +493,49 @@ def ensure_price_generation_schema(db: Database) -> None:
             reason VARCHAR
         )
     """)
+
+
+def _clean_ohlcv_frame(
+    frame: pd.DataFrame | None, index: pd.Index
+) -> pd.DataFrame | None:
+    """Normalize optional OHLCV columns onto ``index`` without dropping closes."""
+    if frame is None:
+        return None
+    present = [col for col in _OHLCV_COLUMNS if col in frame.columns]
+    if not present:
+        return None
+    source = frame[present]
+    if not isinstance(source.index, pd.DatetimeIndex) and isinstance(
+        index, pd.DatetimeIndex
+    ):
+        source = source.copy()
+        source.index = pd.DatetimeIndex(pd.to_datetime(source.index))
+    aligned = source.reindex(index).copy()
+    for col in present:
+        series = pd.to_numeric(aligned[col], errors="coerce").astype("float64")
+        valid = np.isfinite(series) & (series >= 0 if col == "volume" else series > 0)
+        aligned[col] = series.where(valid, np.nan)
+    return aligned
+
+
+def _extract_ohlcv_columns(
+    ohlcv_frame: pd.DataFrame | None, index: pd.Index
+) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None]]:
+    """Extract aligned (open, high, low, volume) Python float-or-None lists."""
+    n = len(index)
+    if ohlcv_frame is None or n == 0:
+        return ([None] * n, [None] * n, [None] * n, [None] * n)
+    cleaned = _clean_ohlcv_frame(ohlcv_frame, index)
+    if cleaned is None:
+        return ([None] * n, [None] * n, [None] * n, [None] * n)
+    cols: list[list[float | None]] = []
+    for col in _OHLCV_COLUMNS:
+        if col not in cleaned.columns:
+            cols.append([None] * n)
+            continue
+        arr = cleaned[col].to_numpy(dtype="float64")
+        cols.append([float(v) if math.isfinite(float(v)) else None for v in arr])
+    return (cols[0], cols[1], cols[2], cols[3])
 
 
 def canonical_price_hash(
@@ -467,11 +564,15 @@ def _generation_id(ticker: str, prices: pd.Series, factors: pd.Series, basis: st
     return f"yahoo:{digest.hexdigest()[:24]}"
 
 
-def store_generations(db, entries) -> list[str]:
+def store_generations(
+    db, entries, ohlcv: dict[tuple[str, str], pd.DataFrame] | None = None
+) -> list[str]:
     """Upsert generations given as (ticker, generation, closes, factors, basis).
 
     One batch of header upserts and one set-based values insert; a later entry
-    for the same (ticker, generation) wins. The caller owns the transaction.
+    for the same (ticker, generation) wins. Optional ``ohlcv`` maps
+    ``(ticker, generation)`` to a DataFrame with any of ``open``, ``high``,
+    ``low``, ``volume`` indexed by session date. The caller owns the transaction.
     """
     entries = list(entries)
     if not entries:
@@ -483,11 +584,26 @@ def store_generations(db, entries) -> list[str]:
         headers[(str(ticker), str(generation))] = (
             ticker, generation, basis, value_hash
         )
-        for day, close in series.dropna().sort_index().items():
+        ordered = series.dropna().sort_index()
+        ohlcv_frame = ohlcv.get((str(ticker), str(generation))) if ohlcv else None
+        o_vals, h_vals, l_vals, v_vals = _extract_ohlcv_columns(
+            ohlcv_frame, ordered.index
+        )
+        for (day, close), o_val, h_val, l_val, v_val in zip(
+            ordered.items(), o_vals, h_vals, l_vals, v_vals
+        ):
             factor = factors.get(day, np.nan)
             values[(str(ticker), str(generation), pd.Timestamp(day).date())] = (
-                ticker, generation, pd.Timestamp(day).date(), float(close),
-                float(factor) if pd.notna(factor) else None, basis,
+                ticker,
+                generation,
+                pd.Timestamp(day).date(),
+                float(close),
+                float(factor) if pd.notna(factor) else None,
+                basis,
+                o_val,
+                h_val,
+                l_val,
+                v_val,
             )
     ensure_price_generation_schema(db)
     if headers:
@@ -500,17 +616,25 @@ def store_generations(db, entries) -> list[str]:
     if values:
         db.conn.execute(
             "INSERT INTO price_generation_values "
+            "(ticker, generation, date, close, adjustment_factor, basis, "
+            "open, high, low, volume) "
             "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
             "unnest(?::DATE[]), unnest(?::DOUBLE[]), "
-            "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]) "
+            "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]), "
+            "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]), "
+            "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]) "
             "ON CONFLICT(ticker,generation,date) DO UPDATE SET "
             "close=excluded.close, adjustment_factor=excluded.adjustment_factor, "
-            "basis=excluded.basis", [list(column) for column in zip(*values.values())],
+            "basis=excluded.basis, open=excluded.open, high=excluded.high, "
+            "low=excluded.low, volume=excluded.volume",
+            [list(column) for column in zip(*values.values())],
         )
     return [header[3] for header in headers.values()]
 
 
-def extend_generations(db, extensions) -> None:
+def extend_generations(
+    db, extensions, ohlcv: dict[tuple[str, str], pd.DataFrame] | None = None
+) -> None:
     """Append sessions to existing generations given as (ticker, generation, closes, factors).
 
     Only the listed sessions are written; the generation's other rows and its
@@ -519,21 +643,41 @@ def extend_generations(db, extensions) -> None:
     """
     values = {}
     for ticker, generation, closes, factors in extensions:
-        for day, close in closes.dropna().sort_index().items():
+        ordered = closes.dropna().sort_index()
+        ohlcv_frame = ohlcv.get((str(ticker), str(generation))) if ohlcv else None
+        o_vals, h_vals, l_vals, v_vals = _extract_ohlcv_columns(
+            ohlcv_frame, ordered.index
+        )
+        for (day, close), o_val, h_val, l_val, v_val in zip(
+            ordered.items(), o_vals, h_vals, l_vals, v_vals
+        ):
             factor = factors.get(day, np.nan)
             values[(str(ticker), str(generation), pd.Timestamp(day).date())] = (
-                ticker, generation, pd.Timestamp(day).date(), float(close),
-                float(factor) if pd.notna(factor) else None, PRICE_BASIS,
+                ticker,
+                generation,
+                pd.Timestamp(day).date(),
+                float(close),
+                float(factor) if pd.notna(factor) else None,
+                PRICE_BASIS,
+                o_val,
+                h_val,
+                l_val,
+                v_val,
             )
     if not values:
         return
     ensure_price_generation_schema(db)
     db.conn.execute(
         "INSERT INTO price_generation_values "
+        "(ticker, generation, date, close, adjustment_factor, basis, "
+        "open, high, low, volume) "
         "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
         "unnest(?::DATE[]), unnest(?::DOUBLE[]), "
-        "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]) "
-        "ON CONFLICT DO NOTHING", [list(column) for column in zip(*values.values())],
+        "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]), "
+        "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]), "
+        "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]) "
+        "ON CONFLICT DO NOTHING",
+        [list(column) for column in zip(*values.values())],
     )
 
 
@@ -908,6 +1052,7 @@ class GenerationMerge:
     state: tuple | None  # set_generation_states row
     agreement: PathAgreement | None
     reason: str | None
+    ohlcv: pd.DataFrame | None = None
 
 
 def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
@@ -925,11 +1070,30 @@ def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
     )
 
 
+def _scale_ohlcv_extension(
+    ohlcv: pd.DataFrame | None, sessions: pd.Index, scale: float
+) -> pd.DataFrame | None:
+    """Scale ``open``, ``high``, ``low`` by ``scale`` for appended sessions; leave ``volume`` unscaled."""
+    if ohlcv is None:
+        return None
+    ext_ohlcv = ohlcv.loc[sessions].copy()
+    for col in ("open", "high", "low"):
+        if col not in ext_ohlcv.columns:
+            continue
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            scaled_col = ext_ohlcv[col] * scale
+        ext_ohlcv[col] = scaled_col.where(
+            np.isfinite(scaled_col) & (scaled_col > 0), np.nan
+        )
+    return ext_ohlcv
+
+
 def merge_generation(
     ticker: str,
     served: ServedGeneration | None,
     incoming_generation: str,
     incoming: pd.DataFrame,
+    incoming_ohlcv: pd.DataFrame | None = None,
 ) -> GenerationMerge:
     """Decide how a valid adjusted fetch joins a ticker's served history.
 
@@ -943,6 +1107,7 @@ def merge_generation(
             "incoming generation must have unique ordered session dates "
             "and finite positive values"
         )
+    clean_ohlcv = _clean_ohlcv_frame(incoming_ohlcv, incoming.index)
     incoming_entry = (
         ticker, incoming_generation, incoming["close"],
         incoming["adjustment_factor"], PRICE_BASIS,
@@ -956,6 +1121,7 @@ def merge_generation(
             (ticker, incoming_generation, Comparability.COMPARABLE, None, None),
             None,
             None,
+            ohlcv=clean_ohlcv,
         )
 
     agreement = None
@@ -975,6 +1141,7 @@ def merge_generation(
                 ),
                 None,
                 None,
+                ohlcv=clean_ohlcv,
             )
         case Comparability.COMPARABLE:
             if served.basis != PRICE_BASIS:
@@ -992,6 +1159,7 @@ def merge_generation(
                     ),
                     None,
                     None,
+                    ohlcv=clean_ohlcv,
                 )
             if not _valid_adjusted_frame(served.frame):
                 reason = (
@@ -1030,6 +1198,7 @@ def merge_generation(
             (ticker, served.generation, served.comparability, alt_generation, reason),
             agreement,
             reason,
+            ohlcv=clean_ohlcv,
         )
 
     new_sessions = incoming.index.difference(served.frame.index)
@@ -1050,6 +1219,7 @@ def merge_generation(
             (ticker, served.generation, served.comparability, incoming_generation, reason),
             agreement,
             reason,
+            ohlcv=clean_ohlcv,
         )
     # Served rows are never rewritten and the history is not stored again: the
     # new sessions are appended to the served generation, which keeps its id.
@@ -1066,6 +1236,7 @@ def merge_generation(
         ),
         agreement,
         None,
+        ohlcv=_scale_ohlcv_extension(clean_ohlcv, new_sessions, agreement.scale),
     )
 
 
@@ -1077,9 +1248,17 @@ def served_generations(
     ``catalog`` names an attached database; the default is the connection's own.
     """
     prefix = f"{catalog}." if catalog else ""
+    table_cols = {
+        row[1]
+        for row in conn.execute(
+            f"PRAGMA table_info('{prefix}price_generation_values')"
+        ).fetchall()
+    }
+    ohlcv_cols = [col for col in _OHLCV_COLUMNS if col in table_cols]
+    ohlcv_select = "".join(f", v.{col}" for col in ohlcv_cols)
     rows = conn.execute(
         "SELECT s.ticker, s.served_generation, s.comparability, g.basis, "
-        "v.date, v.close, v.adjustment_factor "
+        f"v.date, v.close, v.adjustment_factor{ohlcv_select} "
         f"FROM {prefix}price_generation_state s "
         f"JOIN {prefix}price_generations g ON g.ticker=s.ticker "
         "AND g.generation=s.served_generation "
@@ -1090,13 +1269,18 @@ def served_generations(
     ).fetchdf()
     served = {}
     for ticker, group in rows.groupby("ticker", sort=False):
+        data = {
+            "close": pd.to_numeric(group["close"], errors="coerce").to_numpy(),
+            "adjustment_factor": pd.to_numeric(
+                group["adjustment_factor"], errors="coerce"
+            ).to_numpy(dtype="float64"),
+        }
+        for col in ohlcv_cols:
+            data[col] = pd.to_numeric(group[col], errors="coerce").to_numpy(
+                dtype="float64"
+            )
         frame = pd.DataFrame(
-            {
-                "close": pd.to_numeric(group["close"], errors="coerce").to_numpy(),
-                "adjustment_factor": pd.to_numeric(
-                    group["adjustment_factor"], errors="coerce"
-                ).to_numpy(dtype="float64"),
-            },
+            data,
             index=pd.DatetimeIndex(pd.to_datetime(group["date"])),
         )
         served[str(ticker)] = ServedGeneration(
@@ -1118,8 +1302,56 @@ def _clear_alternates(conn, tickers: list[str]) -> None:
     )
 
 
+class _MergeWriteBatch:
+    """Accumulates generation/extension/state/OHLCV mutations across tickers."""
+
+    def __init__(self) -> None:
+        self.generations: list[tuple] = []
+        self.extensions: list[tuple] = []
+        self.gen_ohlcv: dict[tuple[str, str], pd.DataFrame] = {}
+        self.ext_ohlcv: dict[tuple[str, str], pd.DataFrame] = {}
+        self.states: list[tuple] = []
+        self.unchanged_tickers: list[str] = []
+        self.touched_tickers: list[str] = []
+
+    def add(self, ticker: str, merge: GenerationMerge) -> None:
+        self.touched_tickers.append(str(ticker))
+        if merge.action is MergeAction.UNCHANGED:
+            self.unchanged_tickers.append(str(ticker))
+        for entry in merge.generations:
+            self.generations.append(entry)
+            if merge.ohlcv is not None:
+                self.gen_ohlcv[(str(entry[0]), str(entry[1]))] = merge.ohlcv
+        if merge.extension is not None:
+            self.extensions.append(merge.extension)
+            if merge.ohlcv is not None:
+                self.ext_ohlcv[
+                    (str(merge.extension[0]), str(merge.extension[1]))
+                ] = merge.ohlcv
+        if merge.state is not None:
+            self.states.append(merge.state)
+
+    def apply(self, db: Database, *, in_transaction: bool = False) -> None:
+        store_generations(db, self.generations, ohlcv=self.gen_ohlcv or None)
+        extend_generations(db, self.extensions, ohlcv=self.ext_ohlcv or None)
+        set_generation_states(db, self.states)
+        if self.touched_tickers:
+            if not in_transaction:
+                ensure_price_generation_schema(db)
+            _clear_alternates(db.conn, self.unchanged_tickers)
+            PriceRepository(db.conn).prune_unserved_price_generations(
+                sorted(set(self.touched_tickers)), _in_transaction=in_transaction
+            )
+
+
 def _merge_fetched_generations(
-    db, new_prices, new_factors, cached_prices, *, persist: bool
+    db,
+    new_prices,
+    new_factors,
+    cached_prices,
+    *,
+    persist: bool,
+    ohlcv_fields: dict[str, pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     """Merge one fetch per ticker into the store; return cached plus added closes.
 
@@ -1136,11 +1368,7 @@ def _merge_fetched_generations(
         if PriceRepository(db.conn).has_generation_store()
         else {}
     )
-    generations: list[tuple] = []
-    extensions: list[tuple] = []
-    states: list[tuple] = []
-    unchanged_tickers: list[str] = []
-    touched_tickers: list[str] = []
+    batch = _MergeWriteBatch()
     for ticker in new_prices.columns:
         close = new_prices[ticker].dropna().astype(float)
         if close.empty:
@@ -1158,22 +1386,27 @@ def _merge_fetched_generations(
                 "%s: fetch lacks finite positive adjustment factors; not stored", ticker
             )
             continue
+        incoming_ohlcv = None
+        if ohlcv_fields:
+            ohlcv_cols = {
+                col: pd.to_numeric(
+                    field_df[ticker].reindex(close.index), errors="coerce"
+                )
+                for col, field_df in ohlcv_fields.items()
+                if ticker in field_df.columns
+            }
+            if ohlcv_cols:
+                incoming_ohlcv = pd.DataFrame(ohlcv_cols, index=close.index)
         merge = merge_generation(
             ticker,
             served.get(ticker),
             _generation_id(ticker, close, incoming["adjustment_factor"], PRICE_BASIS),
             incoming,
+            incoming_ohlcv=incoming_ohlcv,
         )
         if merge.reason:
             logger.warning("%s: %s", ticker, merge.reason)
-        touched_tickers.append(str(ticker))
-        if merge.action is MergeAction.UNCHANGED:
-            unchanged_tickers.append(str(ticker))
-        generations.extend(merge.generations)
-        if merge.extension is not None:
-            extensions.append(merge.extension)
-        if merge.state is not None:
-            states.append(merge.state)
+        batch.add(str(ticker), merge)
         if not merge.added.empty:
             output = output.reindex(
                 index=output.index.union(merge.added.index),
@@ -1181,15 +1414,7 @@ def _merge_fetched_generations(
             )
             output.loc[merge.added.index, ticker] = merge.added
     if persist:
-        store_generations(db, generations)
-        extend_generations(db, extensions)
-        set_generation_states(db, states)
-        if touched_tickers:
-            ensure_price_generation_schema(db)
-            _clear_alternates(db.conn, unchanged_tickers)
-            PriceRepository(db.conn).prune_unserved_price_generations(
-                sorted(set(touched_tickers))
-            )
+        batch.apply(db)
     return output.sort_index()
 
 
@@ -1219,11 +1444,7 @@ def merge_price_generations(
                 if PriceRepository(con).has_generation_store()
                 else {}
             )
-            generations: list[tuple] = []
-            extensions: list[tuple] = []
-            states: list[tuple] = []
-            unchanged_tickers: list[str] = []
-            touched_tickers: list[str] = []
+            batch = _MergeWriteBatch()
             conflicts: dict[str, GenerationMerge] = {}
             unknown: dict[str, str] = {}
             added_rows = 0
@@ -1239,17 +1460,18 @@ def merge_price_generations(
                         "not a comparable adjusted history"
                     )
                     continue
+                ohlcv_cols = [
+                    col for col in _OHLCV_COLUMNS if col in incoming.frame.columns
+                ]
+                incoming_ohlcv = incoming.frame[ohlcv_cols] if ohlcv_cols else None
                 merge = merge_generation(
-                    ticker, served.get(ticker), incoming.generation, incoming.frame
+                    ticker,
+                    served.get(ticker),
+                    incoming.generation,
+                    incoming.frame[["close", "adjustment_factor"]],
+                    incoming_ohlcv=incoming_ohlcv,
                 )
-                touched_tickers.append(str(ticker))
-                if merge.action is MergeAction.UNCHANGED:
-                    unchanged_tickers.append(str(ticker))
-                generations.extend(merge.generations)
-                if merge.extension is not None:
-                    extensions.append(merge.extension)
-                if merge.state is not None:
-                    states.append(merge.state)
+                batch.add(str(ticker), merge)
                 added_rows += len(merge.added)
                 if merge.reason is None:
                     continue
@@ -1278,14 +1500,7 @@ def merge_price_generations(
                 ),
             }
             if not dry_run:
-                store_generations(canon, generations)
-                extend_generations(canon, extensions)
-                set_generation_states(canon, states)
-                if touched_tickers:
-                    _clear_alternates(con, unchanged_tickers)
-                    PriceRepository(con).prune_unserved_price_generations(
-                        sorted(set(touched_tickers)), _in_transaction=True
-                    )
+                batch.apply(canon, in_transaction=True)
             stats["dividend_candidates"] = int(
                 con.execute(
                     "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "

@@ -11,6 +11,7 @@
 
 ### Scoring, eligibility, ticker resolution & CLI fixes
 
+- Switched CLI default `--sources` to `all` (keeping `--benchmark sector`); `--sources electronic` remains available to exclude scanned House filings.
 - Deleted write-only `decision_receipts.py` and its tests; `recommend` is now strictly read-only and prints `expected_excess` (`mu + edge`) alongside `edge`.
 - Unified `member_score_eval.walk_forward` with `recommend`: passes active sales into `stock_signal`, clips underlying excess before averaging, and deduplicates buyer outcomes per `(person_id, ticker)`.
 - Fixed `classify_option` so bare `[OP]`/`option` rows without explicit call/put direction return `OptionClass.UNCLASSIFIABLE` (`option_unclassifiable`) instead of defaulting to `CALL`.
@@ -18,18 +19,16 @@
 - Split `TickerResolver.AMBIGUOUS_PARSER_TOKENS` (13 pure noise tokens) from `CONTEXTUAL_PARSER_TOKENS` (8 real listed tickers quarantined only on parser artifacts like `(DEL)` or `OWNER: SP`), and unified all 9 symbol renames into `TickerResolver.RENAME_MAP`.
 - Aligned `load_priced_episodes` default benchmark to `Benchmark.SECTOR`; removed dead `AnalysisSettings` and `DataSettings.cache_enabled`; made `settings.py` CWD-safe with `extra="ignore"` on nested settings.
 
-### Cron, doctor, OCR & Senate fixes
+### Operations, doctor, OCR & Senate fixes
 
-- Moved header comments and `CRON_TZ=UTC` inside the managed `# BEGIN insider-trading` ... `# END insider-trading` block in `cron/crontab.txt`, and updated `cron/install.sh` idempotency.
-- Added newest-3 run-directory retention pruning to `cron/weekly_prices.sh` (preserving failed runs); updated `cron/daily_doctor.sh` to run `scripts/doctor.py` before writing the heartbeat; updated `cron/acquire_house.sh` to use the bounded DB owner lock without `pgrep`.
-- Added per-ticker served freshness checks to `freshness.py` (`prices.freshness`) and `scripts/doctor.py`.
-- Fixed `ocr/reread.py` failure streak assignment and `ocr/workers.py` recipe-change `blocked` detail propagation; enabled multi-attempt 401/403 CSRF session refreshes and partial-refresh persistence in `senate_efd.py`.
+- Removed scheduled cron infrastructure (`cron/`, `tests/test_cron_contract.py`, and live crontab entries) per owner decision; runs are manual/on-demand.
+- Simplified `scripts/doctor.py` to 3 on-demand database checks (`prices.freshness` with per-ticker active staleness, `house.ingestion.freshness`, `prices.comparable`).
+- Fixed `ocr/reread.py` failure streak reset and `retry_wait` retention, `ocr/workers.py` recipe-change `blocked` detail propagation, and multi-attempt 401/403 CSRF session refreshes + partial-refresh persistence in `senate_efd.py`.
 
 ### Cleanup & environment
 
-- Removed `.venv` references across project instructions and docs; the project runs directly on system `python3` (`PYTHONPATH=$PWD/src python3 -m ...`).
-- Removed retired one-off harnesses and scripts (`scripts/hunt*.py`, `docs/hunt/`, `scripts/audit_delta.py`, `.staging/`, `scripts/drop_legacy_prices.py`, `scripts/reread_targets.py`, and one-off 2026-11-17 repair scripts).
-- Overhauled `AGENTS.md`, `README.md`, `cron/README.md`, `docs/*.md`, and `CHANGELOG.md` to match the current codebase.
+- Removed `.venv`, `data/recommendations/`, stale worktrees/branches, `.codex/hooks.json`, `.staging/`, `docs/hunt/`, and 14 retired/one-off scripts (`scripts/hunt*.py`, `scripts/audit_delta.py`, `scripts/drop_legacy_prices.py`, `scripts/reread_*`, and applied Nov 17/18 repair scripts).
+- Overhauled `AGENTS.md` (with on-demand quickstart), `README.md`, `docs/*.md`, `worklog.csv`, and `CHANGELOG.md` to match the current codebase.
 
 ## Unreleased
 

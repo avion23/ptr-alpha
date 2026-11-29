@@ -32,8 +32,7 @@ The stock signal combines member scores for purchases active at a public decisio
 | `src/analyzer/trade_eligibility.py` | Which rows are usable equity or option trades, with the exclusion reason |
 | `src/analyzer/ocr/` | Scanned-filing lane: coordinator, Z.AI client (`glm.py`), explicit re-read (`reread.py`), row validation and admission |
 | `src/analyzer/freshness.py` | End-product freshness and candidate-window coverage metrics (`health`, `scripts/doctor.py`) |
-| `scripts/` | Price refresh/compaction/certification, `doctor.py`, Senate sweep, reread runner, and audit/migration tools |
-| `cron/` | The three scheduled jobs (weekly prices, House acquisition, daily doctor); `cron/crontab.txt` is the source of truth, see `cron/README.md` |
+| `scripts/` | On-demand price refresh/compaction/certification, `doctor.py`, Senate sweep, reread runner, and resource builders |
 | `tests/` | Unit, integration, parser, database, and CLI checks |
 | `docs/` | Architecture, scoring, parsing, and operational documentation |
 
@@ -62,7 +61,7 @@ Official House and Senate sources remain authoritative and are stored together i
 
 `--benchmark` (the same option on `member-score`, `member-score-eval` and `recommend`) chooses the benchmark: `sector` (default) is the Select Sector SPDR ETF of the stock's SIC industry on the transaction date, and SPY for a stock without one (8% of episodes; the count is printed); `spy` measures everything against SPY. The default is `sector` because against SPY about half of the measured persistence of the score is sector exposure (numbers in [`docs/core-algorithm.md`](docs/core-algorithm.md)). A stock whose price series ends inside the window (acquired, renamed, failed) is closed at its last close instead of being dropped.
 
-`--sources` (same three commands) selects the filings: `electronic` (default), `scanned` or `all`.
+`--sources` (same three commands) selects the filings: `all` (default: electronic House, scanned House, and Senate), `electronic` (electronic House + Senate only), or `scanned` (scanned House only).
 
 The model is a two-level normal model on member-months (the mean Q1 of the tickers a member bought in one calendar month), fitted by empirical Bayes; episodes count only when disclosed and matured before the score date. The member's posterior mean is shrunk toward the population mean `mu` according to the number of months traded. This is a statistical estimate, not a causal finding that the member trades on inside information.
 
@@ -143,9 +142,11 @@ Common commands:
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli fetch --year 2026` | Acquire/reconcile official House archive PDFs |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli parse --year 2026` | Parse cached House PDFs into a generation |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli parse --year 2026 --glm-workers 1` | The same with one billable Z.AI vision lane slot for filings the parser cannot read |
-| `PYTHONPATH=$PWD/src python3 -m analyzer.cli refresh --year 2026` | Official House fetch + deterministic parse (the cron job runs this; it calls no vision model) |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli refresh --year 2026` | Official House fetch + deterministic parse (calls no vision model) |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli fill-tickers --manifest NEW.json [--sec-file FILE] [--data-dir data] [--dry-run]` | Fill missing canonical tickers by name against the current snapshot and SEC file; writes a new source-bound manifest and publishes one snapshot when a fill was applied (none when nothing changed) |
-| `PYTHONPATH=$PWD/src python3 -m analyzer.cli fetch-senate-efd ...` | Fetch official Senate eFD records |
+| `PYTHONPATH=$PWD/src python3 -m analyzer.cli fetch-senate-efd --start YYYY-MM-DD` | Fetch official Senate eFD records (optional `SENATE_EFD_PROXY` env var) |
+| `PYTHONPATH=$PWD/src python3 scripts/refresh_prices.py --source-db data/congress.duckdb --db /tmp/prices.duckdb --force --merge-into data/congress.duckdb` | Refresh Yahoo adjusted closes and merge them into canonical |
+| `PYTHONPATH=$PWD/src python3 scripts/doctor.py` | On-demand database health check (`prices.freshness`, `house.ingestion.freshness`, `prices.comparable`) |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli member-score --as-of 2026-11-01 [--sources S] [--benchmark B] [--horizon D]` | Estimate members' Q1 purchase-return posteriors; prints the data-quality share of usable purchase rows |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli recommend --as-of 2026-11-01 --top 25 [--sources S] [--benchmark B] [--horizon D]` | Rank active stocks by summed member posterior edge (read-only; prints `expected_excess` alongside `edge`) |
 | `PYTHONPATH=$PWD/src python3 -m analyzer.cli member-score-eval [--sources S] [--benchmark B] [--horizon D]` | Measure member persistence, follower capture, calibration and stock adding-up (matching `recommend`, including active sales and per-stock buyer deduplication); reports measurements, not a verdict |

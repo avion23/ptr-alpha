@@ -5,7 +5,7 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1510,3 +1510,229 @@ def test_house_batch_keeps_siblings_of_a_row_with_a_finding():
     )
     assert len(frame) == 1
     assert "notification after disclosure" in findings["filing"]
+
+
+def test_newly_acquired_house_pdf_populates_available_date_and_acceptance_datetime(tmp_path):
+    import asyncio
+    from analyzer.download import HousePdfAcquisition, prepare_house_parse_batch
+
+    source, db = _source(tmp_path)
+    acquired_ts = datetime(2026, 3, 25, 22, 45, 10)
+
+    class FakeResponse:
+        status = 200
+        headers = {"ETag": '"v1"', "Last-Modified": "Wed, 25 Mar 2026 22:45:10 GMT"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def read(self):
+            return b"%PDF-downloaded\n%%EOF"
+
+    class FakeSession:
+        def get(self, _url, **_kwargs):
+            return FakeResponse()
+
+    direct_pdf = tmp_path / "direct.pdf"
+    before_utc = datetime.now(UTC).replace(tzinfo=None)
+    direct = asyncio.run(
+        source._download_pdf_async(FakeSession(), "direct", direct_pdf, "https://example.invalid/direct.pdf")
+    )
+    after_utc = datetime.now(UTC).replace(tzinfo=None)
+    assert direct.status == DownloadStatus.SUCCESS
+    assert direct.acquired_at_utc is not None
+    assert direct.acquired_at_utc.tzinfo is None
+    assert before_utc <= direct.acquired_at_utc <= after_utc
+
+    metadata, _ = _acquired("ptr")
+    metadata["filing_date"] = pd.Timestamp("2021-01-04")
+    source._acquire_metadata_archive = MagicMock(
+        return_value=(
+            metadata,
+            {
+                "metadata_sha256": "meta-sha",
+                "metadata_http_status": 200,
+                "metadata_etag": None,
+                "metadata_last_modified": None,
+            },
+        )
+    )
+
+    async def download(_session, doc_id, pdf_path, _url):
+        content = b"%PDF-ptr\n%%EOF"
+        pdf_path.write_bytes(content)
+        return HousePdfAcquisition(
+            doc_id=doc_id,
+            status=DownloadStatus.SUCCESS,
+            status_code=200,
+            artifact_sha256=hashlib.sha256(content).hexdigest(),
+            content_length=len(content),
+            acquired_at_utc=acquired_ts,
+        )
+
+    source._download_pdf_async = download
+    try:
+        summary = source.fetch_and_cache_pdfs(2021, refresh_metadata=True)
+        assert db.get_house_first_seen_utc(["ptr"]) == {"ptr": acquired_ts}
+        source._save_parse_results(
+            2021,
+            [(tmp_path / "2021" / "pdfs" / "ptr.pdf", [_local_transaction()], ["pdfplumber"])],
+            {"ptr": {"First": "First", "Last": "Last", "FilingDate": "2021-01-04"}},
+            summary.generation_id,
+        )
+        stored = db.get_transactions_for_doc("ptr").iloc[0]
+        assert stored["available_date"].date() == date(2026, 3, 25)
+        assert stored["acceptance_datetime"].to_pydatetime() == acquired_ts
+
+        no_ts_df, _ = prepare_house_parse_batch(
+            {Path("ptr.pdf"): [_local_transaction()]},
+            {"ptr": {"First": "First", "Last": "Last", "FilingDate": "2021-01-04"}},
+            "gen-none",
+            {"ptr": "a" * 64},
+        )
+        assert pd.isna(no_ts_df.iloc[0]["available_date"])
+        assert pd.isna(no_ts_df.iloc[0]["acceptance_datetime"])
+
+        tz_df, _ = prepare_house_parse_batch(
+            {Path("ptr.pdf"): [_local_transaction()]},
+            {"ptr": {"First": "First", "Last": "Last", "FilingDate": "2021-01-04"}},
+            "gen-tz",
+            {"ptr": "a" * 64},
+            first_seen_by_doc={"ptr": datetime.fromisoformat("2026-03-25T22:45:10-05:00")},
+        )
+        assert tz_df.iloc[0]["available_date"] == date(2026, 3, 26)
+        assert tz_df.iloc[0]["acceptance_datetime"].to_pydatetime() == datetime(2026, 3, 26, 3, 45, 10)
+    finally:
+        source.close()
+        db.close()
+
+
+def test_repromoting_house_archive_preserves_earliest_first_seen_utc(tmp_path):
+    from analyzer.download import HousePdfAcquisition
+
+    source, db = _source(tmp_path)
+    first_seen = datetime(2024, 2, 1, 9, 15, 0)
+    later_seen = datetime(2026, 5, 10, 14, 0, 0)
+    pdf_bytes = b"%PDF-repromote\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    meta1, provenance = _acquired("ptr")
+    meta1["filing_date"] = pd.Timestamp("2021-01-04")
+    meta2 = meta1.copy()
+    meta2["first_name"] = "Updated"
+    meta2["fetched_at"] = later_seen
+    source._acquire_metadata_archive = MagicMock(
+        side_effect=[(meta1, provenance), (meta2, provenance)]
+    )
+    acquisitions = iter([first_seen, later_seen])
+
+    async def download(_session, doc_id, pdf_path, _url):
+        pdf_path.write_bytes(pdf_bytes)
+        return HousePdfAcquisition(
+            doc_id=doc_id,
+            status=DownloadStatus.SUCCESS,
+            status_code=200,
+            artifact_sha256=sha,
+            content_length=len(pdf_bytes),
+            acquired_at_utc=next(acquisitions),
+        )
+
+    source._download_pdf_async = download
+    try:
+        assert db.get_house_first_seen_utc([]) == {}
+        g1 = source.fetch_and_cache_pdfs(2021, refresh_metadata=True)
+        g2 = source.fetch_and_cache_pdfs(2021, refresh_metadata=True)
+        assert db.get_house_first_seen_utc(["ptr"]) == {"ptr": first_seen}
+        artifact_times = db.conn.execute(
+            "SELECT generation_id, acquired_at FROM house_pdf_artifacts WHERE doc_id = 'ptr' ORDER BY generation_id"
+        ).fetchall()
+        assert dict(artifact_times) == {
+            g1.generation_id: first_seen,
+            g2.generation_id: first_seen,
+        }
+
+        source._save_parse_results(
+            2021,
+            [(tmp_path / "2021" / "pdfs" / "ptr.pdf", [_local_transaction()], ["pdfplumber"])],
+            {"ptr": {"First": "Updated", "Last": "Last", "FilingDate": "2021-01-04"}},
+            g2.generation_id,
+        )
+        stored = db.get_transactions_for_doc("ptr").iloc[0]
+        assert stored["available_date"].date() == date(2024, 2, 1)
+        assert stored["acceptance_datetime"].to_pydatetime() == first_seen
+
+        # Fallback to house_generation_metadata.fetched_at when artifact has no acquired_at.
+        meta_only_ts = datetime(2023, 7, 4, 12, 0, 0)
+        db.conn.execute(
+            "INSERT INTO house_generation_metadata (archive_year, generation_id, doc_id, filing_type, fetched_at) "
+            "VALUES (2021, 'g-meta', 'meta-only', 'P', ?)",
+            [meta_only_ts],
+        )
+        db.conn.execute(
+            "INSERT INTO house_pdf_artifacts (archive_year, generation_id, doc_id, artifact_sha256, acquired_at) "
+            "VALUES (2021, 'g-meta', 'meta-only', 'sha-meta', NULL)"
+        )
+        assert db.get_house_first_seen_utc(["meta-only", "absent"]) == {"meta-only": meta_only_ts}
+    finally:
+        source.close()
+        db.close()
+
+
+def test_acceptance_datetime_violations_scopes_late_check_to_form4_and_normalizes_tz(tmp_path):
+    from analyzer.persistence.transaction_repository import acceptance_datetime_violations
+
+    frame = pd.DataFrame([
+        {
+            "doc_id": "house-post-filing",
+            "source": "house_pdf",
+            "transaction_date": date(2021, 1, 2),
+            "disclosure_date": date(2021, 1, 4),
+            "acceptance_datetime": "2026-06-15T18:30:00+00:00",
+        },
+        {
+            "doc_id": "house-too-early",
+            "source": "house_pdf",
+            "transaction_date": date(2021, 1, 2),
+            "disclosure_date": date(2021, 1, 4),
+            "acceptance_datetime": "2020-12-31T23:00:00Z",
+        },
+        {
+            "doc_id": "form4-too-late",
+            "source": "form4",
+            "transaction_date": date(2021, 1, 2),
+            "disclosure_date": date(2021, 1, 4),
+            "acceptance_datetime": "2021-01-06T00:00:00-05:00",
+        },
+        {
+            "doc_id": "form4-valid",
+            "source": "form4",
+            "transaction_date": date(2021, 1, 2),
+            "disclosure_date": date(2021, 1, 4),
+            "acceptance_datetime": "2021-01-04T23:00:00Z",
+        },
+    ])
+    violations = acceptance_datetime_violations(frame)
+    assert violations.tolist() == [False, True, True, False]
+
+    db = Database(tmp_path / "upsert.duckdb")
+    try:
+        inserted = db.upsert_transactions(
+            pd.DataFrame([{
+                "doc_id": "missing-acc",
+                "member": "Jane Doe",
+                "ticker": "AAPL",
+                "transaction_date": date(2021, 1, 2),
+                "disclosure_date": date(2021, 1, 4),
+                "transaction_type": "Purchase",
+            }]),
+            source="house_pdf",
+        )
+        assert inserted == 1
+        assert db.conn.execute(
+            "SELECT acceptance_datetime FROM transactions WHERE doc_id = 'missing-acc'"
+        ).fetchone() == (None,)
+    finally:
+        db.close()

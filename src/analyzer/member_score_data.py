@@ -84,80 +84,23 @@ def _has_price_store(db) -> bool:
 def _served_last_dates(
     db, tickers: list[str], start, end_exclusive, *, comparable_only: bool = False
 ) -> dict[str, pd.Timestamp]:
-    repo = PriceRepository(db.conn)
-    if hasattr(repo, "served_last_dates"):
-        raw = repo.served_last_dates(
-            tickers, start, end_exclusive, comparable_only=comparable_only
-        )
-        return {str(ticker): pd.Timestamp(day).normalize() for ticker, day in raw.items()}
-    if not tickers or not repo.has_generation_store():
+    if not _has_price_store(db):
         return {}
-    comp_sql = "AND s.comparability = ? AND g.basis = ? " if comparable_only else ""
-    params: list = [tickers, start, end_exclusive]
-    if comparable_only:
-        params.extend([Comparability.COMPARABLE.value, PRICE_BASIS])
-    rows = db.conn.execute(
-        "SELECT v.ticker, MAX(v.date) "
-        "FROM price_generation_values v "
-        "JOIN price_generation_state s "
-        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
-        "JOIN price_generations g "
-        "  ON g.ticker = v.ticker AND g.generation = v.generation AND g.basis = v.basis "
-        "WHERE v.ticker = ANY(?) AND v.date >= ? AND v.date < ? "
-        "  AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
-        f"{comp_sql}"
-        "GROUP BY v.ticker",
-        params,
-    ).fetchall()
-    return {str(ticker): pd.Timestamp(day).normalize() for ticker, day in rows}
+    return PriceRepository(db.conn).served_last_dates(
+        tickers, start, end_exclusive, comparable_only=comparable_only
+    )
 
 
 def _served_closes_for_pairs(db, pairs: list[tuple[str, date]]) -> pd.DataFrame:
-    if not pairs:
+    if not pairs or not _has_price_store(db):
         return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
-    repo = PriceRepository(db.conn)
-    if hasattr(repo, "served_closes_for_pairs"):
-        return repo.served_closes_for_pairs(pairs)
-    if not repo.has_generation_store():
-        return pd.DataFrame(columns=list(SERVED_CLOSE_COLUMNS))
-    tickers_col = [ticker for ticker, _ in pairs]
-    dates_col = [day for _, day in pairs]
-    return db.conn.execute(
-        "WITH pairs AS ("
-        "    SELECT DISTINCT ticker, dt FROM ("
-        "        SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS dt"
-        "    )"
-        ") "
-        "SELECT v.ticker, v.date, v.close, v.generation AS price_generation_id, "
-        "s.comparability AS comparability_status, g.basis AS price_generation_basis "
-        "FROM pairs p "
-        "JOIN price_generation_values v "
-        "  ON v.ticker = p.ticker AND v.date = p.dt "
-        "JOIN price_generation_state s "
-        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
-        "JOIN price_generations g "
-        "  ON g.ticker = v.ticker AND g.generation = v.generation AND g.basis = v.basis",
-        [tickers_col, dates_col],
-    ).fetchdf()
+    return PriceRepository(db.conn).served_closes_for_pairs(pairs)
 
 
 def _session_bounds(db) -> dict[str, tuple[int, int]]:
     if not _has_price_store(db):
         return {}
-    repo = PriceRepository(db.conn)
-    if hasattr(repo, "session_bounds"):
-        return repo.session_bounds()
-    rows = db.conn.execute(
-        "SELECT v.ticker, "
-        "       CAST(MIN(v.date) - DATE '1970-01-01' AS INTEGER), "
-        "       CAST(MAX(v.date) - DATE '1970-01-01' AS INTEGER) "
-        "FROM price_generation_values v "
-        "JOIN price_generation_state s "
-        "  ON s.ticker = v.ticker AND s.served_generation = v.generation "
-        "WHERE v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
-        "GROUP BY v.ticker"
-    ).fetchall()
-    return {str(ticker): (int(first_day), int(last_day)) for ticker, first_day, last_day in rows}
+    return PriceRepository(db.conn).session_bounds()
 
 
 def _terminal_exits_from_last_dates(

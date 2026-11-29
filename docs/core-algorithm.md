@@ -30,9 +30,9 @@ Option direction flows `prepare_trades` (`_direction`, `_is_option`) -> `build_e
 
 ## Data source
 
-`SourceSet` (`--sources`) selects the filings a run uses: `electronic` (electronic House filings, doc id `20…`, and Senate eFD; the default), `scanned` (scanned House filings, doc id `8…`/`9…`) or `all`. An episode is `scanned` only when every row behind it comes from a scanned filing. The option is printed in every header; `recommend` prints how many active purchases the other sources hold.
+`SourceSet` (`--sources`) selects the filings a run uses: `all` (the default as of 2026-11-28: electronic House, scanned House, and Senate eFD), `electronic` (electronic House filings, doc id `20…`, and Senate eFD), or `scanned` (scanned House filings, doc id `8…`/`9…`). An episode is `scanned` only when every row behind it comes from a scanned filing. The option is printed in every header; `recommend` prints how many active purchases the other sources hold.
 
-Why the default leaves scanned filings out: a hand audit on 2026-11-17 of 29 scanned filings (494 rows) found a wrong field in 51% of rows: transaction date 29%, purchase/sale type 18%, amount 20%. A recommendation built on such a row has an 18% chance of being a sale. Persistence does not separate the sets (180 days, sector benchmark, snapshot `b411cf63`: electronic +0.56 pp/SD, SE 0.40; all +0.43, SE 0.35; scanned alone +0.77, SE 1.16 on 18 usable months): the scanned rows neither wash the estimate out nor carry it. The default follows the audit, not the persistence numbers, and costs some precision; including the scanned rows is one flag (`--sources all`, buyers marked `(scan)`). 19,145 of 44,067 purchase episodes are scanned-only (snapshot `b411cf63`).
+Background: a 2026-11-17 hand audit of 29 scanned filings (494 rows) prior to the Phase C re-read found a wrong field in 51% of rows (transaction date 29%, purchase/sale type 18%, amount 20%). Phase C subsequently re-read 2,031 scanned filings on 2026-11-18 (`1,912` accepted). Scanned buyers are tagged `(scan)` in `recommend` output, and `--sources electronic` restricts any command to electronic House + Senate only. 24,757 of 49,748 purchase episodes are scanned-only (snapshot `04477649`).
 
 ## Benchmark
 
@@ -109,17 +109,15 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 ## Current live run (2026-11-28)
 
-Snapshot `a7962610` (watermark `2026-11-28T23:38:25Z`), after compacting `58.35M` unserved price rows (`price_generation_values` `72.79M -> 11.77M`, `comparable` `4,515 -> 4,583`, `unknown` `69 -> 1`), unfreezing live tickers under the `2e-2` path tolerance (`OTIS`, `LLY`, `XOM`, `CVX`, `BNY` all current through `2026-11-27`), applying `DWDP`/`KAR` spin-off adjustments, normalizing `175` expiry dates to ISO, reparsing all `1,787` vision-only electronic House filings deterministically, running `refresh --year 2026`, and filling `265` tickers:
+Snapshot `04477649` (after compacting `58.35M` unserved price rows: `price_generation_values` `72.79M -> 11.77M`, `comparable` `4,515 -> 4,583`, `unknown` `69 -> 1`; unfreezing live tickers under the `2e-2` path tolerance so `OTIS`, `LLY`, `XOM`, `CVX`, `BNY` are current through `2026-11-27`; applying `DWDP`/`KAR` spin-off adjustments; normalizing `175` expiry dates to ISO; reparsing all `1,787` vision-only electronic House filings deterministically; running `refresh --year 2026` and filling `265` tickers):
 
 - **Data quality (purchase rows with person id, resolved ticker, and price series)**: `55,185` of `79,138` (`69.7%`); electronic House + Senate `26,744` of `35,449` (`75.4%`), scanned House `28,441` of `43,689` (`65.1%`). Eligible purchases `57,196` -> `49,748` episodes (`24,991` electronic, `24,757` scanned-only).
-- **Hyperparameters (`electronic`, `sector`, 180d, `--as-of 2026-11-28`)**: `mu = -0.733 pp`, `tau = 1.675 pp`, member-month shock `3.495 pp`, single purchase `21.092 pp`, winsor `[-56.76, 76.94]`.
-- **Active signal (`--as-of 2026-11-28`)**: `309` active electronic purchases (`+366` scanned not used by default), `540` active sales, `375` stocks (`177` seller/put-only hidden, `198` listed). Top stock `BHE` (`edge +0.714 pp`, `expected_excess -0.019 pp`, `below_entry True`); `OTIS` (`edge +0.547 pp`, `expected_excess -0.186 pp`, `current 79.500`, `below_entry False`).
-- **Walk-forward validity (`member-score-eval`, `electronic`, `sector`, 180d, sales included in check 3)**:
-  - Check 1 persistence (equal-weight): `+0.517 pp/SD`, SE `0.367` (`t = 1.41`, `109` months); precision-weighted `+0.041`, SE `0.245` (`t = 0.17`).
-  - Check 2 follower capture (equal-weight): `+0.265 pp/SD`, SE `0.309` (`t = 0.86`); precision-weighted `-0.088`, SE `0.211` (`t = -0.42`).
-  - Check 3 calibration: `0.050`, SE `0.325`; stock adding-up all stocks `-0.221`, SE `0.249` (`9,976` obs); `>= 2` buyers `+0.334`, SE `0.407` (`1,628` obs).
-  - Check 4 split-half (`111` members): Pearson `0.035` (`[-0.152, 0.220]`), Spearman `0.129` (`[-0.059, 0.308]`), model-implied `0.153`.
-- **Health (`scripts/doctor.py`)**: `5/5 PASS` (`prices.freshness`: `66/3,631` active frozen behind alternate = `1.8%` vs `10%` limit; `house.ingestion.freshness`: `2026-11-24`; `prices.comparable`: `4,583`; `doctor.alive`: `PASS`; `crontab.contract`: `PASS`). Note: Senate eFD returned external `HTTP 403` (latest Senate disclosure remains `2026-10-01`).
+- **Default (`--sources all`, `--benchmark sector`, 180d, `--as-of 2026-11-28`)**:
+  - Hyperparameters: `mu = -0.751 pp`, `tau = 1.620 pp`, member-month shock `3.194 pp`, single purchase `20.112 pp`, winsor `[-55.38, 70.67]`.
+  - Active signal: `675` active purchases (`7` call options), `991` active sales, `549` stocks (`208` seller/put-only hidden, `341` listed). Top `below_entry` stocks: `MTZ` (`edge +0.603 pp`, `expected_excess -0.148 pp`), `BHE` (`+0.589`, `-0.163`), `FSLR` (`+0.207`, `-0.544`), `FITB` (`+0.160`, `-0.592`).
+  - Walk-forward validity (`member-score-eval`, `all`, `sector`, 180d, sales included in check 3): persistence `+0.417 pp/SD` (SE `0.317`, `t = 1.32`, `121` months), precision-weighted `-0.054` (SE `0.208`); follower capture `+0.177` (SE `0.254`), precision-weighted `-0.014` (SE `0.160`); calibration `-0.145` (SE `0.340`); stock adding-up all `-0.292` (SE `0.177`, `22,849` obs), `>= 2` buyers `-0.238` (SE `0.292`, `4,540` obs); split-half Pearson `0.057` (`[-0.114, 0.224]`, implied `0.172`, `134` members).
+- **Electronic only (`--sources electronic`, `--benchmark sector`, 180d)**: `mu = -0.733 pp`, `tau = 1.675 pp`, `309` active purchases, `540` active sales; persistence `+0.517 pp/SD` (SE `0.367`, `t = 1.41`), precision-weighted `+0.041` (SE `0.245`), calibration `0.050` (SE `0.325`), adding-up `>= 2` buyers `+0.334` (SE `0.407`), split-half Pearson `0.035` (implied `0.153`).
+- **Health (`scripts/doctor.py`)**: `3/3 PASS` (`prices.freshness`: `66/3,631` active frozen behind alternate = `1.8%` vs `10%` limit; `house.ingestion.freshness`: `2026-11-24`; `prices.comparable`: `4,583`). Senate eFD returned external Akamai `HTTP 403` on this cloud IP (latest Senate disclosure remains `2026-10-01`).
 
 ## Results
 

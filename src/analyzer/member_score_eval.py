@@ -43,10 +43,12 @@ from scipy.stats import pearsonr, spearmanr
 
 from analyzer.excess_return import HORIZON_DAYS, ReturnStatus
 from analyzer.member_score import (
+    WINSOR_QUANTILES,
+    _estimate_hyperparameters_arrays,
+    _member_months_arrays,
+    _month_ordinals,
     estimate_hyperparameters,
-    fit_model,
     member_months,
-    member_posteriors,
     stock_signal,
     winsor_limits,
 )
@@ -151,6 +153,24 @@ def pooled_slope(sample: pd.DataFrame, x: str) -> dict:
     }
 
 
+def _bucket_indices_by_month(month_ints: np.ndarray) -> dict[int, np.ndarray]:
+    if len(month_ints) == 0:
+        return {}
+    order = np.argsort(month_ints, kind="mergesort")
+    sorted_months = month_ints[order]
+    changed = np.empty(len(sorted_months), dtype=bool)
+    changed[0] = True
+    changed[1:] = sorted_months[1:] != sorted_months[:-1]
+    starts = np.flatnonzero(changed)
+    ends = np.empty(len(starts), dtype=np.int64)
+    ends[:-1] = starts[1:]
+    ends[-1] = len(sorted_months)
+    return {
+        int(sorted_months[start]): order[start:end]
+        for start, end in zip(starts.tolist(), ends.tolist())
+    }
+
+
 def walk_forward(
     episodes: pd.DataFrame, sales: pd.DataFrame | None = None
 ) -> dict[str, pd.DataFrame]:
@@ -165,59 +185,146 @@ def walk_forward(
     buyer's mean winsorised underlying excess return).
     Every frame carries between_member_variance_detected.
     """
-    priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
-    traded = priced["transaction_date"].dt.to_period("M")
-    sold_months = (
-        pd.to_datetime(sales["transaction_date"]).dt.to_period("M")
-        if sales is not None and len(sales)
-        else None
-    )
+    ok_mask = (episodes["q1_status"] == ReturnStatus.OK.value).to_numpy()
+    priced = episodes.loc[ok_mask]
+    ok_tx_months = _month_ordinals(priced["transaction_date"])
+    ok_disc_idx = pd.DatetimeIndex(priced["disclosure_date"])
+    if ok_disc_idx.tz is not None:
+        ok_disc_idx = ok_disc_idx.tz_localize(None)
+    ok_disc_ns = ok_disc_idx.as_unit("ns").asi8
+    ok_exit_idx = pd.DatetimeIndex(priced["q1_exit"])
+    if ok_exit_idx.tz is not None:
+        ok_exit_idx = ok_exit_idx.tz_localize(None)
+    ok_exit_ns = ok_exit_idx.as_unit("ns").asi8
+    ok_matured_ns = np.maximum(ok_disc_ns, ok_exit_ns)
+    ok_q1 = priced["q1"].to_numpy(dtype=np.float64)
+    ok_side = priced["side"].to_numpy(dtype=np.float64)
+    ok_person_codes, ok_people = pd.factorize(priced["person_id"], sort=True)
+    ok_ticker_codes, _ = pd.factorize(priced["ticker"], sort=False)
+    priced_sig = priced[["person_id", "ticker", "side"]]
+
+    bought_by_month = _bucket_indices_by_month(ok_tx_months)
+
+    sold_by_month: dict[int, np.ndarray] = {}
+    sales_sig = None
+    if sales is not None and len(sales):
+        sold_months = _month_ordinals(pd.to_datetime(sales["transaction_date"]))
+        sold_by_month = _bucket_indices_by_month(sold_months)
+        sales_sig = sales[["person_id", "ticker"]]
+
     has_q2 = "q2" in episodes.columns
     followed = episodes.loc[episodes["q2"].notna()] if has_q2 else episodes.iloc[0:0]
-    disclosed = followed["disclosure_date"].dt.to_period("M")
-    months = sorted(set(traded) | set(disclosed))
+    fol_disc_months = _month_ordinals(followed["disclosure_date"])
+    followed_by_month = _bucket_indices_by_month(fol_disc_months)
+    if len(followed):
+        # Map followed person_id to ok_people indices so cross-sections align in O(1).
+        fol_person_codes = ok_people.get_indexer(followed["person_id"])
+        fol_ticker_codes, _ = pd.factorize(followed["ticker"], sort=False)
+        fol_q2 = followed["q2"].to_numpy(dtype=np.float64)
+    else:
+        fol_person_codes = np.empty(0, dtype=np.int64)
+        fol_ticker_codes = np.empty(0, dtype=np.int64)
+        fol_q2 = np.empty(0, dtype=np.float64)
+
+    month_ints = sorted(set(bought_by_month) | set(followed_by_month))
     members, followers, stocks = [], [], []
-    for month in months:
+    n_people_total = len(ok_people)
+    people_arr = ok_people.to_numpy()
+
+    for month_int in month_ints:
+        month = pd.Period(ordinal=month_int, freq="M")
+        t_ns = month.start_time.value
+        matured_mask = ok_matured_ns < t_ns
+        if not matured_mask.any():
+            continue
+        matured_q1 = ok_q1[matured_mask]
+        if not len(matured_q1) or not np.isfinite(matured_q1).all():
+            continue
+        low, high = np.quantile(matured_q1, WINSOR_QUANTILES)
+        limits = (float(low), float(high))
+        p_pm, _, y_pm, k_pm, _, within_ss_pm = _member_months_arrays(
+            ok_person_codes[matured_mask],
+            ok_tx_months[matured_mask],
+            ok_ticker_codes[matured_mask],
+            np.clip(matured_q1, limits[0], limits[1]),
+        )
+        unique_persons, member_idx = np.unique(p_pm, return_inverse=True)
         try:
-            units, hyper = fit_model(episodes, month.start_time)
+            hyper = _estimate_hyperparameters_arrays(
+                y_pm, k_pm.astype(np.float64), member_idx, len(unique_persons), float(within_ss_pm.sum())
+            )
         except ValueError:
             continue
-        limits = (hyper["winsor_low"], hyper["winsor_high"])
-        table = member_posteriors(units, hyper)
+        mu = hyper["mu"]
+        tau2 = hyper["tau2"]
+        month_var = hyper["month_var"]
+        episode_var = hyper["episode_var"]
         detected = hyper["between_member_variance_detected"]
 
-        def cross_section(rows: pd.DataFrame, outcome: str) -> pd.DataFrame:
-            # The outcome is a member-month unit like the ones the score is built from.
-            outcomes = member_months(rows, limits, outcome).set_index("person_id")
-            joined = table[["posterior_mean"]].join(outcomes[["y", "k"]], how="inner")
-            return pd.DataFrame(
-                {
-                    "month": month,
-                    "person_id": joined.index,
-                    "between_member_variance_detected": detected,
-                    "x_score": joined["posterior_mean"].to_numpy(),
-                    "y": joined["y"].to_numpy(),
-                    "precision": 1.0
-                    / (hyper["month_var"] + hyper["episode_var"] / joined["k"].to_numpy(dtype=float)),
-                }
-            )
+        weight = 1.0 / (month_var + episode_var / k_pm.astype(np.float64))
+        total_weight = np.bincount(member_idx, weights=weight)
+        weighted_sum = np.bincount(member_idx, weights=weight * (y_pm - mu))
+        ybar = mu + weighted_sum / total_weight
+        shrink = tau2 * total_weight / (1.0 + tau2 * total_weight)
+        post_mean_sub = mu + shrink * (ybar - mu)
 
-        bought = priced.loc[traded == month]
-        if len(bought):
-            members.append(cross_section(bought, "q1"))
-            sold = sales.loc[sold_months == month] if sold_months is not None else None
-            signal = stock_signal(bought.assign(q1_entry_close=math.nan), table, hyper, sold)
+        # Lookup array indexed by ok_person_code; NaN marks unscored members.
+        post_mean_by_code = np.full(n_people_total, math.nan, dtype=np.float64)
+        post_mean_by_code[unique_persons] = post_mean_sub
+
+        b_idx = bought_by_month.get(month_int)
+        if b_idx is not None and len(b_idx):
+            p_b, _, y_b, k_b, _, _ = _member_months_arrays(
+                ok_person_codes[b_idx],
+                np.full(len(b_idx), month_int, dtype=np.int32),
+                ok_ticker_codes[b_idx],
+                np.clip(ok_q1[b_idx], limits[0], limits[1]),
+            )
+            scores_b = post_mean_by_code[p_b]
+            scored_mask = np.isfinite(scores_b)
+            if scored_mask.any():
+                members.append(
+                    pd.DataFrame(
+                        {
+                            "month": month,
+                            "person_id": people_arr[p_b[scored_mask]],
+                            "between_member_variance_detected": detected,
+                            "x_score": scores_b[scored_mask],
+                            "y": y_b[scored_mask],
+                            "precision": 1.0
+                            / (month_var + episode_var / k_b[scored_mask].astype(np.float64)),
+                        }
+                    )
+                )
+
+            if detected:
+                post_sd_sub = np.sqrt(tau2 / (1.0 + tau2 * total_weight))
+            else:
+                post_sd_sub = np.full(len(unique_persons), math.nan, dtype=np.float64)
+            table = pd.DataFrame(
+                {"posterior_mean": post_mean_sub, "posterior_sd": post_sd_sub},
+                index=people_arr[unique_persons],
+            )
+            bought = priced_sig.iloc[b_idx]
+            s_idx = sold_by_month.get(month_int)
+            sold = sales_sig.iloc[s_idx] if (sales_sig is not None and s_idx is not None and len(s_idx)) else None
+            signal = stock_signal(bought, table, hyper, sold, include_details=False)
             signal = signal.loc[signal["n_scored"] >= 1]
             # The stock's own excess return (a put's q1 is the negative of it),
             # winsorised on the underlying return and averaged per (person, ticker)
             # first so each member counts once per stock, matching stock_signal.
-            stock_excess = (bought["q1"] * bought["side"]).clip(*limits)
-            outcome = (
-                stock_excess.groupby([bought["person_id"], bought["ticker"]])
-                .mean()
-                .groupby("ticker")
-                .mean()
-            )
+            stock_excess = np.clip(ok_q1[b_idx] * ok_side[b_idx], limits[0], limits[1])
+            pt_sum: dict[tuple[str, str], float] = {}
+            pt_cnt: dict[tuple[str, str], int] = {}
+            for p, t, val in zip(bought["person_id"].tolist(), bought["ticker"].tolist(), stock_excess.tolist()):
+                k_pt = (p, t)
+                pt_sum[k_pt] = pt_sum.get(k_pt, 0.0) + val
+                pt_cnt[k_pt] = pt_cnt.get(k_pt, 0) + 1
+            t_sum: dict[str, float] = {}
+            t_cnt: dict[str, int] = {}
+            for (_, t), total in pt_sum.items():
+                t_sum[t] = t_sum.get(t, 0.0) + total / pt_cnt[(_, t)]
+                t_cnt[t] = t_cnt.get(t, 0) + 1
             stocks.append(
                 pd.DataFrame(
                     {
@@ -226,15 +333,39 @@ def walk_forward(
                         "between_member_variance_detected": detected,
                         "x": signal["edge"].to_numpy(),
                         "n_buyers": signal["n_buyers"].to_numpy(),
-                        "y": outcome.reindex(signal.index).to_numpy(),
+                        "y": [t_sum[t] / t_cnt[t] if t in t_sum else math.nan for t in signal.index.tolist()],
                     }
                 )
             )
-        published = followed.loc[disclosed == month]
-        if len(published):
-            followers.append(
-                cross_section(published.assign(transaction_date=published["disclosure_date"]), "q2")
-            )
+
+        f_idx = followed_by_month.get(month_int)
+        if f_idx is not None and len(f_idx):
+            f_codes = fol_person_codes[f_idx]
+            known_f = f_codes >= 0
+            if known_f.any():
+                f_idx_k = f_idx[known_f]
+                p_f, _, y_f, k_f, _, _ = _member_months_arrays(
+                    f_codes[known_f],
+                    np.full(len(f_idx_k), month_int, dtype=np.int32),
+                    fol_ticker_codes[f_idx_k],
+                    np.clip(fol_q2[f_idx_k], limits[0], limits[1]),
+                )
+                scores_f = post_mean_by_code[p_f]
+                scored_mask = np.isfinite(scores_f)
+                if scored_mask.any():
+                    followers.append(
+                        pd.DataFrame(
+                            {
+                                "month": month,
+                                "person_id": people_arr[p_f[scored_mask]],
+                                "between_member_variance_detected": detected,
+                                "x_score": scores_f[scored_mask],
+                                "y": y_f[scored_mask],
+                                "precision": 1.0
+                                / (month_var + episode_var / k_f[scored_mask].astype(np.float64)),
+                            }
+                        )
+                    )
 
     def stack(pieces: list[pd.DataFrame]) -> pd.DataFrame:
         if not pieces:

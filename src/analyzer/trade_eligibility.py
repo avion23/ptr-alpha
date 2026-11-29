@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from enum import StrEnum
+from functools import lru_cache
 
 import pandas as pd
 
@@ -143,6 +144,77 @@ def _normalize_ticker_text(value) -> str | None:
 
 
 
+def _cache_cell(value):
+    if value is None or type(value) is str:
+        return value
+    if isinstance(value, float):
+        return None if math.isnan(value) else value
+    try:
+        return None if pd.isna(value) else value
+    except (TypeError, ValueError):
+        return value
+
+
+@lru_cache(maxsize=65536)
+def _classify_and_reject_row(
+    ticker_origin,
+    row_source,
+    raw_asset_class,
+    asset_description,
+    raw_asset_description,
+    instrument_type,
+    ticker_value,
+    transaction_type: TransactionType,
+) -> tuple[OptionClass, str | None, str | None, bool, bool, str | None]:
+    option_class = classify_option(
+        instrument_type, raw_asset_class, asset_description, raw_asset_description
+    )
+    norm_ticker = _normalize_ticker_text(ticker_value)
+    named_ticker = (
+        ticker_from_asset_name(ticker_origin, raw_asset_class, asset_description)
+        if norm_ticker is None
+        else None
+    )
+    reason = _equity_rejection_reason(
+        None if named_ticker is not None else ticker_origin,
+        row_source,
+        raw_asset_class,
+        asset_description,
+        raw_asset_description,
+        instrument_type,
+        option_class,
+        transaction_type,
+    )
+    if reason is not None:
+        return (option_class, None, reason, False, False, None)
+    ticker = norm_ticker or named_ticker
+    is_option = option_class in _ADMITTED_OPTION_CLASSES
+    if ticker is None and is_option:
+        # The underlying stated in the description (CALL/{SYM},
+        # PUT/{SYM}, OCC root, "SYM MON DD STRIKE CALL") feeds the
+        # existing resolver when the ticker column is empty;
+        # resolution failure stays no_ticker.
+        ticker = extract_underlying_symbol(
+            _joined_option_text(
+                raw_asset_class, asset_description, raw_asset_description
+            )
+        )
+    if ticker is not None and is_option and ticker in _OPTION_INDEX_UNDERLYINGS:
+        # An option on an index/aggregate underlying has no share
+        # series; excluded by name before resolution.
+        return (option_class, None, "option_no_underlying_series", False, False, None)
+    use_disclosure = ticker in _TICKER_RESOLVER.LISTING_START_MAP
+    contextual = ticker in _TICKER_RESOLVER.CONTEXTUAL_PARSER_TOKENS
+    description = (
+        _joined_option_text(
+            raw_asset_class, asset_description, raw_asset_description
+        )
+        if contextual
+        else None
+    )
+    return (option_class, ticker, None, use_disclosure, contextual, description)
+
+
 def prepare_trades(
     transactions_df: pd.DataFrame,
     *,
@@ -173,35 +245,46 @@ def prepare_trades(
         return transactions_df.iloc[0:0].copy()
     purchases = transactions_df[
         transactions_df["transaction_type"] == transaction_type.value
-    ].copy()
+    ]
     sources = (
         purchases["source"].tolist()
         if "source" in purchases
         else [None] * len(purchases)
     )
-    amounts = (
-        purchases["amount_midpoint"].tolist()
-        if "amount_midpoint" in purchases
-        else [None] * len(purchases)
-    )
-    floor_reasons = [
-        purchase_below_ptr_floor_reason(source, transaction_type.value, amount)
-        for source, amount in zip(sources, amounts)
-    ]
-    below_floor = pd.Series(
-        [reason is not None for reason in floor_reasons], index=purchases.index
-    )
-    if include_below_floor:
-        purchases["_ptr_floor_blocked_reason"] = floor_reasons
-    elif below_floor.any():
-        purchases = purchases.loc[~below_floor].copy()
+    if transaction_type is TransactionType.PURCHASE:
+        amounts = (
+            purchases["amount_midpoint"].tolist()
+            if "amount_midpoint" in purchases
+            else [None] * len(purchases)
+        )
+        floor_reasons = [
+            purchase_below_ptr_floor_reason(source, transaction_type.value, amount)
+            for source, amount in zip(sources, amounts)
+        ]
+        below_floor = pd.Series(
+            [reason is not None for reason in floor_reasons], index=purchases.index
+        )
+    else:
+        floor_reasons = [None] * len(purchases)
+        below_floor = pd.Series(False, index=purchases.index)
     transaction_dates = pd.to_datetime(purchases["transaction_date"], errors="coerce")
     disclosure_dates = pd.to_datetime(purchases["disclosure_date"], errors="coerce")
-    purchases = purchases.loc[
+    valid_mask = (
         transaction_dates.notna()
         & disclosure_dates.notna()
         & (transaction_dates <= disclosure_dates)
-    ].copy()
+    )
+    if not include_below_floor:
+        valid_mask = valid_mask & (~below_floor)
+    purchases = purchases.loc[valid_mask].copy()
+    if include_below_floor:
+        purchases["_ptr_floor_blocked_reason"] = [
+            reason for reason, keep in zip(floor_reasons, valid_mask.tolist()) if keep
+        ]
+
+    tx_day_list = transaction_dates.loc[valid_mask].dt.date.tolist()
+    disc_day_list = disclosure_dates.loc[valid_mask].dt.date.tolist()
+
     resolved_symbols = []
     exclusion_reasons = []
     canonical_members = []
@@ -214,16 +297,23 @@ def prepare_trades(
             return purchases[name].tolist()
         return [None] * len(purchases)
 
+    row_class_cache: dict[tuple, tuple[OptionClass, str | None, str | None, bool, bool, str | None]] = {}
     resolve_cache: dict[tuple[object, object], object] = {}
-    listing_start = _TICKER_RESOLVER.LISTING_START_MAP
+    member_cache: dict[object, str] = {}
+    date_sensitive_tickers = (
+        frozenset(_TICKER_RESOLVER.LISTING_START_MAP)
+        | frozenset(_TICKER_RESOLVER.RENAME_MAP)
+        | frozenset(_TICKER_RESOLVER.ACQUISITION_MAP)
+    )
+
     for (
-        ticker_origin,
-        row_source,
-        raw_asset_class,
-        asset_description,
-        raw_asset_description,
-        instrument_type,
-        ticker_value,
+        raw_ticker_origin,
+        raw_source,
+        raw_asset_class_val,
+        raw_asset_desc,
+        raw_raw_asset_desc,
+        raw_instrument_type,
+        raw_ticker_val,
         member,
         transaction_day,
         disclosure_day,
@@ -236,74 +326,67 @@ def prepare_trades(
         _column("instrument_type"),
         _column("ticker"),
         _column("member"),
-        _column("transaction_date"),
-        _column("disclosure_date"),
+        tx_day_list,
+        disc_day_list,
     ):
-        option_class = classify_option(
-            instrument_type, raw_asset_class, asset_description, raw_asset_description
-        )
-        named_ticker = (
-            ticker_from_asset_name(ticker_origin, raw_asset_class, asset_description)
-            if _normalize_ticker_text(ticker_value) is None
-            else None
-        )
-        reason = _equity_rejection_reason(
-            None if named_ticker is not None else ticker_origin,
+        ticker_origin = _cache_cell(raw_ticker_origin)
+        row_source = _cache_cell(raw_source)
+        raw_asset_class = _cache_cell(raw_asset_class_val)
+        asset_description = _cache_cell(raw_asset_desc)
+        raw_asset_description = _cache_cell(raw_raw_asset_desc)
+        instrument_type = _cache_cell(raw_instrument_type)
+        ticker_value = _cache_cell(raw_ticker_val)
+
+        cache_key = (
+            ticker_origin,
             row_source,
             raw_asset_class,
             asset_description,
             raw_asset_description,
             instrument_type,
-            option_class,
-            transaction_type,
+            ticker_value,
         )
+        cached = row_class_cache.get(cache_key)
+        if cached is None:
+            cached = _classify_and_reject_row(
+                ticker_origin,
+                row_source,
+                raw_asset_class,
+                asset_description,
+                raw_asset_description,
+                instrument_type,
+                ticker_value,
+                transaction_type,
+            )
+            row_class_cache[cache_key] = cached
+
+        option_class, ticker, early_reason, use_disclosure, contextual, description = cached
         option_classes.append(option_class)
-        if reason is not None:
+        if early_reason is not None:
             resolved_symbols.append(None)
-            exclusion_reasons.append(reason)
+            exclusion_reasons.append(early_reason)
         else:
-            ticker = _normalize_ticker_text(ticker_value) or named_ticker
-            is_option = option_class in _ADMITTED_OPTION_CLASSES
-            if ticker is None and is_option:
-                # The underlying stated in the description (CALL/{SYM},
-                # PUT/{SYM}, OCC root, "SYM MON DD STRIKE CALL") feeds the
-                # existing resolver when the ticker column is empty;
-                # resolution failure stays no_ticker.
-                ticker = extract_underlying_symbol(
-                    _joined_option_text(
-                        raw_asset_class, asset_description, raw_asset_description
-                    )
-                )
-            if ticker is not None and is_option and ticker in _OPTION_INDEX_UNDERLYINGS:
-                # An option on an index/aggregate underlying has no share
-                # series; excluded by name before resolution.
-                resolved_symbols.append(None)
-                exclusion_reasons.append("option_no_underlying_series")
+            if ticker in date_sensitive_tickers:
+                reference_date = disclosure_day if use_disclosure else transaction_day
             else:
-                reference_value = (
-                    disclosure_day if ticker in listing_start else transaction_day
-                )
-                reference_date = _transaction_date(reference_value)
-                contextual = ticker in _TICKER_RESOLVER.CONTEXTUAL_PARSER_TOKENS
-                description = (
-                    _joined_option_text(
-                        raw_asset_class, asset_description, raw_asset_description
-                    )
-                    if contextual
-                    else None
-                )
-                resolution_key = (
-                    (ticker, reference_date, description)
-                    if contextual
-                    else (ticker, reference_date)
-                )
-                resolved = resolve_cache.get(resolution_key, _CACHE_MISS)
-                if resolved is _CACHE_MISS:
-                    resolved = _ticker_resolution(ticker, reference_date, description)
-                    resolve_cache[resolution_key] = resolved
-                resolved_symbols.append(resolved[0])
-                exclusion_reasons.append(resolved[1])
-        canonical_members.append(_canonical_member_or_blank(member))
+                reference_date = None
+            resolution_key = (
+                (ticker, reference_date, description)
+                if contextual
+                else (ticker, reference_date)
+            )
+            resolved = resolve_cache.get(resolution_key, _CACHE_MISS)
+            if resolved is _CACHE_MISS:
+                resolved = _ticker_resolution(ticker, reference_date, description)
+                resolve_cache[resolution_key] = resolved
+            resolved_symbols.append(resolved[0])
+            exclusion_reasons.append(resolved[1])
+
+        canon_member = member_cache.get(member)
+        if canon_member is None:
+            canon_member = _canonical_member_or_blank(member)
+            member_cache[member] = canon_member
+        canonical_members.append(canon_member)
 
     purchases["_resolved_symbol"] = resolved_symbols
     purchases["_option_class"] = option_classes
@@ -508,28 +591,41 @@ def classify_option(
     description = _joined_option_text(
         raw_asset_class, asset_description, raw_asset_description
     )
+    desc_lower = description.lower()
     # Step 1: [ST] is authoritative stock, even when the text mentions options.
-    if _STOCK_BRACKET_RE.search(description):
+    if "[st]" in desc_lower:
         return OptionClass.NONE
-    instrument = _normalized_option_instrument(instrument_type)
-    structured = _structured_option_type(description)
-    guarded = bool(_OPTION_GUARD_RE.search(description))
-    call_word = bool(_CALL_WORD_RE.search(description))
-    put_word = bool(_PUT_WORD_RE.search(description))
-    option_word = bool(_OPTION_WORD_RE.search(description))
-    occ_types = {match.group(2).upper() for match in _OCC_SYMBOL_RE.finditer(description)}
-    # Step 3: marker/token rule plus the unguarded word rule.
-    matched = bool(
-        _OPTION_BRACKET_RE.search(description)
-        or (_OTHER_BRACKET_RE.search(description) and option_word)
-        or instrument in _OPTION_INSTRUMENT_TYPES
-        or occ_types
-        or structured is not None
-        or (not guarded and (call_word or put_word))
+    instrument = _normalized_option_instrument(instrument_type) if instrument_type is not None else ""
+    structured = _structured_option_type(description) if "option" in desc_lower else None
+    call_word = bool(_CALL_WORD_RE.search(description)) if "call" in desc_lower else False
+    put_word = bool(_PUT_WORD_RE.search(description)) if "put" in desc_lower else False
+    option_word = (
+        call_word
+        or put_word
+        or ("option" in desc_lower and bool(_OPTION_WORD_RE.search(description)))
     )
+    occ_types = (
+        {match.group(2).upper() for match in _OCC_SYMBOL_RE.finditer(description)}
+        if any(ch.isdigit() for ch in description)
+        else set()
+    )
+    # Step 3: marker/token rule plus the unguarded word rule.
+    has_marker = (
+        "[op]" in desc_lower
+        or ("[ot]" in desc_lower and option_word)
+        or instrument in _OPTION_INSTRUMENT_TYPES
+        or bool(occ_types)
+        or structured is not None
+    )
+    if has_marker:
+        matched = True
+    elif call_word or put_word:
+        matched = not _OPTION_GUARD_RE.search(description)
+    else:
+        matched = False
     # An exercise buys or sells the underlying at the strike; the bet was made
     # when the option was bought.
-    if _EXERCISE_RE.search(description) and (matched or option_word):
+    if "exercis" in desc_lower and _EXERCISE_RE.search(description) and (matched or option_word):
         return OptionClass.EXERCISE
     if not matched:
         return OptionClass.NONE
@@ -630,25 +726,21 @@ def _equity_rejection_reason(
     description = _joined_option_text(
         raw_asset_class, asset_description, raw_asset_description,
     )
+    desc_lower = description.lower()
+    has_st = "[st]" in desc_lower
     # Operator directive (2026-10-25 fix-all): [ST] normally wins, but a
     # crypto trust/ETF is a commodity vehicle, not an operating-equity claim.
-    if (
-        _STOCK_BRACKET_RE.search(description)
-        and _ST_CRYPTO_VEHICLE_RE.search(description)
-    ):
+    if has_st and _ST_CRYPTO_VEHICLE_RE.search(description):
         return "crypto_vehicle"
     # A call- or put-classified option row is not excluded for the ``stock
     # option``/``option type`` asset-class tokens; non-option bond/fund assets
     # keep today's exclusion unchanged.
-    if _UNSUPPORTED_ASSET_RE.search(description) and not options_ok:
+    if not options_ok and _UNSUPPORTED_ASSET_RE.search(description):
         # Keep today's [ST] rows eligible when a flattened trailing note adds
         # one of the new markers/tokens, without relaxing any old exclusion.
-        if (
-            not _STOCK_BRACKET_RE.search(description)
-            or _LEGACY_UNSUPPORTED_ASSET_RE.search(description)
-        ):
+        if not has_st or _LEGACY_UNSUPPORTED_ASSET_RE.search(description):
             return "unsupported_asset"
-    if extract_instrument_type(description) == "private":
+    if ("safe" in desc_lower or "agreement" in desc_lower) and extract_instrument_type(description) == "private":
         return "private_asset"
 
     instrument = _normalize_ticker_text(instrument_type)

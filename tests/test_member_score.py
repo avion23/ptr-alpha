@@ -808,3 +808,78 @@ def test_cli_scoring_commands_share_sources_and_benchmark_options(monkeypatch, t
     default = _cli(monkeypatch, tmp_path, episodes, ["member-score-eval"])
     assert "sources: all" in default.output
     assert "vs the stock's sector ETF (SPY for 0 of" in default.output
+
+
+def test_negative_log_likelihood_analytical_gradient_matches_finite_differences():
+    from analyzer.member_score import (
+        _negative_log_likelihood,
+        _negative_log_likelihood_and_grad,
+    )
+
+    episodes, _ = simulate(n_persons=40, tau=2.5, seed=19, months=MONTHS[:12])
+    units = member_months(episodes, LIMITS)
+    x = units["y"].to_numpy(dtype=float)
+    k = units["k"].to_numpy(dtype=float)
+    member, _ = pd.factorize(units["person_id"])
+    episode_var = float(units["within_ss"].sum()) / float((k - 1).sum())
+
+    for params in (
+        np.array([0.2, 4.0, 12.0]),
+        np.array([-1.5, 0.0, 8.0]),
+        np.array([3.1, 15.0, 25.0]),
+    ):
+        nll, grad = _negative_log_likelihood_and_grad(params, x, k, member, episode_var)
+        assert nll == pytest.approx(_negative_log_likelihood(params, x, k, member, episode_var), rel=0, abs=1e-12)
+        eps = 1e-4
+        fd = np.zeros(3)
+        for i in range(3):
+            step = np.zeros(3)
+            step[i] = eps
+            f_plus = _negative_log_likelihood(params + step, x, k, member, episode_var)
+            f_minus = _negative_log_likelihood(params - step, x, k, member, episode_var)
+            fd[i] = (f_plus - f_minus) / (2.0 * eps)
+        np.testing.assert_allclose(grad, fd, rtol=1e-6, atol=1e-8)
+
+
+def test_member_months_numpy_matches_pandas_reference():
+    episodes, _ = simulate(n_persons=15, seed=31, months=MONTHS[:6])
+    dups = episodes.iloc[:10].copy()
+    dups["q1"] = dups["q1"] + 3.5
+    combined = pd.concat([episodes, dups], ignore_index=True)
+    limits = (-25.0, 30.0)
+
+    actual = member_months(combined, limits)
+
+    frame = pd.DataFrame(
+        {
+            "person_id": combined["person_id"].to_numpy(),
+            "month": combined["transaction_date"].dt.to_period("M").to_numpy(),
+            "ticker": combined["ticker"].to_numpy(),
+            "y": combined["q1"].clip(*limits).to_numpy(dtype=float),
+        }
+    )
+    names = frame.groupby(["person_id", "month", "ticker"], as_index=False).agg(
+        y=("y", "mean"), n_episodes=("y", "size")
+    )
+    names["y2"] = names["y"] ** 2
+    expected = names.groupby(["person_id", "month"]).agg(
+        y=("y", "mean"), k=("y", "size"), n_episodes=("n_episodes", "sum"), y2=("y2", "sum")
+    )
+    expected["within_ss"] = (expected.pop("y2") - expected["k"] * expected["y"] ** 2).clip(lower=0.0)
+    expected = expected.reset_index()
+
+    pd.testing.assert_frame_equal(actual, expected)
+    assert member_months(combined.iloc[0:0], limits).empty
+
+
+def test_stock_signal_summary_matches_full_details():
+    purchases = _active(
+        [("a", "AAA"), ("a", "AAA"), ("b", "AAA"), ("a", "BBB", True, False, -1), ("u", "CCC")]
+    )
+    sales = _active([("a", "AAA"), ("b", "BBB"), ("u", "DDD")])
+    full = stock_signal(purchases, _table(a=2.0, b=-1.0), HYPER, sales)
+    summary = stock_signal(purchases, _table(a=2.0, b=-1.0), HYPER, sales, include_details=False)
+    pd.testing.assert_frame_equal(
+        summary.sort_index(),
+        full[["edge", "n_scored", "n_buyers"]].sort_index(),
+    )

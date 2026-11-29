@@ -82,11 +82,27 @@ def _row_findings(df: pd.DataFrame) -> tuple[pd.Series, dict[str, set[str]]]:
     return bad, findings
 
 
+def _normalize_utc_naive(value: datetime | date | str | None) -> datetime | None:
+    """Normalize a timestamp-like value to a naive UTC datetime."""
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, pd.Timestamp):
+        value = value.to_pydatetime()
+    elif isinstance(value, str):
+        value = pd.Timestamp(value).to_pydatetime()
+    elif isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day)
+    if value.tzinfo is not None:
+        return value.astimezone(UTC).replace(tzinfo=None)
+    return value
+
+
 def prepare_house_parse_batch(
     pdf_transactions: dict[Path, list[dict]],
     member_lookup: dict,
     ingestion_generation: str,
     artifact_hashes: dict[str, str | None],
+    first_seen_by_doc: dict[str, datetime] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     """Prepare each document's admitted rows and its immutable source bindings.
 
@@ -126,6 +142,22 @@ def prepare_house_parse_batch(
         df["source_record_id"] = df["doc_id"].astype(str)
         df["official_filing_date"] = df["disclosure_date"]
         df["artifact_sha256"] = df["doc_id"].astype(str).map(artifact_hashes)
+        if first_seen_by_doc is not None:
+            normalized_first_seen = {
+                str(doc_id): _normalize_utc_naive(ts)
+                for doc_id, ts in first_seen_by_doc.items()
+            }
+            seen = [
+                normalized_first_seen.get(doc_id)
+                for doc_id in df["doc_id"].astype(str)
+            ]
+            df["available_date"] = [
+                ts.date() if ts is not None else None for ts in seen
+            ]
+            df["acceptance_datetime"] = seen
+        else:
+            df["available_date"] = None
+            df["acceptance_datetime"] = None
         if "asset_description" in df.columns:
             df["raw_asset_description"] = df["asset_description"]
     return df, {doc_id: sorted(reasons) for doc_id, reasons in findings.items()}
@@ -156,6 +188,7 @@ class HousePdfAcquisition:
     etag: str | None = None
     last_modified: str | None = None
     content_length: int | None = None
+    acquired_at_utc: datetime | None = None
 
 
 # ── HouseTransactionSource: House disclosure download + parse driver ──
@@ -243,7 +276,7 @@ class HouseTransactionSource:
         df = normalize_house_metadata(content)
         if "FilingType" not in df.columns:
             raise ParsingError("Missing required metadata column: FilingType")
-        df["fetched_at"] = datetime.now()
+        df["fetched_at"] = datetime.now(UTC).replace(tzinfo=None)
         df["archive_year"] = archive_year
         df = df.rename(
             columns={
@@ -325,6 +358,7 @@ class HouseTransactionSource:
                     etag=response.headers.get("ETag"),
                     last_modified=response.headers.get("Last-Modified"),
                     content_length=len(content),
+                    acquired_at_utc=datetime.now(UTC).replace(tzinfo=None),
                 )
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
             return HousePdfAcquisition(
@@ -449,7 +483,7 @@ class HouseTransactionSource:
                     "ArchiveYear": "archive_year",
                 }
             )
-            metadata_df["fetched_at"] = datetime.now()
+            metadata_df["fetched_at"] = datetime.now(UTC).replace(tzinfo=None)
             serialized = metadata_df.sort_values("doc_id").to_csv(index=False).encode()
             metadata_provenance = {
                 "metadata_sha256": hashlib.sha256(serialized).hexdigest(),
@@ -637,6 +671,7 @@ class HouseTransactionSource:
                             "etag": getattr(result, "etag", None),
                             "last_modified": getattr(result, "last_modified", None),
                             "content_length": canonical_path.stat().st_size,
+                            "acquired_at": getattr(result, "acquired_at_utc", None),
                         }
                     )
                 removed_counts = self.db.promote_house_archive(
@@ -750,8 +785,17 @@ class HouseTransactionSource:
         artifact_hashes = {
             path.stem: validated_pdf_sha256(path) for path in pdf_transactions
         }
+        first_seen_by_doc = self.db.get_house_first_seen_utc(list(artifact_hashes))
+        fallback_now = datetime.now(UTC).replace(tzinfo=None)
+        for doc_id in artifact_hashes:
+            if first_seen_by_doc.get(doc_id) is None:
+                first_seen_by_doc[doc_id] = fallback_now
         df, findings = prepare_house_parse_batch(
-            pdf_transactions, member_lookup, ingestion_generation, artifact_hashes
+            pdf_transactions,
+            member_lookup,
+            ingestion_generation,
+            artifact_hashes,
+            first_seen_by_doc=first_seen_by_doc,
         )
         transaction_counts = (
             df["doc_id"].astype(str).value_counts().to_dict() if not df.empty else {}

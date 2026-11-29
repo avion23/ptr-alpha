@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-11-29
+
+### Time semantics, OHLCV storage & hot-path speedups
+
+- Added first-seen UTC time semantics for `house_pdf` (`available_date`, `acceptance_datetime`), preserving earliest `acquired_at` across re-ingestions with a timezone-normalized `form4`-scoped clock invariant.
+- Added non-breaking OHLCV (`open`, `high`, `low`, `volume`) columns to `price_generation_values` along with fast `PriceRepository` read helpers (`served_ohlcv`, `served_closes_for_pairs`, `served_last_dates`, `session_bounds`).
+- Shipped bit-exact CS/data-oriented hot-path speedups across scoring, eligibility, and walk-forward evaluation (`recommend` `75s -> ~21s`, `member-score-eval` `133s -> ~31s`, `walk_forward` `56s -> 5.3s`, and analytical gradient `jac=True` in `L-BFGS-B`).
+
+### Research & verification
+
+- Recorded the 2026-11-29 first-principles falsification suite on snapshot `04477649` in `docs/core-algorithm.md` (all four pre-registered families—discretionary trade-level model, publication-day OHLCV/ADDV pop & Kyle's $\lambda$, calendar-time portfolio profit audit, and SEC Form 4 opportunistic insiders—ended in **KILL**).
+
 ## 2026-11-28
 
 ### Price store & database bloat fixes

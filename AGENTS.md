@@ -29,7 +29,7 @@ Find Congress members whose disclosed trades predict excess returns, and combine
 ## Data flow
 
 - **Electronic House** (`doc_id` `20*`): deterministic text-layer parser (`src/analyzer/parsing/`), no model call.
-- **Scanned House** (`doc_id` `8*`/`9*`): Z.AI vision lane (`glm` in code, `src/analyzer/ocr/`; credentials in `~/.config/ptr-backlog/env`, free for explicit runs). Run via `pipeline --glm-workers N` or `scripts/reread_run.py`. Admission is per row via deterministic validators; normal pipeline runs never overwrite already-canonical rows.
+- **Scanned House** (`doc_id` `8*`/`9*`): Z.AI vision lane (`glm` in code, `src/analyzer/ocr/`; credentials supplied via `VISION_B_API_KEY` env var). Run via `pipeline --glm-workers N` or `scripts/reread_run.py`. Admission is per row via deterministic validators; normal pipeline runs never overwrite already-canonical rows.
 - **Senate eFD**: manual ingestion via `fetch-senate-efd` (supports `SENATE_EFD_PROXY`; cloud IPs currently receive Akamai HTTP 403).
 - **Canonical DB**: `data/congress.duckdb` with single-writer owner lock (bounded wait) and immutable published snapshots (`data/congress.duckdb.published.json`). Publish one snapshot per batch. Snapshot retention: keep the pinned published snapshot, newest 10, and daily snapshots from the last 7 days.
 - **Price store**: generation-backed adjusted closes (`price_source.py`, `price_repository.py`). Cross-fetch path tolerance is `2e-2` (extending `served_generation` across Yahoo dividend re-rounding); `UNKNOWN` promotes on a valid fetch; unserved generations are pruned automatically on fetch/merge.
@@ -43,7 +43,7 @@ Find Congress members whose disclosed trades predict excess returns, and combine
 - Validity measurements inform the ranking and never suppress `recommend`; add no threshold, gate, or publication freeze that withholds output.
 - No clipping, winsorising, or special case in scoring without a measured reason documented in `docs/core-algorithm.md`.
 - Never log, echo, or commit API keys or secrets.
-- No scheduled cron jobs unless explicitly requested by the owner.
+- No scheduled cron jobs unless explicitly requested.
 - Back up `data/congress.duckdb` before destructive migrations; do not silently wipe valid rows, though row counts may drop when fixing duplicates or OCR hallucinations.
 
 ## How to work

@@ -92,7 +92,7 @@ Do not treat a failed text-layer parse as a successful empty result. Unproven co
 
 A per-document wall-clock watchdog bounds the local cascade. `PTR_SKIP_DOCS` is an explicit operator escape hatch for known pathological documents; skipped documents are recorded as failures, not successes. No transcription job is scheduled.
 
-Manual Luna readings use `analyzer.ocr.manual` and schema 4. If native PDF input is unsupported, render the unchanged PDF locally to PNG without OCR and let the same reader make its first visual pass. Preserve the exact transcript, source artifact hash, actual model and reader identity; do not obtain a second witness or reread the image to resolve uncertainty.
+Manual visual readings use `analyzer.ocr.manual` and schema 4. If native PDF input is unsupported, render the unchanged PDF locally to PNG without OCR and let the same reader make its first visual pass. Preserve the exact transcript, source artifact hash, actual model and reader identity; do not obtain a second witness or reread the image to resolve uncertainty.
 
 Admission is per row through the shared deterministic validators. A finding excludes that row, not its valid siblings. A filing with no admitted row remains `needs_review` with the reason; a model's `NO_TRANSACTIONS` claim does not establish verified absence. Valid JSON alone does not establish source fidelity. Stored readings can be replayed without another model call.
 
@@ -129,7 +129,7 @@ retry; never bypass it, remove its lease file, or guess from process names.
 Publish after maintenance: changing the
 working file alone does not advance an existing publication pointer.
 
-Ownership and publication do not replace source binding or row validation. The retired document-review, sampler, verdict and promotion machinery is not an admission prerequisite. Publish one snapshot after a completed batch, never one per filing. Normal replay never replaces an already-canonical filing's rows, and withdrawn admissions remain blocked.
+Ownership and publication do not replace source binding or row validation. Publish one snapshot after a completed batch, never one per filing. Normal replay never replaces an already-canonical filing's rows, and withdrawn admissions remain blocked.
 
 `consolidate_transactions()` joins parsed document IDs to House metadata, assigns member/disclosure identity, normalizes dates, and rejects impossible rows.
 
@@ -209,7 +209,7 @@ The useful operational distinction is cost, not parser prestige.
 | --- | --- | ---: | --- |
 | Text layer | pdfplumber, Camelot, pdftotext | milliseconds to seconds | default path |
 | Vision model | Z.AI vision lane (`glm`) | API latency/quota/cost | explicitly enabled for unresolved scans |
-| Single reader | Luna | model latency | one artifact-bound reading, shared row admission |
+| Single reader | Manual visual reader | model latency | one artifact-bound reading, shared row admission |
 
 The text path should do as much work as possible, but **uncertainty must not be converted into confidence merely to avoid OCR cost**.
 

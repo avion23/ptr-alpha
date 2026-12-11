@@ -33,14 +33,14 @@
 
 ### Operations, doctor, OCR & Senate fixes
 
-- Removed scheduled cron infrastructure (`cron/`, `tests/test_cron_contract.py`, and live crontab entries) per owner decision; runs are manual/on-demand.
+- Removed scheduled cron infrastructure (`cron/`, `tests/test_cron_contract.py`, and live crontab entries); runs are manual/on-demand.
 - Simplified `scripts/doctor.py` to 3 on-demand database checks (`prices.freshness` with per-ticker active staleness, `house.ingestion.freshness`, `prices.comparable`).
 - Fixed `ocr/reread.py` failure streak reset and `retry_wait` retention, `ocr/workers.py` recipe-change `blocked` detail propagation, and multi-attempt 401/403 CSRF session refreshes + partial-refresh persistence in `senate_efd.py`.
 
 ### Cleanup & environment
 
-- Removed `.venv`, `data/recommendations/`, stale worktrees/branches, `.codex/hooks.json`, `.staging/`, `docs/hunt/`, and 14 retired/one-off scripts (`scripts/hunt*.py`, `scripts/audit_delta.py`, `scripts/drop_legacy_prices.py`, `scripts/reread_*`, and applied Nov 17/18 repair scripts).
-- Overhauled `AGENTS.md` (with on-demand quickstart), `README.md`, `docs/*.md`, `worklog.csv`, and `CHANGELOG.md` to match the current codebase.
+- Removed `.venv`, `data/recommendations/`, stale worktrees/branches, `.staging/`, `docs/hunt/`, and 14 retired/one-off scripts (`scripts/hunt*.py`, `scripts/audit_delta.py`, `scripts/drop_legacy_prices.py`, `scripts/reread_*`, and applied Nov 17/18 repair scripts).
+- Overhauled `AGENTS.md` (with on-demand quickstart), `README.md`, `docs/*.md` and `CHANGELOG.md` to match the current codebase.
 
 ## Unreleased
 
@@ -53,7 +53,7 @@
 - `scripts/ocr_parallel.py` (wrapper over `pipeline --gemini-workers`).
 - The commented-out DISABLED Gemini cron line in `cron/crontab.txt`.
 
-### Removed (2026-11-08, owner decision: keep only the core chain)
+### Removed (2026-11-08: keep only the core chain)
 
 - CLI commands `analyze`, `backtest`, `portfolio`, `fetch-form4`, `follow-member`,
   `setups`, `fetch-13f`, `fetch-capitol`, and the `refresh --skip-capitol` option;

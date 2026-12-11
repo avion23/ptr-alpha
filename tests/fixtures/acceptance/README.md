@@ -20,12 +20,12 @@ We deliberately do not repair JSON by any inferred fixed or seasonal offset.
 The authoritative knowledge time is the filing's own ACCEPTANCE-DATETIME:
 the receipt event recorded in its submission header (also consistent with the
 filing-detail page in the reported review), not the discrepant JSON rendering.
-Form 4 reads its already-downloaded submission; 13F fetches the complete
-submission alongside its information-table XML. Both store the header verbatim
+Form 4 read its already-downloaded submission; 13F fetched the complete
+submission alongside its information-table XML. Both stored the header verbatim
 as a naive Eastern-local TIMESTAMP. Missing headers yield NULL; JSON is never
 a fallback. Neither filing date nor insertion time is a substitute.
 
-Only Form 4 and 13F populate this column. House/Senate sources never populate
-it and remain NULL. Writable schema migration preserves legacy NULLs; read-only
-opens do not migrate. Deduplication does not enrich existing rows: already
-stored rows with NULL stay NULL on refetch (no backfill in this change).
+This historical fixture documents the SEC EDGAR `ACCEPTANCE-DATETIME` vs JSON
+discrepancy; Form 4 and 13F ingestion were later removed, and current `house_pdf`
+downloads record first-seen UTC acquisition time in `acceptance_datetime`
+(with late-filing timestamp normalization scoped to historical `form4` rows).

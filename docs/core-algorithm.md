@@ -9,7 +9,7 @@ One scoring path: a member score, and a stock signal built from it. Code: `src/a
 | Name | Definition | Use |
 |---|---|---|
 | Q1, member's own return | Excess return of a purchase over its benchmark (see "Benchmark") from the first session close on or after the transaction date to the last session close on or before transaction date + 180 calendar days | The member score is estimated from it; validity is measured on it |
-| Q2, follower return | Same, starting at the first session close after the disclosure date | Measured in `member-score-eval` (check 2) to show what is capturable after publication. Not the yardstick for the member score (owner decision 2026-11-06) |
+| Q2, follower return | Same, starting at the first session close after the disclosure date | Measured in `member-score-eval` (check 2) to show what is capturable after publication. Not the yardstick for the member score (by design: separates member skill from post-disclosure follower return) |
 
 All returns use adjusted closes, with the stock and the benchmark taken on the same two sessions.
 
@@ -94,7 +94,7 @@ With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long p
 
 A member counts once per stock, however many rows or dates the member filed. Confidence enters through the posterior mean: a member with little history is shrunk toward mu and adds little. A purchase or sale is active while disclosure date <= as_of <= disclosure date + 90 days (`ACTIVE_DAYS`). A sale counts against the stock only when the seller is above average; a member who bought and sold nets to zero. Members without a posterior add 0. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
 
-Each line shows `entry_ref` (mean over distinct buyers of the buyer's mean entry close, the first adjusted close on or after the transaction date), `current` (last adjusted close on or before `as_of`) and `below_entry` (`current <= entry_ref`). The owner buys only while the price is at or below what the members paid; the ranking stays by edge.
+Each line shows `entry_ref` (mean over distinct buyers of the buyer's mean entry close, the first adjusted close on or after the transaction date), `current` (last adjusted close on or before `as_of`) and `below_entry` (`current <= entry_ref`). This flags stocks trading at or below the members' mean entry price; the ranking stays ordered by edge.
 
 Assumptions: buyers are independent given the stock (herding overcounts; check 3 measures it); a member not buying carries no evidence.
 
@@ -123,7 +123,7 @@ Snapshot `04477649` (after compacting `58.35M` unserved price rows: `price_gener
 
 Historical baseline: snapshot `b411cf63`, 2026-11-17, 180 days, terminal exits included (run across benchmark and source cells using the same walk-forward functions as `member-score-eval`). Standard errors are over months (checks 1 to 3) or members (check 4).
 
-| Check | electronic, sector (default) | electronic, SPY | all, sector | all, SPY |
+| Check | electronic, sector | electronic, SPY | all, sector (default) | all, SPY |
 |---|---|---|---|---|
 | 1 persistence, each member once, pp per SD | +0.56, SE 0.40, 106 months | +1.05, SE 0.56, 108 months | +0.43, SE 0.35, 118 months | +0.93, SE 0.43, 130 months |
 | 1 persistence, precision-weighted | +0.11, SE 0.26 | +0.83, SE 0.41 | -0.04, SE 0.21 | +0.57, SE 0.32 |
@@ -141,7 +141,7 @@ Other benchmark variants at 180 days (check 1 each member once / precision-weigh
 | Variant | electronic | all |
 |---|---|---|
 | Sector, the 8% of episodes that fall back to SPY left out | +0.37, SE 0.36 / +0.02, SE 0.28; 0.34, SE 0.37; -0.09, SE 0.29 | +0.33, SE 0.29 / -0.04, SE 0.19; 0.19, SE 0.45; -0.31, SE 0.27 |
-| Beta-adjusted against SPY (beta from the 252 sessions before entry; `beta.py`) | +0.59, SE 0.47 / +0.51, SE 0.34; 0.45, SE 0.25; 0.26, SE 0.18 | +0.66, SE 0.44 / +0.49, SE 0.30; 0.65, SE 0.30; 0.20, SE 0.20 |
+| Beta-adjusted against SPY (beta from the 252 sessions before entry) | +0.59, SE 0.47 / +0.51, SE 0.34; 0.45, SE 0.25; 0.26, SE 0.18 | +0.66, SE 0.44 / +0.49, SE 0.30; 0.65, SE 0.30; 0.20, SE 0.20 |
 | SPY, terminal exits dropped (behaviour before 2026-11-17) | +1.07, SE 0.57 / +0.84, SE 0.43; 0.57, SE 0.24; 0.39, SE 0.19 | +0.94, SE 0.44 / +0.58, SE 0.33; 0.76, SE 0.26; 0.42, SE 0.20 |
 | Sector, terminal exits dropped | +0.58, SE 0.41 / +0.11, SE 0.27; 0.05, SE 0.36; -0.27, SE 0.27 | +0.44, SE 0.36 / -0.02, SE 0.21; 0.09, SE 0.41; -0.34, SE 0.27 |
 
@@ -292,7 +292,7 @@ Not searched: FDA decisions and contract awards as such (no free dated source; t
 | Uncalibrated: largest Z | 5.28 | mean 5.10, max 7.70 | mean 4.74, max 7.81 |
 | SD across members of Z, both sides, 20 sessions | 1.10 | mean 0.99, max 1.19 | mean 1.02, max 1.14 |
 
-No member is flagged. The naive version of this search (normal p-values) names 9 members in the real data and 5 to 6 on average, up to 17, in data that cannot hold information: that is the overfitting the owner's counterargument describes, measured. The smallest member p-values: Peter Welch 0.003 (13 trades inside his committees' sectors; he also has the third-smallest p in the scanned set on different rows), Kathy Manning 0.007, Kathy Castor 0.009, Jim Banks 0.010; with 146 members 1.5 values below 0.01 are expected.
+No member is flagged. The naive version of this search (normal p-values) names 9 members in the real data and 5 to 6 on average, up to 17, in data that cannot hold information: that is the overfitting multiple-testing counterarguments predict, measured. The smallest member p-values: Peter Welch 0.003 (13 trades inside his committees' sectors; he also has the third-smallest p in the scanned set on different rows), Kathy Manning 0.007, Kathy Castor 0.009, Jim Banks 0.010; with 146 members 1.5 values below 0.01 are expected.
 
 One count is above every placebo run: 14 members below 0.05 against at most 13 in 60 runs. All of the excess is in market-timing cells (7 members without them, placebo mean 7.2). Those cells are not independent across members: many members bought in March and April 2020. The pooled market-timing cell, whose null moves all members together, has Z 1.2 (purchases, 20 sessions) to 1.6 (both sides, 60 sessions). It is a common date, not a set of informed members.
 
@@ -328,7 +328,7 @@ Planted members (6 runs per level, 10 members per run in random-stock placebo da
 
 ### Reading
 
-The search finds no member whose record differs from noise, the best candidates did not repeat after 2022, and across members the timing of trades before 2023 says nothing about the timing after (correlation 0.01). A member who trades on information in two of five trades would have been found every time; one in five, more often than not if the member has over 150 trades. What this cannot exclude: a member with a handful of informed trades inside a small or uninformed record (10% of trades, or 20% of fewer than 60), trades that were never disclosed or are in the 25% of rows without ticker or price, market-wide timing on a single date (Loeffler's kind: one event is one observation), and members missing from the data (Burr, Feinstein). The owner's hypothesis as written, that an informed member trades on information continuously, is the version this test has power against, and the data does not show it. Nothing is added to the member score or the stock signal.
+The search finds no member whose record differs from noise, the best candidates did not repeat after 2022, and across members the timing of trades before 2023 says nothing about the timing after (correlation 0.01). A member who trades on information in two of five trades would have been found every time; one in five, more often than not if the member has over 150 trades. What this cannot exclude: a member with a handful of informed trades inside a small or uninformed record (10% of trades, or 20% of fewer than 60), trades that were never disclosed or are in the 25% of rows without ticker or price, market-wide timing on a single date (Loeffler's kind: one event is one observation), and members missing from the data (Burr, Feinstein). The hypothesis that an informed member trades on information continuously is the version this test has power against, and the data does not show it. Nothing is added to the member score or the stock signal.
 
 ## First-principles falsification suite (2026-11-29, snapshot `04477649`)
 

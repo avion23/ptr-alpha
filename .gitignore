@@ -68,3 +68,4 @@ scorecard.png
 .worktrees/
 .desloppify/
 scripts/blotter_reconcile_output.json
+worklog.csv

@@ -1,40 +1,31 @@
 # PTR Alpha
 
-PTR Alpha ingests public US congressional financial disclosures (House PDFs and Senate eFD), resolves filings to members, tickers, and NYSE-session prices, and tests empirical-Bayes member purchase posteriors. In walk-forward out-of-sample evaluation under the default sector benchmark, none of the four tested signal families separated from an unranked list of disclosed purchases (see [results](docs/core-algorithm.md#results)). All outputs are research measurements, not financial advice or claims of improper trading.
+PTR Alpha ingests public US congressional financial disclosures (House PDFs and Senate eFD), resolves filings to members, tickers, and NYSE-session prices, and tests empirical-Bayes member purchase posteriors. In walk-forward out-of-sample evaluation under the default sector benchmark, none of the four validity checks separates the member score from an unranked list of disclosed purchases ([results](docs/core-algorithm.md#results)), and all four pre-registered families in the [falsification suite](docs/core-algorithm.md#first-principles-falsification-suite-2026-11-29-snapshot-04477649) resulted in `KILL`. All outputs are research measurements, not financial advice or claims of improper trading.
 
 ## How it works
 
 At public disclosure time `t`, a congressional trade is already days or weeks old, so the model separates past member outcomes from hypothetical post-disclosure returns:
 
-```mermaid
-flowchart LR
-    Filings["House PDFs & Senate eFD"] --> Parse["Text cascade or Z.AI vision"]
-    Parse --> DB["Canonical DuckDB & prices"]
-    DB --> Q1["Q1: Trade-date member posterior"]
-    DB --> Q2["Q2: Disclosure-date follower check"]
-    Q1 --> Rec["Read-only edge ranking"]
-```
-
 - **Member score (`Q1`):** Walk-forward empirical-Bayes excess return of a member's own purchases from the first NYSE close on or after transaction date through `+180` days (`--horizon`), benchmarked against the stock's SIC Select Sector SPDR ETF (`--benchmark sector`, falling back to `SPY` when unmapped). Pass `--benchmark spy` to benchmark everything against `SPY`.
 - **Follower check (`Q2`):** Separate post-disclosure excess return starting at the first NYSE close after `disclosure_date` through `+180` days. Reported only in `member-score-eval` and never fed back into member scores.
-- **Stock ranking (`recommend`):** Combines recent buyers, put buyers, and above-average sellers disclosed within the prior 90 days into an expected-excess ranking (`below_entry` marks stocks at or below members' mean entry close). When variance shrinks to zero or estimation fails, it warns, sets edges to zero, and ranks by buyer count instead of withholding output. See [`docs/core-algorithm.md`](docs/core-algorithm.md) for the exact model specification.
+- **Stock ranking (`recommend`):** Combines recent buyers, put buyers, and above-average sellers disclosed within the prior 90 days into an expected-excess ranking (`below_entry` marks stocks at or below members' mean entry close). When variance shrinks to zero or estimation fails, it warns, sets edges to zero, and ranks by buyer count instead of withholding output.
 
 ## Setup
 
 Requires Python 3.11+, `poppler` (`pdftotext`), and `ghostscript` (`camelot-py`):
 
 ```bash
-pip install -e .
+pip install -e ".[dev]"
 ```
 
-Optional environment variables:
+Environment variables:
 
-- `VISION_B_API_KEY` — bearer token for Z.AI vision transcription of scanned House filings (`pipeline --glm-workers`).
-- `SENATE_EFD_PROXY` — HTTP proxy for `fetch-senate-efd` when direct access is blocked.
+- `VISION_B_BASE_URL`, `VISION_B_MODEL` (required for `pipeline --glm-workers`), and `VISION_B_API_KEY` (optional bearer token) — Z.AI vision transcription of scanned House filings.
+- `SENATE_EFD_PROXY` — optional HTTP proxy for `fetch-senate-efd` when direct access is blocked.
 
 ## Usage
 
-After `pip install -e .`, run the `ptr-alpha` CLI directly (or `PYTHONPATH=$PWD/src python3 -m analyzer.cli`):
+After `pip install -e ".[dev]"`, run the `ptr-alpha` CLI directly (or `PYTHONPATH=$PWD/src python3 -m analyzer.cli`):
 
 ```bash
 # 1. Ingest House filings (text-layer only) and Senate eFD, then refresh Yahoo prices

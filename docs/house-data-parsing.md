@@ -4,27 +4,7 @@ This document describes the current House PTR ingestion implementation. It is no
 
 ## Data flow
 
-```text
-House annual index ZIP
-        |
-        v
-validated metadata generation
-        |
-        v
-PTR PDF acquisition + artifact SHA-256
-        |
-        v
-per-document parser cascade
-        |
-        v
-consolidation + metadata attribution
-        |
-        v
-atomic transaction + parse-run persistence
-        |
-        v
-accepted document rowset -> canonical_transactions -> sealed read publication
-```
+Ingestion runs sequentially per annual filing set: House annual index ZIP validation (`HouseTransactionSource.fetch_metadata()`) -> PTR PDF download + SHA-256 verification -> per-document parser (`parse_pdf_worker()` / optional vision) -> consolidation & chronology admission -> atomic DuckDB persistence -> sealed read publication (`canonical_transactions`).
 
 ### 1. Metadata
 
@@ -63,26 +43,16 @@ Cached PDFs are reused only when they pass local PDF validation.
 
 ### 3. Parser cascade
 
-`_parse_pdf_worker()` compares text-layer parsers first:
+`parse_pdf_worker()` tries `_try_pdftotext` + `count_transaction_anchors` first and returns immediately (`won:pdftotext_anchor_complete`) whenever layout row count equals the anchor count in the text layer.
+
+Only when that anchor-completeness check fails does `_run_text_engines()` run the four deterministic text engines in order:
 
 1. pdfplumber
 2. Camelot lattice
 3. Camelot stream
 4. `pdftotext`
 
-Each backend produces normalized transaction candidates through `parse_pdf_table()`.
-
-Important current behavior:
-
-- all four deterministic text engines are attempted: pdfplumber, Camelot lattice, Camelot stream, and `pdftotext`;
-- each engine aggregates rows from every returned table;
-- candidate diagnostics record engine row count, simple field-completeness quality, and elapsed time at debug level;
-- candidate multisets are compared by normalized transaction identity;
-- row-count/identity disagreement is recorded in `engines_attempted` telemetry.
-
-Accept a candidate only when it covers the observed rows and the parser can establish completeness. When the pdfplumber and `pdftotext` candidates are nested by identity, require extractable text on every PDF page before trusting that agreement.
-
-If row agreement or page coverage is unproven, do not treat the parse as complete or empty. `parse_pdf_worker()` raises `ParserCascadeError`; the per-document wrapper records the failure without aborting the annual pool.
+Each engine produces normalized candidates via `parse_pdf_table()` and aggregates rows across every table, recording row counts and identity-agreement telemetry in `engines_attempted`. Accept a candidate only when it covers observed rows and proves completeness (when pdfplumber and `pdftotext` candidates nest by identity, every PDF page must have extractable text). If unproven, `parse_pdf_worker()` raises `ParserCascadeError` so the per-document wrapper records the failure without aborting the batch.
 
 ### 4. Scanned filings
 
@@ -137,24 +107,20 @@ Canonical admission is per row. A row is canonical when its filing has a
 successful parse run of the row's source family for the same artifact and
 generation, and the row's own dates are possible (both dates present,
 transaction on or before disclosure; OCR rows also carry `official_filing_date`).
-A sibling row with an impossible date hides that row only. A notification date
-earlier than the trade, or after the filing, is a filer or reader typo in a field
-nothing downstream uses: the claim is cleared and the row kept. A filing is
-resolved by a `success` run with at least one stored row of its source, a
-`no_txs` run with none, or an `invalid` run with no rows at all. The rule reads
-the stored rows; `transaction_count` is a write-time receipt and never decides
-admission (a repair that removed rows without re-counting hid 13,090 canonical
-rows on 2026-11-17). A filing whose only read
-failed stays `needs_review` until it is named again
-(`pipeline --refresh-recipe --extract-doc-id ...`), which queues one more attempt;
-a `blocked` task with detail `'extraction recipe changed'` is also requeued by
-`--refresh-recipe --extract-doc-id ...`, whereas generic `blocked` states
-(missing artifact, wrong document) stay permanent. `pipeline --replay-stored`
-re-ingests stored results for unresolved documents without canonical rows. To
-explicitly re-read named already-canonical scanned filings and archive replaced
-rows to `transaction_versions`, use `scripts/reread_run.py` (`analyzer.ocr.reread`).
-A fresh validated read of a filing whose canonical rows are legacy
-first-generation OCR rows (no ingestion generation, no chamber) replaces them.
+In the deterministic House path (`_row_findings()`), `notification < tx_date`,
+`notification > disclosure`, or invalid notification dates drop the row cleanly;
+only OCR normalization (`analyzer.ocr.normalization`) clears out-of-range
+`notification_date` claims while keeping the row. A filing is resolved by a
+`success` run with stored rows of its source, a `no_txs` run with none, or an
+`invalid` run with none (admission reads stored rows, not `transaction_count`).
+A filing whose only read failed stays `needs_review` until requeued via
+`pipeline --refresh-recipe --extract-doc-id ...` (which also retries
+`'extraction recipe changed'` `blocked` tasks, while missing-artifact or
+wrong-document `blocked` states stay permanent). `pipeline --replay-stored`
+re-ingests stored results for unresolved documents without canonical rows, and
+`scripts/reread_run.py` re-reads named canonical scanned filings while archiving
+replaced rows to `transaction_versions`. A fresh validated read replaces legacy
+first-generation OCR rows (no ingestion generation or chamber).
 
 When registering a new House archive generation, `_carry_forward_house_rowsets()`
 rebinds unchanged filings' `transactions` and `ticker_overlay` rows in-place to
@@ -173,45 +139,13 @@ It does not guess across conflicting historical rows.
 - the parse run's `transaction_count` is overwritten with the actual persisted source-generation count before commit;
 - any insert/parse-run failure rolls back the replacement transaction.
 
-`raw_row_count` is the number of parser candidates before consolidation. It is no longer a hard-coded zero.
+`raw_row_count` records the number of parser candidates before consolidation.
 
 ### Canonical producer priority
 
-After artifact selection and source-family admission, deterministic rows win:
-when the deterministic parser has admitted rows for an artifact, they are the
-filing's canonical rows, and an accepted vision rowset of the same document,
-artifact hash and generation is not canonical. The two producers are not
-merged. A filing with no admitted deterministic rows (every scanned filing) is
-served from its accepted vision rowset. Raw observations and parse history of
-both stay stored.
+After artifact selection and source-family admission, deterministic text-layer rows always win over accepted vision rows for the same document, artifact hash, and generation (scanned filings with no deterministic rows use their accepted vision rowset). Both raw observations and parse history stay stored.
 
-Why: the deterministic parser reads the text layer of an electronic filing.
-The 2026-11-17 hand audit found those parses exact (5 of 5 filings) and about
-half of the vision rows wrong. Before that date the preference ran the other
-way, and vision rows replaced deterministic rows on 321 electronic filings.
-
-A row version is valid from `created_at` until the `retired_at` of its copy
-in `transaction_versions`. A past-date view shows, for each row id, the one
-version valid at the end of that day. A repair must archive the old version
-before it changes or deletes a row (`row_history.preserve_repair_history` does
-both and re-stamps `created_at`); a bare `UPDATE` leaves no old version, and
-past dates then show the repaired value.
-
-Past-date recomputations apply this current preference with the existing
-availability cutoffs. They are counterfactuals, not replacements for published
-historical receipts.
-
-## Cheap parsing vs expensive parsing
-
-The useful operational distinction is cost, not parser prestige.
-
-| Class | Engines | Typical cost | Use |
-| --- | --- | ---: | --- |
-| Text layer | pdfplumber, Camelot, pdftotext | milliseconds to seconds | default path |
-| Vision model | Z.AI vision lane (`glm`) | API latency/quota/cost | explicitly enabled for unresolved scans |
-| Single reader | Manual visual reader | model latency | one artifact-bound reading, shared row admission |
-
-The text path should do as much work as possible, but **uncertainty must not be converted into confidence merely to avoid OCR cost**.
+A row version is valid from `created_at` until the `retired_at` of its copy in `transaction_versions`; repairs must archive via `row_history.preserve_repair_history` before updating or deleting rather than issuing a bare `UPDATE`. Past-date recomputations apply this current priority with historical availability cutoffs as counterfactuals.
 
 ## Logging and diagnostics
 
@@ -221,14 +155,7 @@ Run:
 PYTHONPATH=$PWD/src python3 -m analyzer.cli --verbose parse --year 2026
 ```
 
-Useful parser debug records now include bounded messages such as:
-
-```text
-Parser pdfplumber: rows=17 quality=0.941 elapsed=0.083s doc=20012345.pdf
-Parser pdftotext: rows=17 quality=1.000 elapsed=0.022s doc=20012345.pdf
-```
-
-The annual save summary reports parsed PDFs, zero-row documents, persisted transaction counts, and canonical/raw database totals. Third-party library noise is not a substitute for these bounded project-level diagnostics.
+In the `_run_text_engines()` cascade, `_run_candidate()` logs debug summaries (`Parser pdfplumber completed 20012345.pdf in 0.083s: rows=17 quality=0.941`), while the `pdftotext` anchor-complete fast path skips the cascade debug log. The annual save summary reports parsed PDFs, zero-row documents, persisted transaction counts, and canonical/raw database totals.
 
 After a parse, inspect latest outcomes:
 
@@ -247,25 +174,25 @@ GROUP BY status
 ORDER BY status;
 ```
 
-Check parse-run/database agreement:
+Check parse-run/database agreement by source:
 
 ```sql
 WITH latest AS (
-  SELECT *, row_number() OVER (PARTITION BY doc_id ORDER BY parsed_at DESC) AS rn
+  SELECT *, row_number() OVER (PARTITION BY doc_id, source ORDER BY parsed_at DESC) AS rn
   FROM pdf_parse_runs
   WHERE year = 2026
 )
-SELECT l.doc_id, l.status, l.raw_row_count, l.transaction_count,
+SELECT l.doc_id, l.source, l.status, l.raw_row_count, l.transaction_count,
        count(t.id) AS stored_generation_rows
 FROM latest l
 LEFT JOIN transactions t
   ON t.doc_id = l.doc_id
  AND t.ingestion_generation = l.ingestion_generation
- AND t.source = 'house_pdf'
+ AND t.source = l.source
 WHERE l.rn = 1
-GROUP BY l.doc_id, l.status, l.raw_row_count, l.transaction_count
+GROUP BY l.doc_id, l.source, l.status, l.raw_row_count, l.transaction_count
 HAVING count(t.id) <> l.transaction_count
-ORDER BY l.doc_id;
+ORDER BY l.doc_id, l.source;
 ```
 
 Check date reversals hidden from normal reads:

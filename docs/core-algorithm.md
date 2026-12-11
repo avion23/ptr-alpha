@@ -17,10 +17,10 @@ Terminal exit: when a stock's price series has its last close after the entry se
 
 ## Observations
 
-- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call purchases count as purchases of the underlying and put purchases as short bets on it (`side` -1; Q1 is the negative of the underlying's excess return); the entry close is the underlying's. Sold puts, exercises, index options, and bare `[OP]`/`option` rows without call/put direction (`option_unclassifiable`) are excluded by name. Exchanges, Form 4 and 13F are excluded. Authoritative `[ST]` listed MLPs and contextual listed tickers (`DEL`, `SP`, `EAST`, `FUND`, `AMER`, `LAKE`, `NEW`, `PORT` when not parser artifacts such as `(DEL)` or `OWNER: SP`) are admitted. See "Options" below and `docs/option-scoring-spec.md`.
+- Congress purchases (sources `house_pdf`, `gemini_ocr`, `senate_efd`). Call purchases count as purchases of the underlying and put purchases as short bets on it (`side` -1; Q1 is the negative of the underlying's excess return); the entry close is the underlying's. Sold puts, exercises, index options, and bare `[OP]`/`option` rows without call/put direction (`option_unclassifiable`) are excluded by name. Exchanges, Form 4 and 13F are excluded. Authoritative `[ST]` listed MLPs and contextual listed tickers (`DEL`, `SP`, `EAST`, `AMER`, `LAKE`, `NEW`, `PORT` when not parser artifacts such as `(DEL)` or `OWNER: SP`) are admitted (`FUND` is excluded as non-equity in `trade_eligibility`). See "Options" below and [`docs/option-scoring-spec.md`](option-scoring-spec.md).
 - Sales never enter the member score. They enter only the stock signal.
 - Person: Bioguide id from the roster resolver in `src/analyzer/member_names.py`.
-- Episode: (person, resolved ticker, transaction date). Re-filings and duplicate rows collapse into one episode, which keeps the earliest disclosure date. Dollar amounts are not used.
+- Episode: `(person, resolved ticker, transaction date, side)`. Re-filings and duplicate rows collapse into one episode, keeping the earliest disclosure date. Dollar amounts are not used.
 - Matured at time t: disclosure date < t, Q1 exit date < t, and Q1 priced.
 - Unit: the member-month. A member's matured episodes are winsorised (1st and 99th percentile of the episodes matured at t), buys of one ticker within a calendar month of the transaction date are averaged, and the unit's value x is the mean over the month's k distinct tickers.
 
@@ -79,7 +79,7 @@ Approximations: member-months of one member whose 180-day windows overlap are tr
 
 ## Options
 
-Delta-one: no premium, strike or expiry enters the score (leverage inflated the outcome's standard deviation 5 to 30 times and did not improve persistence; measurements in `docs/option-scoring-spec.md`). Call purchase = long, put purchase = short, sold call = a sale, sold put and exercise = excluded. 2026-11-17, snapshot `71ce7f8a`: 448 option episodes (285 call, 163 put; 72 unpriced) among 38,417; every option row is counted once by class and outcome in the `member-score`/`recommend` header. Check 1 (each member once, pp per SD, electronic / all): stock only +0.66 / +0.73; calls long, puts excluded (previous rule) +0.73 / +0.83; signed delta-one (now) +0.78 / +0.89 (SE 0.54 / 0.45). The estimate rises by 0.1 pp/SD with options, well inside one SE; options are 1.2% of episodes. Option-only persistence cannot be estimated (78 member-months of 14 members, SE 8 pp per pp). Two further admissions the same day: rows with `real estate` in the name and a listed ticker (REITs such as ARE, CLNC, ACRE; 131 rows) and Senate rows whose asset name is only a ticker (136 rows).
+Delta-one: no premium, strike or expiry enters the score (leverage inflated the outcome's standard deviation 5 to 30 times and did not improve persistence; measurements in [`docs/option-scoring-spec.md`](option-scoring-spec.md)). Call purchase = long, put purchase = short, sold call = a sale, sold put and exercise = excluded. Snapshot `71ce7f8a` (2026-11-17): `448` option episodes (`285` call, `163` put; `72` unpriced) among `38,417` total episodes (`38,295` prior to final reconciliation). Check 1 (each member once, pp per SD, electronic / all): stock only `+0.66 / +0.73`; calls long, puts excluded `+0.73 / +0.83`; signed delta-one `+0.78 / +0.89` (SE `0.54 / 0.45`). Option-only persistence cannot be estimated (`78` member-months of `14` members, SE `8` pp per pp).
 
 ## Stock signal (additive)
 
@@ -92,9 +92,9 @@ With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long p
 - edge variance = (A_buy + A_put) v + A_sell (v where m > mu)
 - P(alpha_k > mu | trades) = Phi(edge / sqrt(s0^2 + edge variance))
 
-A member counts once per stock, however many rows or dates the member filed. Confidence enters through the posterior mean: a member with little history is shrunk toward mu and adds little. A purchase or sale is active while disclosure date <= as_of <= disclosure date + 90 days (`ACTIVE_DAYS`). A sale counts against the stock only when the seller is above average; a member who bought and sold nets to zero. Members without a posterior add 0. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
+A member counts once per stock: long/put purchases aggregate via `net_side` (so equal call/stock and put purchases cancel), while active sales (`disclosure date <= as_of <= disclosure date + 90 days`, `ACTIVE_DAYS`) run in a separate loop (`sell_pairs_set`). An above-average seller adds `-(m - mu)` (canceling a positive buyer's mean in `edge`, while adding `var` to `edge_var` and keeping `n_buyers` incremented), whereas a below-average seller contributes `0` (so `edge = m - mu < 0` stays negative). Members without a posterior add `0`. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
 
-Each line shows `entry_ref` (mean over distinct buyers of the buyer's mean entry close, the first adjusted close on or after the transaction date), `current` (last adjusted close on or before `as_of`) and `below_entry` (`current <= entry_ref`). This flags stocks trading at or below the members' mean entry price; the ranking stays ordered by edge.
+Each line shows `entry_ref` (mean across members with positive-side episodes of their mean entry close), `current` (last adjusted close on or before `as_of`), and `below_entry` (`current <= entry_ref`). This flags stocks trading at or below members' entry prices; ranking stays ordered by `edge`.
 
 Assumptions: buyers are independent given the stock (herding overcounts; check 3 measures it); a member not buying carries no evidence.
 
@@ -104,20 +104,14 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 
 1. Member persistence. Each member's mean winsorised Q1 over the month's purchases, regressed across members on the z-score of the posterior mean. Fama-MacBeth mean of monthly slopes, Newey-West lag 6 (months of window overlap). Reported with each member counting once per month, and with each member-month weighted by its model precision 1 / (s_u^2 + s_e^2 / k). Months with fewer than 10 members or with tau^2 = 0 are skipped and counted.
 2. Follower capture. The same with Q2 and the disclosure month.
-3. Calibration and adding-up in pp per pp (1 under the model): pooled regression with month fixed effects, month-clustered standard errors. Calibration uses the member cross-sections; adding-up uses, per month and stock, `stock_signal` including active sales, regressed against the mean over distinct buyers of each buyer's mean winsorised underlying excess return, for all stocks and for stocks with at least two buyers.
+3. Calibration and adding-up in pp per pp (1 under the model): pooled regression with month fixed effects, month-clustered standard errors. Calibration uses the member cross-sections; adding-up uses, per month and stock, `stock_signal` including sales bucketed by `transaction_date` calendar month (`member_score_eval.walk_forward`), regressed against the mean over distinct buyers of each buyer's mean winsorised underlying excess return, for all stocks and for stocks with at least two buyers.
 4. Split-half. Members with at least 5 traded months in each half: correlation of the mean of the first half of their months with the mean of the rest, next to the model-implied value.
 
-## Current live run (2026-11-28)
+## Current live run (2026-11-28, snapshot `04477649`)
 
-Snapshot `04477649` (after compacting `58.35M` unserved price rows: `price_generation_values` `72.79M -> 11.77M`, `comparable` `4,515 -> 4,583`, `unknown` `69 -> 1`; unfreezing live tickers under the `2e-2` path tolerance so `OTIS`, `LLY`, `XOM`, `CVX`, `BNY` are current through `2026-11-27`; applying `DWDP`/`KAR` spin-off adjustments; normalizing `175` expiry dates to ISO; reparsing all `1,787` vision-only electronic House filings deterministically; running `refresh --year 2026` and filling `265` tickers):
-
-- **Data quality (purchase rows with person id, resolved ticker, and price series)**: `55,185` of `79,138` (`69.7%`); electronic House + Senate `26,744` of `35,449` (`75.4%`), scanned House `28,441` of `43,689` (`65.1%`). Eligible purchases `57,196` -> `49,748` episodes (`24,991` electronic, `24,757` scanned-only).
-- **Default (`--sources all`, `--benchmark sector`, 180d, `--as-of 2026-11-28`)**:
-  - Hyperparameters: `mu = -0.751 pp`, `tau = 1.620 pp`, member-month shock `3.194 pp`, single purchase `20.112 pp`, winsor `[-55.38, 70.67]`.
-  - Active signal: `675` active purchases (`7` call options), `991` active sales, `549` stocks (`208` seller/put-only hidden, `341` listed). Top `below_entry` stocks: `MTZ` (`edge +0.603 pp`, `expected_excess -0.148 pp`), `BHE` (`+0.589`, `-0.163`), `FSLR` (`+0.207`, `-0.544`), `FITB` (`+0.160`, `-0.592`).
-  - Walk-forward validity (`member-score-eval`, `all`, `sector`, 180d, sales included in check 3): persistence `+0.417 pp/SD` (SE `0.317`, `t = 1.32`, `121` months), precision-weighted `-0.054` (SE `0.208`); follower capture `+0.177` (SE `0.254`), precision-weighted `-0.014` (SE `0.160`); calibration `-0.145` (SE `0.340`); stock adding-up all `-0.292` (SE `0.177`, `22,849` obs), `>= 2` buyers `-0.238` (SE `0.292`, `4,540` obs); split-half Pearson `0.057` (`[-0.114, 0.224]`, implied `0.172`, `134` members).
-- **Electronic only (`--sources electronic`, `--benchmark sector`, 180d)**: `mu = -0.733 pp`, `tau = 1.675 pp`, `309` active purchases, `540` active sales; persistence `+0.517 pp/SD` (SE `0.367`, `t = 1.41`), precision-weighted `+0.041` (SE `0.245`), calibration `0.050` (SE `0.325`), adding-up `>= 2` buyers `+0.334` (SE `0.407`), split-half Pearson `0.035` (implied `0.153`).
-- **Health (`scripts/doctor.py`)**: `3/3 PASS` (`prices.freshness`: `66/3,631` active frozen behind alternate = `1.8%` vs `10%` limit; `house.ingestion.freshness`: `2026-11-24`; `prices.comparable`: `4,583`). Senate eFD returned external Akamai `HTTP 403` on this cloud IP (latest Senate disclosure remains `2026-10-01`).
+- **Data quality (purchase rows with person id, resolved ticker, and price series):** `55,185` of `79,138` (`69.7%`); electronic House + Senate `26,744` of `35,449` (`75.4%`), scanned House `28,441` of `43,689` (`65.1%`). Eligible purchases `57,196` -> `49,748` episodes (`24,991` electronic, `24,757` scanned-only).
+- **Default (`--sources all`, `--benchmark sector`, 180d, `--as-of 2026-11-28`):** `mu = -0.751 pp`, `tau = 1.620 pp`, member-month shock `3.194 pp`, single purchase `20.112 pp`, winsor `[-55.38, 70.67]`; `675` active purchases (`7` call options), `991` active sales, `549` stocks (`341` listed, `208` seller/put-only hidden). Walk-forward validity: persistence `+0.417 pp/SD` (SE `0.317`, `121` months), precision-weighted `-0.054` (SE `0.208`); follower capture `+0.177` (SE `0.254`); calibration `-0.145` (SE `0.340`); stock adding-up `-0.292` (SE `0.177`); split-half `0.057` (`[-0.114, 0.224]`, implied `0.172`).
+- **Electronic only (`--sources electronic`, `--benchmark sector`, 180d):** `mu = -0.733 pp`, `tau = 1.675 pp`; persistence `+0.517 pp/SD` (SE `0.367`), precision-weighted `+0.041` (SE `0.245`), calibration `0.050` (SE `0.325`), split-half `0.035` (implied `0.153`). Health (`scripts/doctor.py`): `3/3 PASS` (`1.8%` frozen price series vs `10%` limit; `4,583` comparable).
 
 ## Results
 
@@ -166,7 +160,7 @@ Mapping, from House Rule X and Senate Rule XXV, restricted to committees whose j
 
 Purchases inside a committee's jurisdiction are not better than the member's other purchases; the point estimates are negative. Against SPY they look significantly worse; the gap between the SPY rows and the sector rows (about 2.3 pp) is the return of the mapped sectors themselves, not of the members' choices within them. The interval for the sector-adjusted difference, about -3.7 to +1.5 pp, does not exclude an edge of 1 pp. The 2026-11-08 contrast on the previous design (+0.82 pp, CI [-0.43, +2.08], 90 days, a different crosswalk) is not reproduced.
 
-Horizon and benchmark on snapshot `b411cf63` (`measure_90.log`, `measure_180.log`, `measure_365.log`; check 1 each member once, precision-weighted in brackets):
+Horizon and benchmark on snapshot `b411cf63` (check 1 each member once, precision-weighted in brackets):
 
 | Horizon | electronic, sector | electronic, SPY | electronic, beta-adjusted | all, sector | all, SPY |
 |---|---|---|---|---|---|
@@ -174,161 +168,43 @@ Horizon and benchmark on snapshot `b411cf63` (`measure_90.log`, `measure_180.log
 | 180 days | +0.56, SE 0.40 (+0.11, SE 0.26) | +1.05, SE 0.56 (+0.83, SE 0.41) | +0.59, SE 0.47 (+0.51, SE 0.34) | +0.43, SE 0.35 (-0.04, SE 0.21) | +0.93, SE 0.43 (+0.57, SE 0.32) |
 | 365 days | +0.56, SE 1.00 (-0.09, SE 0.85) | +1.95, SE 1.18 (+1.27, SE 1.07) | +1.40, SE 0.97 (+0.57, SE 0.86) | +0.21, SE 0.69 (-0.34, SE 0.50) | +1.75, SE 0.86 (+1.20, SE 0.79) |
 
-At 365 days against the sector benchmark stock adding-up is negative: -0.72, SE 0.13 (electronic) and -0.46, SE 0.14 (all); calibration -0.37, SE 0.22 and -0.20, SE 0.25. Stocks bought by members with a high sector-adjusted score went on to trail their sector. At 90 days the sector-adjusted check has 62 usable months against 110 under SPY; the rest have too few members or no detected spread between members. No horizon shows sector-adjusted persistence.
+At 365 days against the sector benchmark, stock adding-up is negative (`-0.72` electronic, `-0.46` all), and no horizon (30–365d across `b411cf63` and `71ce7f8a`) shows sector-adjusted persistence. **Positive control** (`71ce7f8a`, SPY, 180d electronic): injecting a constant `N(0, 1.5 pp)` member effect moves persistence from `+0.81` to `+1.35 pp/SD` (`t = 3.1`; precision-weighted `+1.21, t = 3.5`) and calibration to `0.54`, confirming the evaluation detects effects of that scale.
 
-Horizon variants on the previous snapshot `71ce7f8a`, SPY, check 1 with each member once (`--horizon`):
+### Sensitivity sweep (snapshot `9639346a`, ~170 runs + 768-run clean-room check)
 
-| Horizon | electronic | all | months with tau^2 = 0 (electronic) |
-|---|---|---|---|
-| 30 days | -0.12, SE 0.13 | -0.00, SE 0.09 | 70 of 140 |
-| 90 days | +0.12, SE 0.26 (precision-weighted -0.14, SE 0.21) | +0.10, SE 0.24 (-0.17, SE 0.14) | 45 of 136 |
-| 180 days | +0.81, SE 0.55 (+0.51, SE 0.39) | +0.92, SE 0.47 (+0.50, SE 0.28) | 21 of 132 |
-| 365 days | +1.82, SE 1.21 (+0.89, SE 0.97) | +2.15, SE 1.02 (+1.04, SE 0.85) | 2 of 126 |
+None reached Bonferroni significance (`|t| > 3.6`), and the pattern holds across variations:
 
-At 365 days adding-up is negative for stocks with at least two buyers (-0.45, SE 0.24) and the split-half correlation is 0.11 against an implied 0.43.
-
-Positive control (snapshot `71ce7f8a`, SPY; not rerun on `b411cf63`): adding a constant N(0, 1.5 pp) member effect to the real 180-day outcomes (electronic) moves persistence from +0.81 to +1.35 pp/SD (t 3.1; precision-weighted +1.21, t 3.5) and calibration to 0.54 (t 3.5). The evaluation finds an effect of that size when it is there; one much smaller than 1.5 pp per 180 days would not be seen.
-
-### Variants tried (2026-11-17, about 170 persistence regressions)
-
-Empirical sweep on snapshot `9639346a`; slope in pp per SD of score, equal weight per member and month, t in brackets; "member-month" and "episode" are the unit of the score's history. With this many correlated tests about eight |t| > 2 are expected by chance; more were seen and almost all are positive, at 180 days. None reaches the Bonferroni level (|t| > 3.6).
-
-| Variant | member-month unit | episode unit |
-|---|---|---|
-| 30 days, SPY | +0.10 (1.0) | +0.14 (1.5) |
-| 60 days | -0.15 (-0.8) | +0.10 (0.6) |
-| 90 days | -0.05 (-0.2) | +0.20 (0.9) |
-| 120 days | +0.28 (0.9) | +0.43 (1.5) |
-| 180 days | +0.71 (1.5) | +0.97 (2.4) |
-| 270 days | +0.81 (1.1) | +1.06 (1.5) |
-| 365 days | +1.54 (1.7) | +1.58 (1.7) |
-| 90 days, beta-adjusted / no benchmark / best-correlated sector ETF | -0.11 (-0.6) / +0.03 (0.1) / -0.26 (-1.3) | sector -0.04 (-0.2) |
-| 180 days, beta / none / sector | +0.49 (1.1) / +0.56 (1.4) / +0.22 (0.7) | +0.68 (1.8) / n.a. / +0.65 (2.1) |
-| 365 days, beta / none / sector | +0.88 (1.6) / +1.28 (1.6) / -0.49 (-1.1) | sector -0.18 (-0.4) |
-| Dollar-weighted (band midpoint), 90 / 180 / 365 | -0.03 (-0.1) / +0.67 (1.4) / +1.39 (1.5) | |
-| 90 days: self-owned only / spouse, joint, child | -0.13 (-0.4) / -1.01 (-2.8) | |
-| 90 days: no winsorising / raw member mean as score / at least 10 units / quarter units | -0.57 (-1.3) / +0.08 (0.3) / -0.22 (-0.9) / -0.15 (-0.7) | |
-| 90 days: without member-months over 50 buys / without the two largest members | +0.05 (0.2) / -0.07 (-0.3) | |
-| Outcome months 2015-2019 / 2020 on, 90 days | | -0.08 (-0.3) / +0.43 (1.5) |
-| Outcome months 2015-2019 / 2020 on, 180 days | | +0.04 (0.1) / +1.63 (2.9) |
-| Round trip to next sale, cap 365 days: raw / scaled by sqrt(days/90) / sold positions only | +0.64 (1.2) / +0.98 (2.3) | +0.66 (1.3) / +1.15 (2.5) / +2.35 (2.6) |
-| Sales as skill (minus the excess after the sale), 90 / 180 | -0.09 (-0.4) / +0.05 (0.1) | -0.23 (-1.0) / -0.32 (-0.9) |
-| Buys and sales pooled, 90 / 180; pooled history predicting buys | +0.13 (0.7) / +0.11 (0.6); -0.07 (-0.3) / +0.16 (0.6) | |
-| Q1-90 score predicting follower return over 30 / 90 / 180 days | -0.02 (-0.2) / -0.09 (-0.4) / +0.34 (0.9) | |
-| Electronic House + Senate, 90 / 180 / 365 | +0.10 (0.4) / +0.59 (1.1) / +1.94 (1.7) | +0.33 (1.4) / +1.00 (2.3) / +1.73 (1.6) |
-| Parser-read electronic House + Senate | +0.22 (0.7) / +0.47 (1.1) / +2.17 (2.3) | +0.60 (1.6) / +0.63 (1.2) / +2.13 (2.2) |
-| Vision-read electronic House only | +0.13 (0.3) / -0.31 (-0.4) / -0.43 (-0.2) | +0.39 (1.2) / +0.70 (1.2) / -0.99 (-0.8) |
-| Scanned House only (11 to 23 months) | -0.83 (-1.0) / -0.18 (-0.2) / -2.35 (-1.3) | -0.24 (-0.4) / -0.64 (-0.7) / -1.63 (-1.2) |
-
-Weighting and benchmark at long horizons (78 runs; score = the member's weighted past mean without shrinkage; slope with t, then chronological split-half correlation of member means). An independent clean-room recomputation (768 runs) found the same pattern: null at 90 days, positive amount-weighted estimates at 180 and 365 days.
-
-| 180 days, all sources | vs SPY | beta-adjusted | vs best-correlated sector ETF |
-|---|---|---|---|
-| Equal weight | +0.86 (2.1), r 0.18 | +0.80 (2.2), r 0.13 | +0.54 (1.6), r 0.09 |
-| Amount weight | +1.27 (2.9), r 0.26 | +1.28 (3.1), r 0.22 | +0.60 (1.7), r 0.18 |
-| Amount weight without positions of $250k or more (391 episodes, 46% of dollars) | +0.93 (2.3), r 0.30 | +0.95 (2.5), r 0.28 | +0.49 (1.4), r 0.23 |
-| Amount weight without positions of $50k or more | +0.82 (2.1), r 0.28 | +0.75 (2.1), r 0.18 | +0.60 (1.7), r 0.20 |
-| Amount capped at $50k / log amount | +1.12 (2.5) / +0.90 (2.2) | +1.11 (2.7) / +0.84 (2.3) | +0.58 (1.7) / +0.54 (1.6) |
-
-| Other cells | vs SPY | beta-adjusted | sector ETF |
-|---|---|---|---|
-| 180 days, electronic + Senate: equal / amount / amount without $250k+ | +0.77 (1.6) / +1.06 (2.1) / +0.73 (1.5) | +0.62 (1.4) / +1.01 (2.0) / +0.69 (1.4) | +0.58 (1.5) / +0.48 (1.1) / +0.43 (1.0) |
-| 365 days, all: equal / amount / amount without $250k+ | +0.77 (0.9) / +0.70 (1.0) / +0.51 (0.7) | +0.57 (1.0) / +0.78 (1.4) / +0.46 (0.8) | -0.38 (-0.6) / -0.70 (-1.5) / -0.86 (-1.9) |
-| 365 days, electronic + Senate: equal / amount | +1.12 (1.2) / +0.56 (0.8) | +0.98 (1.3) / +0.61 (0.9) | +0.11 (0.2) / -0.62 (-1.1) |
-| 90 days, all: equal / amount | -0.01 (-0.0) / +0.17 (0.7) | -0.04 (-0.2) / +0.18 (0.8) | -0.11 (-0.5) / -0.09 (-0.4) |
-
-What the variants say:
-
-- No persistence up to 90 days under any benchmark, weighting, owner split or unit.
-- At 180 days the estimate is positive, survives a beta adjustment and the removal of the largest positions (t 2.1 to 2.5 on all sources, 1.0 to 1.5 on the electronic set), and is halved by a sector benchmark (t 1.1 to 1.7). At 365 days it turns negative against a sector benchmark. What persists at long horizons is in good part sector tilt.
-- Amount weighting adds about 0.4 pp/SD at 180 days, a third of it from 391 positions. It is not used: band midpoints are coarse, 46% of the dollars sit in 1% of episodes, and the gain is within one standard error.
-- Sales and pooled buys and sales add nothing; the clean-room run found the sign reverses at 365 days when sales are added.
-- The round-trip numbers reflect the exit rule, not information.
-- Data source: scanned-only is noise; electronic + Senate looks like the combined data. Scan errors do not explain the 90-day null.
-- In aggregate the purchases do not beat SPY (calendar-month mean excess: 30 days -0.02, 90 days +0.51, 180 days -0.05, 365 days +0.58 pp; none with |t| > 1).
-
-### Audit of the path (2026-11-17)
-
-- Return arithmetic: all 33,940 priced 90-day episodes recomputed independently from the served closes; largest difference 0.0, no entry or exit date differs.
-- Positive control through the previous evaluation code: a planted 1.5 pp member effect gave +1.46 pp/SD, t 10.2. The null at 90 days was not produced by the evaluation.
-- Rows treated as independent (fixed above; 13-fold overstatement of precision in months with 100 or more purchases).
-- Removed: the 10-unit minimum history in the persistence check (a threshold; with it -0.22, without -0.05), the raw-edge fallback ranking and its second edge formula in `recommend`, the per-row calendar loop `score_trades` (130 s per run; the evaluation now takes about 20 s per source set).
-- Price loss: 3,517 of 38,084 purchase episodes are in tickers with no price series at all (delisted names such as WBA, UTX, TWTR, AGN, CELG, ATVI; acquisition targets are exactly where information would pay); 87 episodes fail price-generation certification although both closes exist. Snapshot `b411cf63`, after the delisted series were imported and with terminal exits: 3,367 of 44,067 episodes have a missing price and 128 are non-comparable at 180 days.
-- Row loss before scoring: 21,025 of 70,720 purchase rows have no ticker (about 19,000 are named companies in scanned filings); 371 Senate rows carry the ticker in the asset name and are rejected as `rejected_ticker_origin`; 131 purchases are rejected by the `real estate` token although they are listed REITs (ARE, CLNC, ACRE); 138 rows have the parser token `STATUS` as ticker.
+- No persistence up to 90 days under any benchmark, weighting, owner split, or unit (`SPY 30d +0.10`, `60d -0.15`, `90d -0.05`).
+- At 180 days, equal/amount-weighted estimates are positive against `SPY` (`+0.86` / `+1.27`, `t = 2.1` / `2.9`) and beta-adjusted benchmarks (`t = 2.2` / `3.1`), halve against sector (`+0.54` / `+0.60`, `t = 1.6` / `1.7`), and flip negative at 365 days against sector (`-0.38` / `-0.70`) and on scanned-only filings.
+- Sales and pooled buys/sales add nothing; in aggregate purchases do not beat `SPY` (30–365d calendar-month mean excess within `[-0.05, +0.58] pp`, all `|t| < 1`). Snapshot `b411cf63` retains `3,367` missing-price episodes and `128` non-comparable episodes at 180d.
 
 ## Hunt: per-member search with a frozen confirmation (2026-11-18)
 
-Question: are there individual members whose trades are informed, hidden from the pooled tests above by about 400 uninformed members and by long horizons? And if the search finds some, is that more than the same search finds in noise? This is a measurement. It decides nothing about what `recommend` prints.
+Evaluated across snapshot `e7a1e9db` joined with EDGAR 8-K filings (`2,221` issuers, `270,282` filings); retired search scripts were removed after measurement:
 
-Evaluated across snapshot `e7a1e9db` joined with EDGAR 8-K filings (2,221 issuers, 270,282 filings; 76% of electronic trades are in a covered ticker); the retired one-off search scripts were removed after the measurement was recorded.
-
-### Protocol
-
-1. Split by disclosure date. Discovery: disclosed before 2023-01-01 (electronic House and Senate: 29,668 priced trades, 146 members with at least 10). Confirmation: disclosed on or after (17,001 priced trades). Discovery and placebo searches never loaded confirmation trades.
-2. Freeze: frozen parameter/target specification (sha256 `10359a52…4f6c`, committed before confirmation was run), holding the statistics, member list with discovery evidence, three tests, and their alphas (family 0.05).
-3. Confirmation was run once. Nothing was re-tuned afterwards.
-4. Placebo for the search: the whole discovery search, unchanged, on 60 data sets in which every member's trades are moved together by a random 3 to 24 months, and on 40 in which every (member, stock) is replaced by a random stock of the same sector priced on the same dates.
-5. Controls: documented cases looked up without tuning, and planted informed members.
-
-### Statistics
-
-- Trade score X, per horizon h = 5, 10, 20, 60 sessions: the stock's return in excess of its sector ETF from the entry close, divided by the stock's trailing 120-session volatility, turned into a normal score among all priced stocks of the same sector on the same session. A random same-sector stock on the same date has X ~ N(0, 1). Signed +1 for a purchase, -1 for a sale or a purchased put. Sales count (as avoidance).
-- Member statistic T: weighted mean of signed X (`mean`), or the weighted share of trades in the top 5% (`hit`, for a few large wins among many trades). A member-month with k trades weighs k / (1 + 0.1 (k - 1)).
-- Null: all the member's trades moved together by k sessions, h < |k| <= 504 (same stocks, other dates; dependence between the member's trades is kept). Z = (T(0) - max(c0, mean over moves)) / sd over moves, c0 the random-stock centre (0, or 0.05 for `hit`). A member must beat both nulls.
-- Cells per member (up to 41): `mean` and `hit` for purchases, sales and both at the four horizons; at 20 sessions the subsets large (at least $50k and above the member's median), first position in the stock, filed later than 45 days, options, spouse or child, committee jurisdiction (mapping of the committee test above), day with at most two tickers; trades followed within 10 sessions by an 8-K with item 1.01/2.01, within 5 by item 2.02 (earnings), within 10 by 7.01/8.01; the share of purchases followed by a 1.01/2.01 8-K; and market timing (`mkt`: the signed normal score of SPY's own return over 20 and 60 sessions, which the sector-adjusted score removes; a sale before a market fall counts here).
-- Member p-value, calibrated on the placebo runs because the normal approximation fails in the tail (hit rates on 10 trades): a cell's p is the share of placebo cells of the same statistic and month-count bin with a Z at least as large; a member's p is the share of placebo members with a similar number of cells whose best cell is at least as extreme. Benjamini-Hochberg across the 146 members at q = 0.10.
-- The same cells pooled over all members (174 cells, also split into members with 100 or more trades a year, 20 of 146, and the rest).
-
-Not searched: FDA decisions and contract awards as such (no free dated source; they are inside 8-K 7.01/8.01), premiums or strikes of options.
+1. **Split & freeze:** Discovery (`disclosure < 2023-01-01`: `29,668` priced trades, `146` members `>= 10` trades) vs untouched Confirmation (`>= 2023-01-01`: `17,001` trades), with frozen parameters (`sha256` `10359a52`, family alpha `0.05`) and 60 date-move / 40 random-stock placebos across up to `41` cells per member (normal-score sector-excess returns over `h ∈ {5, 10, 20, 60}` sessions plus 8-K and market-timing cells).
 
 ### Discovery and placebo
 
 | Count | Real data | Date-move placebo, 60 runs | Random-stock placebo, 40 runs |
 |---|---|---|---|
 | Members flagged at q 0.10 (calibrated) | 0 | 0 in 56 runs, 1 in 3, 2 in 1 | 0 in 37 runs, 1 in 1, 2 in 2 |
-| Members with p < 0.05 | 14 (7 without market-timing cells) | mean 7.1, 95th percentile 11, max 13 | mean 7.2, max 13 (no market-timing cells) |
+| Members with p < 0.05 | 14 (7 without market-timing cells) | mean 7.1, max 13 | mean 7.2, max 13 (no market-timing cells) |
 | Members with p < 0.01 | 4 (3) | mean 1.4, max 5 | mean 1.4, max 5 |
-| Uncalibrated: members with a cell at q 0.10 (normal p, BH over 3,700 cells) | 9 | mean 4.7, max 13 | mean 5.8, max 17 |
-| Uncalibrated: largest Z | 5.28 | mean 5.10, max 7.70 | mean 4.74, max 7.81 |
-| SD across members of Z, both sides, 20 sessions | 1.10 | mean 0.99, max 1.19 | mean 1.02, max 1.14 |
+| Uncalibrated (BH over 3,700 cells, q 0.10) | 9 | mean 4.7, max 13 | mean 5.8, max 17 |
 
-No member is flagged. The naive version of this search (normal p-values) names 9 members in the real data and 5 to 6 on average, up to 17, in data that cannot hold information: that is the overfitting multiple-testing counterarguments predict, measured. The smallest member p-values: Peter Welch 0.003 (13 trades inside his committees' sectors; he also has the third-smallest p in the scanned set on different rows), Kathy Manning 0.007, Kathy Castor 0.009, Jim Banks 0.010; with 146 members 1.5 values below 0.01 are expected.
-
-One count is above every placebo run: 14 members below 0.05 against at most 13 in 60 runs. All of the excess is in market-timing cells (7 members without them, placebo mean 7.2). Those cells are not independent across members: many members bought in March and April 2020. The pooled market-timing cell, whose null moves all members together, has Z 1.2 (purchases, 20 sessions) to 1.6 (both sides, 60 sessions). It is a common date, not a set of informed members.
-
-Pooled cells: none of 174 below 0.01; 4 below 0.05 (8.7 expected). The smallest: sales and purchases followed within 10 sessions by a 1.01/2.01 8-K (4.6% against 4.0% on moved dates, Z 2.0 each), trades inside committee jurisdiction at 20 sessions (score +0.061, Z 1.85), option sales at 10 sessions. All members pooled, the score is slightly below both nulls at every horizon (Z -1.0 to -2.5): on average the trades are timed a little worse than the same stocks on other dates. Large trades, first positions, late filings, family owners, single-ticker days, high- and low-volume members: nothing (all p > 0.18).
-
-Scanned filings, separately (23,888 discovery trades, 35 members, uncalibrated): 2 members with a cell at q 0.10, largest Z 3.61; placebo runs on the same rows (15 of each kind) average 1.4 to 1.7 members, largest Z 6.5.
+No member survives placebo calibration at `q = 0.10`. The `14` members below `0.05` collapse to `7` (matching placebo mean `7.2`) once March–April 2020 market timing is removed, and pooled cells show zero significant hits.
 
 ### Confirmation (run once, frozen file `10359a52`)
 
 | Test | Result | Decision at the frozen alpha |
 |---|---|---|
-| 1. The 10 members with the smallest discovery p that have confirmation trades, each in its best cell; Stouffer Z over the 6 with at least 10 trades in the cell | Z +0.39; p 0.35 (normal), 0.41 (400 placebo moves) | not confirmed (alpha 0.015) |
-| 2. Continuity: Spearman correlation across 47 members of the discovery and confirmation Z (both sides, 20 sessions) | +0.011; permutation p 0.48 | not confirmed (alpha 0.015) |
-| 3a. Pooled: purchases followed within 10 sessions by a 1.01/2.01 8-K | 4.11% against 3.56% on moved dates, Z 1.81; p 0.035 | not confirmed (alpha 0.0067) |
-| 3b. Pooled: sales followed by such an 8-K | Z 0.55; p 0.29 | not confirmed |
-| 3c. Pooled: committee jurisdiction, 20 sessions | score +0.060, Z 1.20; p 0.115 | not confirmed |
+| 1. Top 10 discovery members (6 with `>= 10` confirmation trades) | `Z +0.39`; `p 0.35` (normal), `0.41` (placebo) | not confirmed (`alpha 0.015`) |
+| 2. Continuity across 47 members (20-session Z Spearman) | `+0.011`; `p 0.48` | not confirmed (`alpha 0.015`) |
+| 3a. Pooled purchases before 1.01/2.01 8-K | `4.11%` vs `3.56%`, `Z 1.81`; `p 0.035` | not confirmed (`alpha 0.0067`) |
+| 3b / 3c. Pooled sales before 8-K / committee jurisdiction | `Z 0.55` (`p 0.29`) / `Z 1.20` (`p 0.115`) | not confirmed |
 
-Per member in test 1 (discovery Z, confirmation Z): Manning market timing 3.72, -0.92; Keating hit rate of purchases 4.58, +0.81; Hern large trades 2.85, -1.57; Franklin 3.26, +0.12; Carol Miller sales at 5 sessions 2.71, +1.17; Doggett 2.42, +1.34; Mark Green, Dingell, Lee, Tuberville: fewer than 10 confirmation trades in the cell.
-
-Power: had the six members kept their discovery effect, the expected Stouffer Z was 9.6, and 4.8 at half of it; the test would have passed with probability above 0.99 in both cases. The discovery effects did not carry forward at all, which is what selection from noise looks like. Test 2 has 47 members and detects a rank correlation of about 0.4 with 80% probability; a correlation below that is not excluded. Tests 3a and 3c point the same way in both periods (Z 2.0 then 1.8; 1.85 then 1.2) and fail the frozen alphas; there is no third period to test them on, so they stay hints. A later look at them is a new frozen round with this one counted.
-
-### Controls
-
-Documented cases, discovery set (member p; best cell): Kevin Hern 0.07, Mark Green 0.10, Tommy Tuberville 0.21, David Perdue 0.30, Kelly Loeffler 0.33 (her sales of January and February 2020: market timing at 20 sessions Z 1.2, at 60 sessions -0.2, the rebound is inside the window), Brian Mast 0.33, Josh Gottheimer 0.34, Dan Crenshaw 0.50 (purchases of March 2020: market timing Z 2.0), Pat Fallon 0.68, Tom Malinowski 0.74, Nancy Pelosi 0.76 (options alone Z -0.9), James Inhofe 0.92, Marjorie Taylor Greene 0.96. None is flagged and none is below 0.05: sensitivity 0 of 13. Not testable: Richard Burr and Dianne Feinstein have no rows in the database at all (a capture gap in the Senate data: 61 senators are present); Chris Collins (4 rows) and Tom Price (108 rows) are only in scanned filings, and Innate Immunotherapeutics has no price series; Steve Buyer left Congress in 2011, before the data starts.
-
-Planted members (6 runs per level, 10 members per run in random-stock placebo data; an informed trade is a same-sector stock from the top decile of the next 20 sessions, median +17 pp against its sector):
-
-| Share of the member's trades that are informed | Flagged at q 0.10 | By number of trades: 30-60 / 61-150 / 151-400 / over 400 |
-|---|---|---|
-| 10% | 10% | 0% / 6% / 11% / 30% |
-| 20% | 57% | 7% / 38% / 82% / 100% |
-| 40% | 100% | 100% in every group |
-
-### Reading
-
-The search finds no member whose record differs from noise, the best candidates did not repeat after 2022, and across members the timing of trades before 2023 says nothing about the timing after (correlation 0.01). A member who trades on information in two of five trades would have been found every time; one in five, more often than not if the member has over 150 trades. What this cannot exclude: a member with a handful of informed trades inside a small or uninformed record (10% of trades, or 20% of fewer than 60), trades that were never disclosed or are in the 25% of rows without ticker or price, market-wide timing on a single date (Loeffler's kind: one event is one observation), and members missing from the data (Burr, Feinstein). The hypothesis that an informed member trades on information continuously is the version this test has power against, and the data does not show it. Nothing is added to the member score or the stock signal.
+**Planted-member power (`10` members/run × 6 runs):** detection at `q = 0.10` is `100%` when 40% of trades are informed, `57%` at 20% (`82%` for `151–400` trades, `100%` for `> 400`), and `10%` at 10%. Thus the search detects continuous informed trading (`>= 20%` informed with large records) while finding zero replicable member skill in the real data. Nothing is added to `member_score` or `stock_signal`.
 
 ## First-principles falsification suite (2026-11-29, snapshot `04477649`)
 
@@ -342,7 +218,6 @@ Pre-registered falsification tests on snapshot `04477649` to test whether altern
   - Contrarian shorting of large discretionary buys / bottom-quartile performers: loses `-10.5%`/yr Pre-2022; lone positive 2022+ cell collapses to `NWt +0.37` vs Sector removing `TSLA` + `LBRDK`.
 - **SEC Form 4 opportunistic corporate insiders (`2016q1`–`2026q1`, 41 SEC DERA bulk quarters, `331,827` events on `2,988` comparable snapshot tickers, monthly rebalance, 20 bps RT)**: **KILL**. In 2022+ OOS, All Opportunistic `>= $50k` returns `-8.35%`/yr vs SPY (`NWt -1.99`); C-suite/Officer `>= $50k` returns `-4.54%` (`NWt -0.77`); best cluster (`C_Cluster3_CorpOpp_NoSell`, `14.1` stocks/mo) returns `+4.97%` ExSPY (`NWt +0.46`) and collapses to `-0.05%` (`NWt 0.00`) removing top 2 stocks (`AMLX`, `MARA`); L-S loses `-1.34%` to `-1.85%`/yr full sample.
 
-## Earlier results (previous design, 90 days, units per person, ticker and 90-day block)
+## Earlier results (previous design, 90 days, unclustered units)
 
-- 2026-11-17, snapshot `9639346a`: persistence -0.025 pp/SD, SE 0.137, CI [-0.29, +0.24], 135 months; adding-up -0.10, CI [-0.75, +0.55]; split-half Pearson 0.07 (implied 0.26).
-- 2026-11-08, snapshot `aa9996d8`: persistence -0.137, CI [-0.463, +0.190]; log excess without winsorising -0.114, CI [-0.889, +0.662]; committee-jurisdiction contrast +0.82 pp, CI [-0.43, +2.08]; old tool rule (at least 3 buyers in 28 days) +2.30 pp per 90 days (t 2.11) in the July version, +1.27 (t 0.65) in the August version. Both were removed on 2026-11-09.
+Snapshots `9639346a` (2026-11-17) and `aa9996d8` (2026-11-08): persistence `-0.025 pp/SD` (SE `0.137`, CI `[-0.29, +0.24]`) and `-0.137` (`[-0.463, +0.190]`); adding-up `-0.10`; split-half `0.07` (implied `0.26`).

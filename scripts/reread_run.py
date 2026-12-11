@@ -5,7 +5,7 @@ Usage:
                                  [--stats-csv PATH] [--wait-seconds 600]
 
 DOC_IDS_FILE lists one doc id per line, in the order to read. Provider settings come from
-~/.config/ptr-backlog/env (sourced by the caller); nothing about them is printed.
+environment variables such as VISION_B_API_KEY; nothing about them is printed.
 
 Per batch: take the writer lock, re-read the batch's filings (analyzer.ocr.reread), publish one
 snapshot, release the lock. A batch that stops on three failed reads in a row waits and resumes with

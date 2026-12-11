@@ -32,9 +32,9 @@ from analyzer.price_source import (
     publish_price_generation_certification,
 )
 
-DEFAULT_DATABASE = Path("/home/ubuntu/insider-trading/data/congress.duckdb")
+DEFAULT_DATABASE = Path(__file__).resolve().parents[1] / "data" / "congress.duckdb"
 _READ_BATCH = 100
-DEFAULT_CHANGE_LOG = Path("/tmp/opencode/reco-20261025/fix-w1/state-changes.json")
+DEFAULT_CHANGE_LOG = Path(__file__).resolve().parents[1] / "data" / "logs" / "state-changes.json"
 
 
 def _read_certifications(connection):

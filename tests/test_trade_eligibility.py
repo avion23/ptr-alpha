@@ -130,7 +130,8 @@ def test_equity_guard_rejects_corporate_securities_marker(description):
         ("ETHE", "Grayscale Ethereum Trust ETF (ETHE) [ST]", False),
         ("FBTC", "Fidelity Wise Origin Bitcoin Fund (FBTC) [ST]", False),
         ("NVDA", "Nvidia Class A Common Stock [ST]", True),
-        ("IBIT", "Apple Inc. Class A Common Stock [ST]", True),
+        # IBIT is a listed ETF in listed_securities(), so it is rejected even with [ST].
+        ("IBIT", "Apple Inc. Class A Common Stock [ST]", False),
         ("BTCM", "Bitcoin Mining Co Class A Common Stock [ST]", True),
     ],
 )

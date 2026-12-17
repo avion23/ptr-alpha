@@ -78,6 +78,7 @@ _HEADER_NAME_MAP = {
 }
 _REQUIRED_HEADERS = {"transaction_date", "owner", "asset_name", "tx_type", "amount"}
 _EQUITY_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
+_WHEN_ISSUED_SUFFIX_RE = re.compile(r"[.-]WI$")
 _NON_EQUITY_RE = re.compile(
     r"(?:RATE\s*/?\s*COUPON|\bBONDS?\b|\bNOTES?\b|\bDEBENTURES?\b|"
     r"\bTREASUR(?:Y|IES)\b|\bMUNICIPAL\b|\bMUNI\b|"
@@ -517,12 +518,20 @@ class SenateEFDSource:
         return bool(_NON_EQUITY_RE.search(asset_name))
 
     @classmethod
+    def _is_valid_equity_symbol(cls, symbol: str | None) -> bool:
+        return bool(
+            symbol
+            and _EQUITY_TICKER_RE.fullmatch(symbol)
+            and not _WHEN_ISSUED_SUFFIX_RE.search(symbol)
+        )
+
+    @classmethod
     def _resolve_ticker(
         cls, ticker_raw: str, asset_name: str, asset_type: str
     ) -> tuple[str | None, str | None, TickerOrigin]:
         raw = (cls._provenance_text(ticker_raw) or "").upper()
         if raw and raw != "--":
-            if not _EQUITY_TICKER_RE.fullmatch(raw):
+            if not cls._is_valid_equity_symbol(raw):
                 return None, None, TickerOrigin.INVALID
             return raw, None, TickerOrigin.OFFICIAL
 
@@ -535,8 +544,8 @@ class SenateEFDSource:
         inferred = inferred.strip().upper()
         if inferred in _RESERVED_INFERRED_TICKERS:
             return None, inferred, TickerOrigin.INVALID
-        if not _EQUITY_TICKER_RE.fullmatch(inferred):
-            return None, inferred, TickerOrigin.INVALID
+        if not cls._is_valid_equity_symbol(inferred):
+            return None, None if _WHEN_ISSUED_SUFFIX_RE.search(inferred) else inferred, TickerOrigin.INVALID
 
         asset_class = cls._normalize_instrument_type(asset_type)
         if asset_class in {"stock", "fund", "call", "put"}:
@@ -1192,10 +1201,8 @@ class SenateEFDSource:
                     f"Unknown Senate ticker_origin: {row.ticker_origin!r}"
                 ) from None
 
-            ticker_is_valid = bool(ticker and _EQUITY_TICKER_RE.fullmatch(ticker))
-            candidate_is_valid = bool(
-                candidate and _EQUITY_TICKER_RE.fullmatch(candidate)
-            )
+            ticker_is_valid = cls._is_valid_equity_symbol(ticker)
+            candidate_is_valid = cls._is_valid_equity_symbol(candidate)
             if origin in {
                 TickerOrigin.OFFICIAL,
                 TickerOrigin.ASSET_DESCRIPTION,

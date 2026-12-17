@@ -26,7 +26,7 @@ from pathlib import Path
 
 import duckdb
 
-from analyzer.asset_ticker_map import _without_account_metadata, asset_reason
+from analyzer.asset_ticker_map import _without_account_metadata, asset_reason, has_llc_marker
 from analyzer.persistence.price_repository import PriceRepository
 from analyzer.issuer_resolution import IssuerCatalog, IssuerNameResolver, description_class, symbol_key
 from analyzer.listings import ListedSecurity, listed_securities
@@ -35,11 +35,15 @@ from analyzer.name_directory import NameDirectory, name_tokens
 METHOD_VERSION = "name-fill-v3"
 _JUNK = re.compile(r"\b(?:COM|CMN|NEW|DEL|STOCK|COMMON|CORPORATI|REIT|CL|CLM|UNSOLICITED|SHS|CO|INC|INCORPORATED|CORP|CORPORATION|COMPANY|LTD|LIMITED|PLC|ADR|SPONS\w*|ORD|THE)\b")
 _ABBREV = (("INTL", "INTERNATIONAL"), ("FINL", "FINANCIAL"), ("TECHS", "TECHNOLOGIES"), ("TECH", "TECHNOLOGY"),
-           ("PHARMA", "PHARMACEUTICALS"), ("HLDGS", "HOLDINGS"), ("GRP", "GROUP"))
+           ("PHARMA", "PHARMACEUTICALS"), ("HLDGS", "HOLDINGS"), ("HLDGCO", "HOLDINGS"),
+           ("HLDG", "HOLDINGS"), ("HOLDING", "HOLDINGS"), ("GRP", "GROUP"))
 
 
 def normalise_name(text: str) -> str:
-    text = re.sub(r"\[[^\]]*\]|\([^)]*\)|/[^/]*/", "", _without_account_metadata(text)).upper()
+    cleaned = re.sub(r"/THE\b", " ", _without_account_metadata(text), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bOP(?=\s*,?\s*(?:LLC|L\.?P\.?|LP)\b)", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(CLASS|CL\.?)(?:\s+\1\b)+", r"\1", cleaned, flags=re.IGNORECASE)
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)|/[^/]*/", "", cleaned).upper()
     for short, full in _ABBREV:
         text = re.sub(rf"\b{short}\b", full, text)
     # GROUP/HOLDINGS are kept: 'Compass Group PLC' must not match 'Compass, Inc.' (COMP).
@@ -117,6 +121,13 @@ def directory_entries(sec_rows: list[dict], issuers: dict[int, dict], listed: di
             continue
         for name, since in names[int(row["cik_str"])]:
             yield symbol, name, "", (since, date.max)
+    sec_symbols = {symbol_key(row["ticker"]) for row in sec_rows}
+    if "BX" in sec_symbols:
+        yield "BX", "Blackstone Group Inc", "", (date(2007, 3, 22), date.max)
+    if "DOC" in sec_symbols:
+        yield "DOC", "Healthpeak OP LLC", "", (date(2024, 3, 4), date.max)
+    if "PEAK" in listed:
+        yield "PEAK", "Healthpeak OP LLC", "", (date(2019, 10, 1), date(2024, 3, 1))
     for security in listed.values():
         if security.kind not in _EQUITY_KINDS or not security.close_ranges:
             continue
@@ -153,7 +164,8 @@ class NameFiller:
             return None, "missing_description_or_date"
         if not 1990 <= day.year <= 2100:  # a mistyped year has no price evidence to check
             return None, "date_out_of_range"
-        reason = asset_reason(_without_account_metadata(description), instrument_type or "")
+        cleaned = _without_account_metadata(description)
+        reason = asset_reason(cleaned, instrument_type or "", include_llc=False)
         if reason:
             return None, reason
         resolved = self.resolver.resolve(description, day, instrument_type)
@@ -162,6 +174,10 @@ class NameFiller:
         symbol, outcome = self.directory.resolve(description, day)
         if symbol:
             return Fill(symbol, outcome), "ok"
+        if outcome == "multi_company_concat":
+            return None, outcome
+        if has_llc_marker(cleaned, instrument_type or ""):
+            return None, "private"
         candidate = symbol_key(candidate)
         # A title shared by several SEC tickers (GOOG/GOOGL) cannot say which class was bought.
         if candidate in self.titles and description_class(description) is None \
@@ -193,7 +209,7 @@ def load_filler(snapshot: Path, sec_file: Path) -> tuple[NameFiller, dict]:
               AND c.ticker_origin IS DISTINCT FROM 'resolved_asset_name'""").fetchall()
     catalog = IssuerCatalog(sec_rows, price_days)
     pairs = [(d, t, day, it or "") for d, t, day, it in train
-             if asset_reason(_without_account_metadata(d), it or "") is None
+             if asset_reason(_without_account_metadata(d), it or "", include_llc=False) is None
              and symbol_key(t) and catalog.issuer_at(t, day) is not None]
     resolver = IssuerNameResolver(pairs, catalog)
     folder = resources.files("analyzer") / "resources"

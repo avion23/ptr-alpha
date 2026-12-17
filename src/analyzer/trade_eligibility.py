@@ -9,25 +9,46 @@ from functools import lru_cache
 
 import pandas as pd
 
+from analyzer.listings import listed_securities
 from analyzer.member_names import member_identity_groups, member_identity_key
 from analyzer.models import TransactionType
 from analyzer.parsing.cells import extract_instrument_type
 from analyzer.ticker_resolver import TickerResolver
 
 _VALID_TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
+_WHEN_ISSUED_RE = re.compile(r"[.-]WI$")
 _TICKER_RESOLVER = TickerResolver()
 _REJECTED_TICKER_STATUSES = frozenset({"unresolved", "acquired"})
+_NON_EQUITY_LISTED_KINDS = frozenset({"etf", "fund", "note"})
 _NON_EQUITY_TICKERS = frozenset(
     {
+        "ADR",
+        "BITCOIN",
         "BOND",
         "BONDS",
         "CASH",
+        "CHINA",
+        "CORP",
         "COUPON",
+        "CRYPTO",
+        "ETHEREUM",
         "FUND",
+        "INDIA",
+        "IRA",
+        "JAPAN",
+        "LISTED",
         "NOTE",
         "NOTES",
+        "REDEM",
+        "RIPPLE",
+        "SIGNED",
+        "SOLANA",
+        "STATUS",
         "STOCK",
+        "SYMBOL",
         "TICKER",
+        "TRUST",
+        "WINTER",
     }
 )
 _NON_EQUITY_INSTRUMENTS = frozenset(
@@ -50,7 +71,8 @@ _NON_EQUITY_INSTRUMENTS = frozenset(
 _REJECTED_TICKER_ORIGINS = frozenset({"invalid", "missing", "non_equity"})
 _CACHE_MISS = object()
 OFFICIAL_SOURCES = frozenset({"house_pdf", "gemini_ocr", "senate_efd", "form4", "13f"})
-_LEGACY_SCORING_SOURCES = frozenset({"house_pdf", "gemini_ocr", "senate_efd"})
+CONGRESSIONAL_SOURCES = frozenset({"house_pdf", "gemini_ocr", "senate_efd"})
+_LEGACY_SCORING_SOURCES = CONGRESSIONAL_SOURCES
 # House PTR reports are required only above $1,000, so $1,001 is the
 # disclosure floor; operator fix-all directive 2026-10-25.
 PTR_PURCHASE_DISCLOSURE_FLOOR = 1001.0
@@ -61,7 +83,7 @@ def purchase_below_ptr_floor_reason(source, transaction_type, amount_midpoint):
     """Explain when a parsed congressional purchase is below the PTR floor."""
     if (
         not isinstance(source, str)
-        or source.strip().lower() not in _LEGACY_SCORING_SOURCES
+        or source.strip().lower() not in CONGRESSIONAL_SOURCES
         or not isinstance(transaction_type, str)
         or transaction_type.strip().lower() != TransactionType.PURCHASE.value.lower()
     ):
@@ -76,14 +98,16 @@ def purchase_below_ptr_floor_reason(source, transaction_type, amount_midpoint):
 
 
 _LEGACY_UNSUPPORTED_ASSET_RE = re.compile(
-    r"\b(?:mutual fund|index fund|exchange-traded fund|money market|treasury|"
+    r"\[(?:CT|CS|GS|OT)\]|\b(?:mutual fund|index\s+fund|exchange[\s-]+traded(?:\s+(?:fund|note))?|"
+    r"etf|etn|money market|treasury|t-bill|spdr|ishares|proshares|invesco\s+qqq|"
     r"government securit|corporate bond|municipal bond|cryptocurrency|"
     r"private equity|stock\s*option|option\s*type)\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_ASSET_RE = re.compile(
-    r"\[(?:CT|CS|GS|OT)\]|\b(?:mutual fund|index fund|exchange-traded fund|etf|"
-    r"money market|treasury|government securit|corporate bond|municipal bond|"
+    r"\[(?:CT|CS|GS|OT)\]|\b(?:mutual fund|index\s+fund|exchange[\s-]+traded(?:\s+(?:fund|note))?|"
+    r"etf|etn|money market|treasury|t-bill|spdr|ishares|proshares|invesco\s+qqq|"
+    r"government securit|corporate bond|municipal bond|"
     r"cryptocurrency|bitcoin|btc|ethereum|litecoin|solana|ripple|"
     r"xrp|usdc|ski\s+mask\s+dog|the\s+graph|sui|private equity|"
     r"limited partnership|stock\s*option|option\s*type)\b",
@@ -366,18 +390,21 @@ def prepare_trades(
             resolved_symbols.append(None)
             exclusion_reasons.append(early_reason)
         else:
+            is_option = option_class in _ADMITTED_OPTION_CLASSES
             if ticker in date_sensitive_tickers:
                 reference_date = disclosure_day if use_disclosure else transaction_day
             else:
                 reference_date = None
             resolution_key = (
-                (ticker, reference_date, description)
+                (ticker, reference_date, is_option, description)
                 if contextual
-                else (ticker, reference_date)
+                else (ticker, reference_date, is_option)
             )
             resolved = resolve_cache.get(resolution_key, _CACHE_MISS)
             if resolved is _CACHE_MISS:
-                resolved = _ticker_resolution(ticker, reference_date, description)
+                resolved = _ticker_resolution(
+                    ticker, reference_date, description, is_option=is_option
+                )
                 resolve_cache[resolution_key] = resolved
             resolved_symbols.append(resolved[0])
             exclusion_reasons.append(resolved[1])
@@ -399,7 +426,7 @@ def prepare_trades(
         for reason, member in zip(exclusion_reasons, canonical_members)
     ]
     legacy_rows = (
-        purchases["source"].isin(_LEGACY_SCORING_SOURCES).tolist()
+        purchases["source"].isin(CONGRESSIONAL_SOURCES).tolist()
         if "source" in purchases.columns
         else [True] * len(purchases)
     )
@@ -426,14 +453,25 @@ def prepare_trades(
 
 
 
+def _is_listed_non_equity(normalized_raw: str, resolution) -> bool:
+    """Return True when the resolved security is a packaged ETF, fund, or note."""
+    check_symbol = (
+        TickerResolver.RENAME_MAP[normalized_raw][0]
+        if resolution.status == "pre_rename" and normalized_raw in TickerResolver.RENAME_MAP
+        else resolution.price_symbol
+    )
+    security = listed_securities().get(check_symbol)
+    return security is not None and security.kind in _NON_EQUITY_LISTED_KINDS
+
+
 def _ticker_resolution(
-    value, trade_date=None, asset_description=None
+    value, trade_date=None, asset_description=None, *, is_option: bool = False
 ) -> tuple[str | None, str | None]:
     """(price symbol, None) or (None, why the ticker cannot be used)."""
     normalized = _normalize_ticker_text(value)
     if normalized is None:
         return None, "no_ticker"
-    if not _VALID_TICKER_RE.fullmatch(normalized):
+    if not _VALID_TICKER_RE.fullmatch(normalized) or _WHEN_ISSUED_RE.search(normalized):
         return None, "malformed_ticker"
     if normalized in _NON_EQUITY_TICKERS:
         return None, "non_equity_ticker"
@@ -447,6 +485,8 @@ def _ticker_resolution(
         "pre_listing",
     }:
         return None, f"ticker_{resolution.status}"
+    if not is_option and _is_listed_non_equity(normalized, resolution):
+        return None, "unsupported_asset"
     return resolution.price_symbol, None
 
 
@@ -720,8 +760,12 @@ def _equity_rejection_reason(
         return "rejected_ticker_origin"
 
     source_text = _normalize_ticker_text(source)
-    if source_text is not None and source_text.lower() not in OFFICIAL_SOURCES:
-        return "non_official_source"
+    if source_text is not None:
+        source_lower = source_text.lower()
+        if source_lower not in OFFICIAL_SOURCES:
+            return "non_official_source"
+        if source_lower not in CONGRESSIONAL_SOURCES:
+            return "non_congressional_source"
 
     description = _joined_option_text(
         raw_asset_class, asset_description, raw_asset_description,

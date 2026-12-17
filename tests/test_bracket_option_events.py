@@ -67,8 +67,8 @@ def test_house_non_equity_markers_reject_stock_ticker_bindings(ticker, descripti
     )
 
 
-def test_stock_marker_remains_equity_with_crypto_trailing_note():
-    assert _equity_transaction_row(
+def test_stock_marker_does_not_bypass_non_equity_bracket_markers():
+    assert not _equity_transaction_row(
         _row(
             "Common Stock (BRK.B) [ST] F... New Bitcoin [CT]",
             instrument="stock",

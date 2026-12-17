@@ -74,6 +74,13 @@ _CURATED_ALIASES = {
     "CATERPILLAR": "CAT",
     "VISA": "V",
     "JPMORGAN CHASE": "JPM",
+    "GE VERNOVA": "GEV",
+    "VERTIV HOLDINGS": "VRT",
+    "HEALTHPEAK": "DOC",
+    "KIMCO REALTY": "KIM",
+    "SANDISK": "SNDK",
+    "BLACKSTONE GROUP": "BX",
+    "GRAPHIC PACKAGING": "GPK",
 }
 _UNRESOLVABLE_TERMS = (
     "TREASURY",
@@ -118,7 +125,15 @@ _ENTITY_SUFFIXES = (
 
 def _normalize_company_name(value: str) -> str:
     """Normalize punctuation and remove terminal security-class descriptors."""
-    normalized = re.sub(r"[^A-Z0-9]+", " ", value.upper().replace("&", " AND ")).strip()
+    cleaned = re.sub(r"/THE\b", " ", value.upper(), flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\bOP(?=\s*,?\s*(?:LLC|L\.?P\.?|LP)\b)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\bHLDGCO\b", "HOLDINGS", cleaned, flags=re.IGNORECASE)
+    normalized = re.sub(r"[^A-Z0-9]+", " ", cleaned.replace("&", " AND ")).strip()
     while True:
         without_suffix = re.sub(
             r"\s+(?:CMN|COMMON STOCK|CLASS [ABC])$", "", normalized
@@ -350,14 +365,29 @@ class AssetResolution:
     support: int = 0
 
 
-def asset_reason(description: str, instrument_type: str = "") -> str | None:
+_LLC_RE = re.compile(r"\bLLC\b", re.IGNORECASE)
+
+
+def has_llc_marker(description: str, instrument_type: str = "") -> bool:
+    """Return True when the description or instrument type carries an LLC token."""
+    return bool(_LLC_RE.search(f"{description} {instrument_type}"))
+
+
+def asset_reason(
+    description: str, instrument_type: str = "", *, include_llc: bool = True
+) -> str | None:
     """Classify exclusions before issuer matching, including corporate debt."""
     text = f"{description} {instrument_type}".upper()
+    private_pattern = (
+        r"\b(?:PRIVATE|NON.PUBLIC|LLC|LIMITED PARTNERSHIP)\b|\[(?:OI|OL|PS|HN|RP)\]"
+        if include_llc
+        else r"\b(?:PRIVATE|NON.PUBLIC|LIMITED PARTNERSHIP)\b|\[(?:OI|OL|PS|HN|RP)\]"
+    )
     for reason, pattern in (
         ("option", r"\b(?:OPTIONS?|CALL|PUT|STRIKE|WARRANTS?)\b"),
         # House asset-type codes: OI ownership interest, OL other (LLC), PS non-public
         # stock, HN hedge/private equity fund, RP real property.
-        ("private", r"\b(?:PRIVATE|NON.PUBLIC|LLC|LIMITED PARTNERSHIP)\b|\[(?:OI|OL|PS|HN|RP)\]"),
+        ("private", private_pattern),
         ("treasury", r"\b(?:TREASUR\w*|T[- ]?BILL|T[- ]?NOTE|GOVERNMENT SECURITIES)\b|\[GS\]"),
         ("debt", r"\b(?:BONDS?|NOTES?|MUNI\w*|DEBENTURES?|MTN|DUE|MATUR\w*|HYBRID|PERP(?:ETUAL)?|VAR(?:IABLE)? RT|SUBORD\w*|GUARNT|GUARANTEED|LINKED TO)\b|\[(?:DB|CS|AB)\]|(?<![\d.])\d{1,2}(?:\.\d+)?\s*%"),
         ("fund", r"\b(?:FUNDS?|ETF|ETN|INDEX|MONEY MARKET|PORTFOLIO|UNIT TRUST|UIT)\b|\[(?:MF|EF|VA|5P|5C|5F)\]"),
@@ -376,9 +406,17 @@ def issuer_key(description: str) -> str:
     matching nor fuzzy spelling correction is evidence of security identity.
     """
     text = _without_account_metadata(description)
+    text = re.sub(r"/THE\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\bOP(?=\s*,?\s*(?:LLC|L\.?P\.?|LP)\b)",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\bHLDGCO\b", "HOLDING", text, flags=re.IGNORECASE)
     text = re.sub(r"\([A-Za-z][A-Za-z0-9.\-]{0,5}\)|\[[A-Za-z]{1,3}\]", " ", text)
     text = re.sub(r"\$[A-Za-z][A-Za-z0-9.\-]{0,5}\b", " ", text)
     text = re.sub(r"[^A-Z0-9]+", " ", text.upper().replace("&", " AND "))
     text = re.sub(r"\b(?:COMMON STOCK|COMMON SHARES|ORDINARY SHARES|COM STK|CMN|COMMON|STOCK)\b", " ", text)
-    text = re.sub(r"\b(?:INCORPORATED|CORPORATION|COMPANY|INC|CORP|CO|LTD|LIMITED|PLC)\b", " ", text)
+    text = re.sub(r"\b(?:INCORPORATED|CORPORATION|COMPANY|INC|CORP|CO|LTD|LIMITED|PLC|LLC)\b", " ", text)
     return " ".join(text.split())

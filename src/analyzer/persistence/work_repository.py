@@ -89,6 +89,42 @@ class WorkRepository:
             RETURNING task_id""", [detail, lane, lane, *map(list, zip(*bindings))]).fetchall()
         return len(rows)
 
+    def supersede_pending_for_doc(
+        self,
+        *,
+        doc_id: str,
+        archive_year: int,
+        generation_id: str,
+        detail: str,
+        artifact_sha256: str | None = None,
+        lane: str | None = None,
+    ) -> int:
+        """Cancel queued or review-bound extraction work for a document binding."""
+        if not isinstance(detail, str) or not detail.strip():
+            raise ValueError("Superseding work requires a reason")
+        rows = self.conn.execute(
+            """UPDATE extraction_work SET status = 'superseded',
+                detail = ?, lease_until = NULL, retry_at = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE status IN ('pending', 'retry_wait', 'needs_review', 'failed')
+                  AND (? IS NULL OR lane = ?)
+                  AND json_extract_string(envelope, '$.doc_id') = ?
+                  AND json_extract_string(envelope, '$.archive_year') = ?
+                  AND json_extract_string(envelope, '$.generation_id') = ?
+                  AND (? IS NULL OR json_extract_string(envelope, '$.artifact_sha256') = ?)
+                RETURNING task_id""",
+            [
+                detail.strip(),
+                lane,
+                lane,
+                str(doc_id),
+                str(archive_year),
+                str(generation_id),
+                artifact_sha256,
+                artifact_sha256,
+            ],
+        ).fetchall()
+        return len(rows)
+
     def pending(self, lane, limit=100):
         rows = self.conn.execute("""SELECT envelope FROM extraction_work
             WHERE lane = ? AND (status = 'pending' OR

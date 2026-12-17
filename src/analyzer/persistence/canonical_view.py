@@ -273,6 +273,23 @@ def create_canonical_view(
                               AND g2.parse_status = 'complete'
                               {fallback_filter}
                         )
+                        AND NOT (
+                            t.source = 'gemini_ocr'
+                            AND (
+                                t.official_filing_date IS NULL
+                                OR t.ingestion_generation IS NULL
+                                OR t.artifact_sha256 IS NULL
+                            )
+                            AND EXISTS (
+                                SELECT 1
+                                FROM house_pdf_artifacts a3
+                                JOIN house_archive_generations g3
+                                  ON g3.archive_year = a3.archive_year
+                                 AND g3.generation_id = a3.generation_id
+                                WHERE a3.doc_id = t.doc_id
+                                  {promotion_filter.replace("generation.", "g3.")}
+                            )
+                        )
                     )
                 )
            )
@@ -281,6 +298,14 @@ def create_canonical_view(
               t.transaction_date IS NULL
               OR t.disclosure_date IS NULL
               OR t.transaction_date <= t.disclosure_date
+          )
+          AND (
+              t.transaction_date IS NULL
+              OR t.transaction_date >= DATE '2010-01-01'
+          )
+          AND (
+              t.notification_date IS NULL
+              OR t.notification_date <= DATE '2030-01-01'
           )
     """
     if boundary:
@@ -340,15 +365,9 @@ def create_canonical_view(
     prefix_sql, admitted_sql = sql.split(marker, 1)
     if has_ticker_overlay:
         overlay_join = f"""
-        LEFT JOIN (
-            SELECT * FROM ticker_overlay
-            {f"WHERE applied_at < {boundary}" if boundary else ""}
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY transaction_id
-                ORDER BY applied_at DESC, overlay_id DESC
-            ) = 1
-        ) fill
+        LEFT JOIN ticker_overlay fill
           ON fill.transaction_id = t.id
+         {f"AND fill.applied_at < {boundary}" if boundary else ""}
          AND fill.doc_id IS NOT DISTINCT FROM t.doc_id
          AND fill.source IS NOT DISTINCT FROM t.source
          AND fill.chamber IS NOT DISTINCT FROM t.chamber
@@ -361,6 +380,12 @@ def create_canonical_view(
          AND fill.raw_asset_description IS NOT DISTINCT FROM t.raw_asset_description
          AND fill.instrument_type IS NOT DISTINCT FROM t.instrument_type
         """
+        overlay_qualify = """
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY t.id
+            ORDER BY fill.applied_at DESC NULLS LAST, fill.overlay_id DESC NULLS LAST
+        ) = 1
+        """
         selected_columns = """t.* REPLACE (
             COALESCE(t.ticker, fill.ticker) AS ticker,
             CASE WHEN t.ticker IS NULL AND fill.ticker IS NOT NULL
@@ -368,6 +393,7 @@ def create_canonical_view(
         )"""
     else:
         overlay_join = ""
+        overlay_qualify = ""
         selected_columns = "t.*"
     sql = prefix_sql + """,
         priority_admitted AS MATERIALIZED (
@@ -395,5 +421,6 @@ def create_canonical_view(
               AND g.ingestion_generation = t.ingestion_generation
               AND g.artifact_sha256 IS NOT DISTINCT FROM t.artifact_sha256
         )
+        """ + overlay_qualify + """
     """
     conn.execute(sql)

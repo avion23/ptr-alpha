@@ -210,6 +210,19 @@ class TickerOverlayRepository:
                       AND {comparisons}
                     RETURNING transaction_id
                 """).fetchall()
+                applied_ids = [row[0] for row in applied]
+                if applied_ids:
+                    overlay_mismatch = " OR ".join(
+                        f"ticker_overlay.{field} IS DISTINCT FROM m.{field}"
+                        for field in _IDENTITY_FIELDS
+                    )
+                    self.conn.execute(f"""
+                        DELETE FROM ticker_overlay
+                        USING ticker_fill_manifest m
+                        WHERE ticker_overlay.transaction_id = m.transaction_id
+                          AND m.transaction_id IN (SELECT UNNEST(?))
+                          AND ({overlay_mismatch})
+                    """, [applied_ids])
                 self.conn.execute("COMMIT")
                 counts["applied"] = len(applied)
             except Exception:

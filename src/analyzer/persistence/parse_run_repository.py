@@ -81,7 +81,7 @@ def shadow_unmigrated_parse_runs(conn: duckdb.DuckDBPyConnection) -> None:
         backfill_parse_run_sources(conn, table)
 
 
-_TERMINAL_STATUSES = ("success", "no_txs")
+_TERMINAL_STATUSES = ("success", "no_txs", "invalid")
 # A deterministic ``zero_rows`` result is ambiguous: it must neither resolve
 # a generation nor authorize a verified ``no_txs`` outcome.  Re-running the
 # same parser over identical bytes cannot yield new rows, though, so it is
@@ -102,6 +102,12 @@ _IDENTITY_PREDICATE = (
     "OR (artifact_sha256 IS NULL AND ? IS NULL)) "
     "AND (ingestion_generation = ? "
     "OR (ingestion_generation IS NULL AND ? IS NULL))"
+)
+_TERMINAL_REPLACE_PREDICATE = (
+    "doc_id = ? "
+    "AND source IS NOT DISTINCT FROM ? "
+    "AND ingestion_generation IS NOT DISTINCT FROM ? "
+    "AND artifact_sha256 IS NOT DISTINCT FROM ?"
 )
 
 
@@ -140,9 +146,9 @@ class ParseRunRepository:
             # of whether parsed_at came from a transaction-start clock.
             rowset_created_at = self.conn.execute(
                 """SELECT MAX(created_at) FROM transactions
-                    WHERE doc_id = ? AND ingestion_generation = ?
-                      AND artifact_sha256 = ? AND source = ?""",
-                [doc_id, ingestion_generation, artifact_sha256, source],
+                    WHERE doc_id = ? AND ingestion_generation IS NOT DISTINCT FROM ?
+                      AND artifact_sha256 IS NOT DISTINCT FROM ? AND source = ?""",
+                [doc_id, ingestion_generation, artifact_sha256, str(source)],
             ).fetchone()[0]
             # A failed reparse must not erase the last terminal provenance for
             # the same immutable artifact and generation.  The transaction
@@ -194,19 +200,32 @@ class ParseRunRepository:
                         self.conn.execute("COMMIT")
                     return
 
-            # Replace only this parser + artifact fingerprint. Prior artifact
-            # generations and OCR provenance remain auditable.
+            # Terminal runs replace all prior parser_version runs for the same
+            # (doc_id, source, ingestion_generation, artifact_sha256) so parser
+            # bumps never accumulate duplicate terminal rows. Non-terminal runs
+            # replace only their own parser_version + artifact fingerprint.
+            if status in _TERMINAL_STATUSES:
+                replace_predicate = _TERMINAL_REPLACE_PREDICATE
+                replace_params = [
+                    doc_id,
+                    str(source),
+                    ingestion_generation,
+                    artifact_sha256,
+                ]
+            else:
+                replace_predicate = _IDENTITY_PREDICATE
+                replace_params = identity_params
             self.conn.execute(
                 f"INSERT INTO parse_run_versions SELECT *, CURRENT_TIMESTAMP "
-                f"FROM pdf_parse_runs WHERE {_IDENTITY_PREDICATE}",
-                identity_params,
+                f"FROM pdf_parse_runs WHERE {replace_predicate}",
+                replace_params,
             )
             self.conn.execute(
                 f"""
                 DELETE FROM pdf_parse_runs
-                WHERE {_IDENTITY_PREDICATE}
+                WHERE {replace_predicate}
                 """,  # nosec B608
-                identity_params,
+                replace_params,
             )
             self.conn.execute(
                 """

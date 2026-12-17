@@ -16,6 +16,7 @@ from analyzer.download import HouseTransactionSource
 from analyzer.exceptions import AnalyzerError, DataSourceError
 from analyzer.freshness import (
     FreshnessCheck,
+    active_ticker_price_status,
     monitoring_checks,
     source_freshness_metrics,
 )
@@ -650,6 +651,38 @@ def _benchmark_text(benchmark, episodes: pd.DataFrame) -> str:
             )
 
 
+def _print_diagnostic_warnings(
+    episodes: pd.DataFrame, active_price_status: dict | None = None
+) -> None:
+    from analyzer.member_score import extreme_return_diagnostics
+
+    extreme = extreme_return_diagnostics(episodes, log_warning=False)
+    if extreme["count"] > 0:
+        worst = ", ".join(
+            f"{item['ticker']}({item['transaction_date']}: {item['q1']:+.1f}%)"
+            for item in extreme["worst"][:3]
+        )
+        div = extreme["moment_divergence"]
+        print(
+            f"WARNING: {extreme['count']} extreme episode return(s) (>500%): {worst}; "
+            f"unwinsorized mean={div['raw_mean']:.2f}% sd={div['raw_std']:.2f}% vs "
+            f"winsorized mean={div['winsor_mean']:.2f}% sd={div['winsor_std']:.2f}%"
+        )
+    if active_price_status:
+        frozen = active_price_status.get("frozen") or []
+        stale = active_price_status.get("stale") or []
+        if frozen:
+            sample = ", ".join(frozen[:10]) + ("..." if len(frozen) > 10 else "")
+            print(
+                f"WARNING: {len(frozen)} active-window ticker(s) frozen behind alternate generation: {sample}"
+            )
+        if stale:
+            sample = ", ".join(stale[:10]) + ("..." if len(stale) > 10 else "")
+            print(
+                f"WARNING: {len(stale)} active-window ticker(s) stale before {active_price_status['cutoff']}: {sample}"
+            )
+
+
 def _print_model(hyper: dict, horizon_days: int, benchmark_text: str) -> None:
     print(
         f"outcome: {horizon_days}-day excess return vs {benchmark_text} from the transaction date; "
@@ -755,6 +788,7 @@ def recommend(
     )
     episodes = select_sources(all_episodes, source_set)
     no_score: str | None = None
+    active_price_status: dict | None = None
     try:
         try:
             table, hyper, _ = score_as_of(episodes, decision)
@@ -773,6 +807,10 @@ def recommend(
         active_sales = active_purchases(sale_episodes, decision)
         signal = stock_signal(active, table, hyper, active_sales)
         latest = latest_closes(db, list(signal.index), decision)
+        if not signal.empty and getattr(db, "conn", None) is not None:
+            active_price_status = active_ticker_price_status(
+                db.conn, list(signal.index), decision.date()
+            )
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
@@ -803,6 +841,7 @@ def recommend(
             "WARNING: tau^2 == 0, members cannot be told apart; every edge is 0, "
             "order is by number of buyers"
         )
+    _print_diagnostic_warnings(episodes, active_price_status)
     bought = signal["n_buyers"] > 0
     print(
         f"{int((~bought).sum())} stocks with only active sellers or put buyers are not listed (nothing to buy; "
@@ -859,7 +898,7 @@ def member_score_eval(
     Same --sources, --benchmark and --horizon as member-score and recommend, so
     the measurement describes the score those commands use.
     """
-    from analyzer.member_score import select_sources
+    from analyzer.member_score import active_purchases, select_sources
     from analyzer.member_score_data import add_follower_returns, load_roster, load_sale_episodes
     from analyzer.member_score_eval import (
         fama_macbeth,
@@ -875,6 +914,7 @@ def member_score_eval(
     all_episodes, _, funnel, snapshot_path, roster_label, db = _load_member_score_inputs(
         data_dir, roster, replay_date, horizon_days, bench, shared_state
     )
+    active_price_status: dict | None = None
     try:
         all_episodes = add_follower_returns(db, all_episodes, horizon_days)
         people = shared_state.get("people")
@@ -883,6 +923,14 @@ def member_score_eval(
         sale_episodes, _ = load_sale_episodes(
             db, people, replay_date, shared_state.get("trades"), shared_state.get("resolver")
         )
+        if getattr(db, "conn", None) is not None:
+            active_eval = active_purchases(
+                select_sources(all_episodes, source_set), pd.Timestamp(replay_date)
+            )
+            if not active_eval.empty:
+                active_price_status = active_ticker_price_status(
+                    db.conn, active_eval["ticker"].tolist(), replay_date
+                )
     finally:
         db.close()
     _print_header(snapshot_path, roster_label, funnel)
@@ -912,6 +960,7 @@ def member_score_eval(
     episodes = select_sources(all_episodes, source_set)
     sales = select_sources(sale_episodes, source_set)
     print(f"sources: {source_set.value} ({len(episodes)} episodes)")
+    _print_diagnostic_warnings(episodes, active_price_status)
     frames = walk_forward(episodes, sales=sales)
     stocks = frames["stocks"]
     report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",

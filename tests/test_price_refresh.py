@@ -293,21 +293,21 @@ class RefreshPipelineTests(unittest.TestCase):
 
     def test_refresh_marks_stale_tickers_unavailable(self):
         self._seed_transactions(["AAPL", "MSFT"])
-        end = "2024-02-02"
+        end = "2024-02-05"
         dates = _nyse_dates("2024-01-02", end)
         frame = pd.DataFrame(
             {
-                # MSFT stops trading 61 calendar days before end -> stale.
+                # MSFT stops trading >30 calendar days before end -> stale.
                 ("Close", "AAPL"): [100.0 + i for i in range(len(dates))],
                 ("Close", "MSFT"): [
-                    200.0 if d < pd.Timestamp("2024-01-02") + pd.Timedelta(days=1) else np.nan
-                    for d in dates
+                    200.0 + i if d <= pd.Timestamp("2024-01-03") else np.nan
+                    for i, d in enumerate(dates)
                 ],
                 ("Close", "SPY"): [400.0 + i for i in range(len(dates))],
                 ("Adj Close", "AAPL"): [100.0 + i for i in range(len(dates))],
                 ("Adj Close", "MSFT"): [
-                    200.0 if d < pd.Timestamp("2024-01-02") + pd.Timedelta(days=1) else np.nan
-                    for d in dates
+                    200.0 + i if d <= pd.Timestamp("2024-01-03") else np.nan
+                    for i, d in enumerate(dates)
                 ],
                 ("Adj Close", "SPY"): [400.0 + i for i in range(len(dates))],
             },

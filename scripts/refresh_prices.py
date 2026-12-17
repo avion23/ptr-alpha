@@ -58,6 +58,7 @@ from analyzer.persistence.price_repository import (
 from analyzer.price_source import (
     _VALID_TICKER_RE,
     YFinancePriceSource,
+    certify_price_generations,
     fetch_dividend_events,
     merge_price_database,
     unmerged_keys,
@@ -71,6 +72,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PRICE_START = date(2014, 1, 1)
 DEFAULT_MAX_STALENESS_DAYS = 30
+DEFAULT_DOWNLOAD_BATCH_SIZE = 150
+DIVIDEND_FETCH_WORKERS = 8
 
 # Non-equity identifiers rejected by the canonical transaction validation
 # matrix (source_refresh_validation.validate_ticker_origin_matrix) must not request prices.
@@ -94,6 +97,106 @@ def _recent_active_tickers(source_db: Path, start: date, end: date) -> list[str]
     finally:
         db.close()
     return sorted({str(row[0]).strip().upper() for row in rows if row[0]})
+
+
+def _shifted_or_new_dividend_tickers(
+    temp_conn, ref_db: Path | None, candidates: list[str]
+) -> list[str]:
+    """Return candidates that are new or whose adjustment_factor shifted vs ``ref_db``."""
+    clean = sorted({str(t).strip().upper() for t in candidates if str(t).strip()})
+    if not clean or ref_db is None or not ref_db.exists():
+        return clean
+    if not PriceRepository(temp_conn).has_generation_store():
+        return clean
+    ref_path = resolve_read_path(ref_db)
+    if not ref_path.exists():
+        return clean
+    ref = Database(ref_path, read_only=True)
+    try:
+        if not PriceRepository(ref.conn).has_generation_store():
+            return clean
+        ref_state = ref.conn.execute(
+            "SELECT s.ticker, s.comparability, s.alternate_generation "
+            "FROM price_generation_state s "
+            "WHERE s.ticker IN (SELECT UNNEST(?))",
+            [clean],
+        ).fetchall()
+        state_map = {str(t): (comp, alt) for t, comp, alt in ref_state}
+        ref_factors = ref.conn.execute(
+            """
+            SELECT s.ticker,
+                   arg_min(v.adjustment_factor, v.date) AS first_f,
+                   arg_max(v.adjustment_factor, v.date) AS last_f,
+                   MIN(v.date) AS min_d,
+                   MAX(v.date) AS max_d
+            FROM price_generation_state s
+            JOIN price_generation_values v
+              ON v.ticker = s.ticker AND v.generation = s.served_generation
+            WHERE s.ticker IN (SELECT UNNEST(?))
+              AND v.adjustment_factor IS NOT NULL
+              AND isfinite(v.adjustment_factor)
+              AND v.adjustment_factor > 0
+            GROUP BY s.ticker
+            """,
+            [clean],
+        ).fetchall()
+        ref_f_map = {
+            str(t): (float(ff), float(lf), min_d, max_d)
+            for t, ff, lf, min_d, max_d in ref_factors
+        }
+        ref_has_divs = {
+            str(r[0])
+            for r in ref.conn.execute(
+                "SELECT DISTINCT ticker FROM dividends WHERE ticker IN (SELECT UNNEST(?))",
+                [clean],
+            ).fetchall()
+        }
+    finally:
+        ref.close()
+
+    temp_factors = temp_conn.execute(
+        """
+        SELECT s.ticker,
+               arg_min(v.adjustment_factor, v.date) AS first_f,
+               arg_max(v.adjustment_factor, v.date) AS last_f,
+               MIN(v.date) AS min_d,
+               MAX(v.date) AS max_d
+        FROM price_generation_state s
+        JOIN price_generation_values v
+          ON v.ticker = s.ticker AND v.generation = s.served_generation
+        WHERE s.ticker IN (SELECT UNNEST(?))
+          AND v.adjustment_factor IS NOT NULL
+          AND isfinite(v.adjustment_factor)
+          AND v.adjustment_factor > 0
+        GROUP BY s.ticker
+        """,
+        [clean],
+    ).fetchall()
+    temp_f_map = {
+        str(t): (float(ff), float(lf), min_d, max_d)
+        for t, ff, lf, min_d, max_d in temp_factors
+    }
+
+    selected: list[str] = []
+    for ticker in clean:
+        state = state_map.get(ticker)
+        rf = ref_f_map.get(ticker)
+        tf = temp_f_map.get(ticker)
+        if state is None or state[0] != "comparable" or state[1] is not None:
+            selected.append(ticker)
+            continue
+        if rf is None or tf is None:
+            selected.append(ticker)
+            continue
+        ref_span_ratio = rf[0] / rf[1]
+        temp_span_ratio = tf[0] / tf[1]
+        if (
+            abs(ref_span_ratio / temp_span_ratio - 1.0) > 1e-6
+            or abs(rf[1] - tf[1]) > 1e-6
+            or (abs(temp_span_ratio - 1.0) > 1e-6 and ticker not in ref_has_divs)
+        ):
+            selected.append(ticker)
+    return selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +341,8 @@ def refresh_prices(
     max_staleness_days: int = DEFAULT_MAX_STALENESS_DAYS,
     force: bool = False,
     skip_dividends: bool = False,
+    batch_size: int = DEFAULT_DOWNLOAD_BATCH_SIZE,
+    merge_into: Path | None = None,
 ) -> RefreshReport:
     """Refresh eligible asset prices into a throwaway temp database.
 
@@ -289,16 +394,47 @@ def refresh_prices(
         def stored() -> pd.DataFrame:
             return repository.close_matrix(eligible, start, end)
 
-        # A batch can return only a subset of symbols. Keep every valid
-        # observation, then retry the unresolved symbols one by one so a
-        # delisted ticker cannot decide the outcome of the batch.
+        # Chunk downloads into bounded batches to avoid massive multi-thousand
+        # ticker batch failures, then retry tickers with <2 rows or truncated
+        # stale end dates individually.
         fetch_errors: dict[str, str] = {}
         batch_error = None
-        try:
-            price_source.get_prices(eligible, start, end)
-        except DataSourceError as exc:
-            batch_error = str(exc)
-        for ticker in sorted(set(eligible) - set(stored().columns)):
+        step = max(1, int(batch_size))
+        for offset in range(0, len(eligible), step):
+            chunk = eligible[offset : offset + step]
+            try:
+                price_source.get_prices(chunk, start, end)
+            except DataSourceError as exc:
+                batch_error = str(exc)
+
+        row_counts: dict[str, int] = {}
+        last_dates: dict[str, date] = {}
+        if repository.has_generation_store():
+            stats_rows = db.conn.execute(
+                "SELECT s.ticker, COUNT(v.date), MAX(v.date) "
+                "FROM price_generation_state s "
+                "JOIN price_generation_values v "
+                "  ON v.ticker = s.ticker AND v.generation = s.served_generation "
+                "WHERE v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+                "  AND v.date BETWEEN ? AND ? "
+                "GROUP BY s.ticker",
+                [start, end],
+            ).fetchall()
+            for t, cnt, max_d in stats_rows:
+                row_counts[str(t)] = int(cnt)
+                if max_d is not None:
+                    last_dates[str(t)] = pd.Timestamp(max_d).date()
+
+        retry_tickers = sorted(
+            ticker
+            for ticker in eligible
+            if row_counts.get(ticker, 0) < 2
+            or (
+                ticker in last_dates
+                and (end - last_dates[ticker]).days > max_staleness_days
+            )
+        )
+        for ticker in retry_tickers:
             try:
                 price_source.get_prices([ticker], start, end)
             except DataSourceError as exc:
@@ -307,12 +443,25 @@ def refresh_prices(
         dividend_events = 0
         dividend_tickers: list[str] = []
         if not skip_dividends:
-            dividend_tickers = _recent_active_tickers(source_db, start, end)
+            candidates = _recent_active_tickers(source_db, start, end)
+            ref_db = merge_into if merge_into is not None else source_db
+            dividend_tickers = _shifted_or_new_dividend_tickers(
+                db.conn, ref_db, candidates
+            )
             if dividend_tickers:
                 dividend_events = upsert_dividends(
-                    db, fetch_dividend_events(dividend_tickers)
+                    db,
+                    fetch_dividend_events(
+                        dividend_tickers,
+                        sleep_s=0.0,
+                        max_workers=DIVIDEND_FETCH_WORKERS,
+                    ),
                 )
-                logger.info("Dividends: %d tickers checked", len(dividend_tickers))
+                logger.info(
+                    "Dividends: %d shifted/new ticker(s) checked (of %d active)",
+                    len(dividend_tickers),
+                    len(candidates),
+                )
     finally:
         db.close()
 
@@ -399,6 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     merge_stats: dict | None = None
+    cert_stats: dict[str, int] | None = None
     try:
         today = date.today()
         report = refresh_prices(
@@ -410,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
             max_staleness_days=args.max_staleness_days,
             force=args.force,
             skip_dividends=args.skip_dividends,
+            merge_into=args.merge_into,
         )
         if args.merge_into is not None:
             merge_stats = merge_price_database(
@@ -420,6 +571,14 @@ def main(argv: list[str] | None = None) -> int:
                 wait_seconds=60.0,
             )
             if not args.merge_dry_run:
+                canon = Database(args.merge_into, read_only=False, wait_seconds=60.0)
+                try:
+                    cert_stats = certify_price_generations(
+                        canon, tickers=report.eligible_assets
+                    )
+                    canon.publish_snapshot()
+                finally:
+                    canon.close()
                 missing = unmerged_keys(
                     args.db, args.merge_into, report.eligible_assets
                 )
@@ -490,11 +649,21 @@ def main(argv: list[str] | None = None) -> int:
             f"unknown={merge_stats['price_unknown_tickers']}, "
             f"max divergence={merge_stats['max_relative_divergence']:.5%}"
         )
+    if cert_stats is not None:
+        print(
+            f"certify: checked={cert_stats['checked']} "
+            f"certified={cert_stats['certified']} "
+            f"promoted={cert_stats['promoted']} "
+            f"demoted={cert_stats['demoted']} "
+            f"unknown={cert_stats['unknown']}"
+        )
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         payload = report.to_dict()
         if merge_stats is not None:
             payload["merge"] = merge_stats
+        if cert_stats is not None:
+            payload["certification"] = cert_stats
         args.report.write_text(json.dumps(payload, indent=2))
         print(f"report: {args.report}")
     return 0

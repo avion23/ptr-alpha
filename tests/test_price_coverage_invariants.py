@@ -74,7 +74,7 @@ def test_close_only_payload_is_not_stored_or_served(tmp_path):
         assert PriceRepository(db.conn).latest_date() is None
 
 
-def test_failed_candidate_keeps_previously_comparable_served_generation(tmp_path):
+def test_failed_certification_demotes_comparable_served_generation(tmp_path, caplog):
     with Database(tmp_path / "prices.duckdb") as db:
         put_prices(db, pd.DataFrame({"AAA": [1.0, 2.0]}, index=pd.date_range("2024-01-02", periods=2, freq="B")))
         old_state = {
@@ -84,16 +84,19 @@ def test_failed_candidate_keeps_previously_comparable_served_generation(tmp_path
             "reason": "previously certified",
         }
 
-        published = publish_price_generation_certification(
-            db,
-            "AAA",
-            {"certified": False, "generation_id": "candidate-v2", "reason": "shape mismatch"},
-            old_state,
-        )
+        with caplog.at_level("WARNING"):
+            published = publish_price_generation_certification(
+                db,
+                "AAA",
+                {"certified": False, "generation_id": "candidate-v2", "reason": "shape mismatch"},
+                old_state,
+            )
 
         assert published["generation_id"] == "test:AAA"
-        assert published["comparability_status"] is Comparability.COMPARABLE
+        assert published["comparability_status"] is Comparability.UNKNOWN
+        assert "demoted comparable served generation" in published["reason"]
+        assert "demoted comparable served generation" in caplog.text
         assert db.conn.execute(
             "SELECT served_generation, comparability, alternate_generation "
             "FROM price_generation_state"
-        ).fetchall() == [("test:AAA", "comparable", "candidate-v2")]
+        ).fetchall() == [("test:AAA", "unknown", "candidate-v2")]

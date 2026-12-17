@@ -565,7 +565,7 @@ def test_prepare_comparable_windows_ignores_dead_historical_generations(connecti
 
     assert isinstance(evidence, ComparableWindowEvidence)
     loaded_generations = set(evidence._price_rows["generation"].astype(str))
-    assert loaded_generations == {"served", "alt"}
+    assert loaded_generations == {"served"}
     result = PriceRepository(connection).get_comparable_window(
         "AAA", entry_date=ENTRY, exit_date=EXIT, evidence=evidence
     )

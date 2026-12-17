@@ -48,6 +48,7 @@ from analyzer.member_score import (
     _member_months_arrays,
     _month_ordinals,
     estimate_hyperparameters,
+    extreme_return_diagnostics,
     member_months,
     stock_signal,
     winsor_limits,
@@ -187,6 +188,7 @@ def walk_forward(
     """
     ok_mask = (episodes["q1_status"] == ReturnStatus.OK.value).to_numpy()
     priced = episodes.loc[ok_mask]
+    extreme_return_diagnostics(priced, log_warning=True)
     ok_tx_months = _month_ordinals(priced["transaction_date"])
     ok_disc_idx = pd.DatetimeIndex(priced["disclosure_date"])
     if ok_disc_idx.tz is not None:
@@ -389,7 +391,9 @@ def split_half(episodes: pd.DataFrame) -> dict:
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
     if priced.empty:
         raise ValueError("no priced episodes")
-    units = member_months(priced, winsor_limits(priced["q1"]))
+    limits = winsor_limits(priced["q1"])
+    extreme_return_diagnostics(priced, limits=limits, log_warning=True)
+    units = member_months(priced, limits)
     hyper = estimate_hyperparameters(units)
     units = units.assign(
         variance=hyper["month_var"] + hyper["episode_var"] / units["k"]

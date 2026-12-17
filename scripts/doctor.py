@@ -25,7 +25,7 @@ if __name__ == "__main__":
         if _entry not in sys.path:
             sys.path.insert(0, _entry)
 
-from analyzer.freshness import FreshnessCheck, monitoring_checks  # noqa: E402
+from analyzer.freshness import FreshnessCheck, data_health_warnings, monitoring_checks  # noqa: E402
 from analyzer.persistence.price_repository import Comparability  # noqa: E402
 from analyzer.persistence.ownership import OwnershipError, resolve_read_path  # noqa: E402
 
@@ -42,6 +42,10 @@ def check(canonical, today: date) -> list[FreshnessCheck]:
         *monitoring_checks(canonical, today),
         _comparable_prices(canonical),
     ]
+
+
+def health_warnings(canonical) -> list[FreshnessCheck]:
+    return data_health_warnings(canonical)
 
 
 def _comparable_prices(conn, state_path: Path | None = None) -> FreshnessCheck:
@@ -101,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     canonical = duckdb.connect(str(read_path), read_only=True)
     try:
         results = check(canonical, today)
+        warnings = health_warnings(canonical)
     finally:
         canonical.close()
 
@@ -109,6 +114,11 @@ def main(argv: list[str] | None = None) -> int:
     for row in results:
         print(f"  [{row.mark}] {row.name}: {row.detail}")
         failed += not row.ok
+    warn_rows = [row for row in warnings if not row.ok]
+    if warn_rows:
+        print("warnings (non-blocking data health):")
+        for row in warn_rows:
+            print(f"  [WARN] {row.name}: {row.detail}")
     print(f"doctor: {'ALL PASS' if not failed else f'{failed} CHECK(S) FAILED'}")
     return 1 if failed else 0
 

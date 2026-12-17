@@ -420,14 +420,16 @@ def test_divergent_fetch_is_stored_as_alternate_and_never_demotes_comparable():
     assert "max normalized relative difference" in merge.reason
 
 
-def test_history_without_adjustment_factor_evidence_is_not_merged_into():
+def test_history_without_adjustment_factor_evidence_self_heals_on_valid_fetch(caplog):
     served = _served(_frame([100.0, 101.0], factor=float("nan")))
 
-    merge = merge_generation("AAA", served, "g2", _frame([50.0, 50.5, 51.0], factor=0.5))
+    with caplog.at_level("WARNING"):
+        merge = merge_generation("AAA", served, "g2", _frame([50.0, 50.5, 51.0], factor=0.5))
 
-    assert merge.action is MergeAction.REJECTED
-    assert "lacks verified adjustment-factor evidence" in merge.reason
-    assert merge.state[2] is Comparability.COMPARABLE
+    assert merge.action is MergeAction.PROMOTED
+    assert merge.state[:4] == ("AAA", "g2", Comparability.COMPARABLE, None)
+    assert merge.added.tolist() == [50.0, 50.5, 51.0]
+    assert "promoted valid adjusted fetch over invalid served generation" in caplog.text
 
 
 def test_unknown_served_generation_is_promoted_on_valid_adjusted_fetch():
@@ -469,7 +471,7 @@ def test_fetch_path_persists_merges_and_a_read_only_source_writes_nothing(tmp_pa
         assert _state(db, "AAPL")[1] == "comparable"
 
 
-def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path):
+def test_canonical_merge_self_heals_legacy_text_factors_with_valid_fetch(tmp_path):
     canonical = tmp_path / "text-factors.duckdb"
     source = tmp_path / "source.duckdb"
     dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
@@ -486,13 +488,11 @@ def test_canonical_merge_keeps_legacy_text_factors_unverified(tmp_path):
 
     stats = merge_price_database(source, canonical, ["AAA"])
 
-    assert stats["prices_added"] == 0
+    assert stats["prices_added"] == 2
     with Database(canonical, read_only=True) as db:
-        # A comparable served generation is never demoted by a fetch that
-        # fails to verify; the fetch is stored as the alternate.
         served, status, alternate, _ = _state(db, "AAA")
-        assert (served, status) == ("old-AAA", "comparable")
-        assert alternate is not None
+        assert (served, status) == ("test:AAA", "comparable")
+        assert alternate is None
 
 
 def test_latest_closes_excludes_noncomparable_tickers(tmp_path):

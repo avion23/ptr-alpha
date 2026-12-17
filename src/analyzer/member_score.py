@@ -47,6 +47,7 @@ without a posterior contribute 0.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import ChainMap
 from collections.abc import Mapping
@@ -59,6 +60,7 @@ from scipy.stats import norm
 
 from analyzer.excess_return import (
     BENCHMARK,
+    EXTREME_EXCESS_RETURN_PCT,
     HORIZON_DAYS,
     Benchmark,
     ReturnStatus,
@@ -68,6 +70,8 @@ from analyzer.excess_return import (
 )
 from analyzer.price_index import historical_price_exclusion
 from analyzer.sectors import sector_benchmark
+
+logger = logging.getLogger(__name__)
 
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
@@ -449,6 +453,7 @@ def add_returns(
     out["q1_terminal_exit"] = pd.to_datetime(pd.Series(terminal_exits, index=out.index))
     out["q1_window_status"] = window_statuses
     out["q1_exclusion_reason"] = exclusion_reasons
+    extreme_return_diagnostics(out, log_warning=True)
     return out
 
 
@@ -470,6 +475,110 @@ def winsor_limits(values: pd.Series) -> tuple[float, float]:
         raise ValueError("no finite outcomes to take winsor limits from")
     low, high = np.quantile(values, WINSOR_QUANTILES)
     return float(low), float(high)
+
+
+def extreme_return_diagnostics(
+    episodes: pd.DataFrame,
+    *,
+    threshold_pct: float = EXTREME_EXCESS_RETURN_PCT,
+    limits: tuple[float, float] | None = None,
+    log_warning: bool = True,
+) -> dict:
+    """Detect extreme episode returns (>500% magnitude) and moment divergence.
+
+    Read-only diagnostic: never modifies scoring math or suppresses output.
+    """
+    if episodes.empty or "q1" not in episodes.columns:
+        return {
+            "count": 0,
+            "threshold_pct": float(threshold_pct),
+            "worst": [],
+            "moment_divergence": None,
+        }
+    q1_vals = pd.to_numeric(episodes["q1"], errors="coerce").to_numpy(dtype="float64")
+    mask = np.isfinite(q1_vals)
+    if "q1_status" in episodes.columns:
+        mask &= (episodes["q1_status"] == ReturnStatus.OK.value).to_numpy()
+    if not mask.any():
+        return {
+            "count": 0,
+            "threshold_pct": float(threshold_pct),
+            "worst": [],
+            "moment_divergence": None,
+        }
+
+    ok_df = episodes.loc[mask]
+    ok_q1 = q1_vals[mask]
+    extreme_mask = np.abs(ok_q1) > threshold_pct
+    count = int(extreme_mask.sum())
+    if count == 0:
+        return {
+            "count": 0,
+            "threshold_pct": float(threshold_pct),
+            "worst": [],
+            "moment_divergence": None,
+        }
+
+    extreme_df = ok_df.loc[extreme_mask].copy()
+    extreme_df["_abs_q1"] = np.abs(ok_q1[extreme_mask])
+    extreme_df = extreme_df.sort_values("_abs_q1", ascending=False, kind="mergesort")
+    worst = []
+    for row in extreme_df.head(5).itertuples(index=False):
+        tx_val = getattr(row, "transaction_date", None)
+        tx_str = (
+            pd.Timestamp(tx_val).date().isoformat()
+            if tx_val is not None and pd.notna(tx_val)
+            else ""
+        )
+        worst.append(
+            {
+                "ticker": str(getattr(row, "ticker", "")),
+                "transaction_date": tx_str,
+                "person_id": str(getattr(row, "person_id", "")) if hasattr(row, "person_id") else "",
+                "q1": float(getattr(row, "q1")),
+                "side": int(getattr(row, "side", 1)),
+            }
+        )
+
+    eff_limits = limits if limits is not None else winsor_limits(pd.Series(ok_q1))
+    clipped = np.clip(ok_q1, eff_limits[0], eff_limits[1])
+    raw_mean = float(ok_q1.mean())
+    raw_std = float(ok_q1.std(ddof=1)) if len(ok_q1) > 1 else 0.0
+    winsor_mean = float(clipped.mean())
+    winsor_std = float(clipped.std(ddof=1)) if len(clipped) > 1 else 0.0
+    moment_divergence = {
+        "raw_mean": raw_mean,
+        "raw_std": raw_std,
+        "winsor_mean": winsor_mean,
+        "winsor_std": winsor_std,
+        "mean_diff_pp": abs(raw_mean - winsor_mean),
+        "std_diff_pp": abs(raw_std - winsor_std),
+        "winsor_low": float(eff_limits[0]),
+        "winsor_high": float(eff_limits[1]),
+    }
+
+    if log_warning:
+        worst_text = ", ".join(
+            f"{w['ticker']}({w['transaction_date']}: {w['q1']:+.1f}%)" for w in worst[:3]
+        )
+        logger.warning(
+            "Detected %d extreme episode return(s) (>%.0f%%): %s; "
+            "unwinsorized(mean=%.2f%%, std=%.2f%%) vs winsorized(mean=%.2f%%, std=%.2f%%)",
+            count,
+            threshold_pct,
+            worst_text,
+            raw_mean,
+            raw_std,
+            winsor_mean,
+            winsor_std,
+        )
+
+    return {
+        "count": count,
+        "threshold_pct": float(threshold_pct),
+        "worst": worst,
+        "moment_divergence": moment_divergence,
+    }
 
 
 def _month_ordinals(dates: pd.Series) -> np.ndarray:
@@ -701,6 +810,7 @@ def fit_model(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
     if matured.empty:
         raise ValueError(f"no matured episodes before {pd.Timestamp(t).date()}")
     limits = winsor_limits(matured["q1"])
+    extreme_return_diagnostics(matured, limits=limits, log_warning=True)
     units = member_months(matured, limits)
     hyper = estimate_hyperparameters(units) | {"winsor_low": limits[0], "winsor_high": limits[1]}
     return units, hyper

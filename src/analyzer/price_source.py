@@ -11,6 +11,7 @@ import math
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import Enum
@@ -54,12 +55,25 @@ _PRICE_CERTIFICATION_REL_TOL = 2e-2
 # inside one fetch at 0.1%, so a missing ~1% quarterly dividend step is still
 # caught as an unexplained factor break.
 _DIVIDEND_STEP_REL_TOL = 1e-3
+_RECENT_PATH_OVERLAP_SESSIONS = 252
+_PING_PONG_RATIO = 3.0
+_PING_PONG_WINDOW_SESSIONS = 10
+_CATASTROPHIC_JUMP_RATIO = 5.0
+_MAX_DIVIDEND_RATIO = 0.5
+_SPLIT_FRACTION_RATIOS = ((3, 2), (5, 2), (4, 3))
 
 
 def _compare_price_paths(
     old: pd.Series, new: pd.Series, tolerance: float
 ) -> dict:
-    """Compare two positive price paths after removing their level scale."""
+    """Compare two positive price paths after removing their level scale.
+
+    Verifies stepwise session-to-session return agreement across the entire
+    overlap plus recent ``_RECENT_PATH_OVERLAP_SESSIONS`` (252) overlap path
+    agreement anchored at the latest shared session, so multi-year cumulative
+    dividend re-rounding does not freeze active tickers while structural breaks
+    anywhere in the overlap are still rejected.
+    """
     overlap = old.index.intersection(new.index).sort_values()
     result = {
         "comparable": False,
@@ -96,16 +110,23 @@ def _compare_price_paths(
     if not math.isfinite(scale) or scale <= 0:
         result["reason"] = "overlapping values produce an invalid level scale"
         return result
-    old_returns = old_values / old_values[-1]
-    new_returns = new_values / new_values[-1]
-    error = float(np.abs(old_returns / new_returns - 1.0).max())
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        old_steps = old_values[1:] / old_values[:-1]
+        new_steps = new_values[1:] / new_values[:-1]
+        step_error = float(np.abs(old_steps / new_steps - 1.0).max())
+        recent_len = min(len(old_values), _RECENT_PATH_OVERLAP_SESSIONS)
+        old_recent = old_values[-recent_len:] / old_values[-1]
+        new_recent = new_values[-recent_len:] / new_values[-1]
+        recent_error = float(np.abs(old_recent / new_recent - 1.0).max())
+    error = max(step_error, recent_error)
+    comparable = math.isfinite(error) and error <= tolerance
     result.update(
         scale=scale,
         max_normalized_error=error,
-        comparable=error <= tolerance,
+        comparable=comparable,
         reason=(
             f"max normalized relative difference {error:.8g} "
-            f"{'within' if error <= tolerance else 'exceeds'} {tolerance:.1g}"
+            f"{'within' if comparable else 'exceeds'} {tolerance:.1g}"
         ),
     )
     return result
@@ -593,12 +614,22 @@ def store_generations(
             ordered.items(), o_vals, h_vals, l_vals, v_vals
         ):
             factor = factors.get(day, np.nan)
+            factor_val = float(factor) if pd.notna(factor) else None
+            if basis == PRICE_BASIS and (
+                factor_val is None
+                or not math.isfinite(factor_val)
+                or factor_val <= 0
+            ):
+                raise ValueError(
+                    f"{ticker} ({generation}) on {pd.Timestamp(day).date()}: "
+                    f"{PRICE_BASIS} requires finite positive adjustment_factor"
+                )
             values[(str(ticker), str(generation), pd.Timestamp(day).date())] = (
                 ticker,
                 generation,
                 pd.Timestamp(day).date(),
                 float(close),
-                float(factor) if pd.notna(factor) else None,
+                factor_val,
                 basis,
                 o_val,
                 h_val,
@@ -613,6 +644,15 @@ def store_generations(
             "SET value_hash=excluded.value_hash,basis=excluded.basis",
             list(headers.values()),
         )
+        del_tickers = [t for t, _ in headers]
+        del_gens = [g for _, g in headers]
+        db.conn.execute(
+            "DELETE FROM price_generation_values v "
+            "USING (SELECT UNNEST(?::VARCHAR[]) AS ticker, "
+            "UNNEST(?::VARCHAR[]) AS generation) target "
+            "WHERE v.ticker = target.ticker AND v.generation = target.generation",
+            [del_tickers, del_gens],
+        )
     if values:
         db.conn.execute(
             "INSERT INTO price_generation_values "
@@ -622,11 +662,7 @@ def store_generations(
             "unnest(?::DATE[]), unnest(?::DOUBLE[]), "
             "unnest(?::DOUBLE[]), unnest(?::VARCHAR[]), "
             "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]), "
-            "unnest(?::DOUBLE[]), unnest(?::DOUBLE[]) "
-            "ON CONFLICT(ticker,generation,date) DO UPDATE SET "
-            "close=excluded.close, adjustment_factor=excluded.adjustment_factor, "
-            "basis=excluded.basis, open=excluded.open, high=excluded.high, "
-            "low=excluded.low, volume=excluded.volume",
+            "unnest(?::DOUBLE[]), unnest(?::DOUBLE[])",
             [list(column) for column in zip(*values.values())],
         )
     return [header[3] for header in headers.values()]
@@ -681,6 +717,60 @@ def extend_generations(
     )
 
 
+def _detect_price_corruption(frame: pd.DataFrame) -> str | None:
+    """Detect reversible ping-pong spikes or unexplained catastrophic single-day jumps."""
+    if len(frame) < 2:
+        return None
+    dates = frame.index
+    close = frame["close"].to_numpy(dtype="float64")
+    factors = frame["adjustment_factor"].to_numpy(dtype="float64")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        raw = close / factors
+    if not np.isfinite(raw).all() or (raw <= 0).any():
+        return "invalid reconstructed raw closes"
+    for label, arr in (("raw", raw), ("adjusted", close)):
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            ratios = arr[1:] / arr[:-1]
+        if not np.isfinite(ratios).all() or (ratios <= 0).any():
+            return f"invalid {label} price transitions"
+        catastrophic = np.flatnonzero(
+            (ratios >= _CATASTROPHIC_JUMP_RATIO)
+            | (ratios <= 1.0 / _CATASTROPHIC_JUMP_RATIO)
+        )
+        if len(catastrophic):
+            idx = int(catastrophic[0])
+            return (
+                f"catastrophic {label} single-day jump ({ratios[idx]:.4g}x) "
+                f"on {dates[idx + 1].date()}"
+            )
+        spikes = np.flatnonzero(
+            (ratios >= _PING_PONG_RATIO) | (ratios <= 1.0 / _PING_PONG_RATIO)
+        )
+        for idx in spikes.tolist():
+            base = float(arr[idx])
+            spike_val = float(arr[idx + 1])
+            lookahead = arr[idx + 2 : idx + 2 + _PING_PONG_WINDOW_SESSIONS]
+            if len(lookahead) == 0:
+                continue
+            if spike_val >= _PING_PONG_RATIO * base:
+                reversals = np.flatnonzero(lookahead <= 2.0 * base)
+                if len(reversals):
+                    rev_day = dates[idx + 2 + int(reversals[0])].date()
+                    return (
+                        f"reversible {label} ping-pong spike ({spike_val / base:.4g}x) "
+                        f"on {dates[idx + 1].date()} reversed by {rev_day}"
+                    )
+            else:
+                reversals = np.flatnonzero(lookahead >= 0.5 * base)
+                if len(reversals):
+                    rev_day = dates[idx + 2 + int(reversals[0])].date()
+                    return (
+                        f"reversible {label} ping-pong drop ({spike_val / base:.4g}x) "
+                        f"on {dates[idx + 1].date()} reversed by {rev_day}"
+                    )
+    return None
+
+
 def _generation_break(
     generation: str, frame: pd.DataFrame, actions: pd.DataFrame
 ) -> tuple[str | None, float]:
@@ -692,8 +782,7 @@ def _generation_break(
     from the pre-ex-date share price. ``raw = adjusted_close / adjustment_factor``
     recovers Yahoo's split-adjusted Close for that generation. Yahoo Close is
     already split-adjusted, so a non-dividend adjustment-factor step is not
-    accepted as split evidence. A large raw close move with no factor step is a
-    genuine price move (crash or spike) and is not a break.
+    accepted as split evidence.
     """
     dates = frame.index
     close = frame["close"].to_numpy(dtype="float64")
@@ -714,7 +803,26 @@ def _generation_break(
         # event's factor transition is outside this generation's evidence.
         if position == 0:
             continue
-        event_factor = 1.0 - float(action.cash_amount) / raw[position - 1]
+        cash_amount = float(action.cash_amount)
+        prior_raw = float(raw[position - 1])
+        if (
+            not math.isfinite(cash_amount)
+            or cash_amount <= 0
+            or cash_amount > _MAX_DIVIDEND_RATIO * prior_raw
+        ):
+            logger.warning(
+                "%s: impossible dividend on %s (cash=%s, prior_raw=%.4g)",
+                generation,
+                action.ex_date.date(),
+                cash_amount,
+                prior_raw,
+            )
+            return (
+                f"{generation}: impossible dividend on {action.ex_date.date()} "
+                f"({cash_amount:g} vs prior raw close {prior_raw:.4g})",
+                0.0,
+            )
+        event_factor = 1.0 - cash_amount / prior_raw
         if not math.isfinite(event_factor) or event_factor <= 0:
             return (
                 f"{generation}: invalid dividend reconstruction on {action.ex_date.date()}",
@@ -745,6 +853,10 @@ def _generation_break(
                 max_dividend_error,
             )
         max_dividend_error = max(max_dividend_error, local_error)
+
+    corruption = _detect_price_corruption(frame)
+    if corruption is not None:
+        return f"{generation}: {corruption}", max_dividend_error
 
     return None, max_dividend_error
 
@@ -927,30 +1039,39 @@ def publish_price_generation_certification(
 ) -> dict:
     """Write the served state a certification result implies; return it.
 
-    A served generation that is already comparable stays served and comparable
-    whatever the new result says: certification promotes, it never demotes.
+    A valid comparable served generation stays served; if a ``COMPARABLE``
+    ``served_generation`` fails certification, it is demoted to
+    ``Comparability.UNKNOWN`` (or replaced if another generation certifies).
     """
     served = old_state.get("generation_id")
-    match Comparability(old_state["comparability_status"]):
-        case Comparability.COMPARABLE:
-            keep_served = bool(served)
-        case Comparability.UNKNOWN:
-            keep_served = False
+    invalid_gens = set(certification.get("invalid_generations") or ())
+    was_comparable = (
+        Comparability(old_state["comparability_status"]) is Comparability.COMPARABLE
+    )
+    keep_served = was_comparable and bool(served) and served not in invalid_gens
     alternate = None
     if certification.get("certified"):
         generation = served if keep_served else certification["generation_id"]
         status = Comparability.COMPARABLE
         reason = certification["reason"]
+        if was_comparable and not keep_served and served and served != generation:
+            logger.warning(
+                "%s: replaced invalid comparable served generation %s with certified %s",
+                ticker,
+                served,
+                generation,
+            )
     else:
         generation = served
         alternate = certification.get("generation_id")
         detail = certification.get("reason", "no evidence")
-        if keep_served:
-            status = Comparability.COMPARABLE
+        if was_comparable:
+            status = Comparability.UNKNOWN
             reason = (
-                "served generation remains comparable; alternate certification "
-                f"failed: {detail}"
+                "demoted comparable served generation to unknown: "
+                f"adjusted-generation certification failed: {detail}"
             )
+            logger.warning("%s: %s", ticker, reason)
         else:
             status = Comparability.UNKNOWN
             reason = (
@@ -1055,10 +1176,10 @@ class GenerationMerge:
     ohlcv: pd.DataFrame | None = None
 
 
-def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
+def _valid_adjusted_frame(frame: pd.DataFrame, *, min_rows: int = 2) -> bool:
     values = frame[["close", "adjustment_factor"]].to_numpy(dtype="float64")
     return bool(
-        len(values)
+        len(values) >= min_rows
         and isinstance(frame.index, pd.DatetimeIndex)
         and frame.index.tz is None
         and not frame.index.hasnans
@@ -1068,6 +1189,54 @@ def _valid_adjusted_frame(frame: pd.DataFrame) -> bool:
         and np.isfinite(values).all()
         and (values > 0).all()
     )
+
+
+def _is_clean_split_ratio(scale: float) -> bool:
+    if not math.isfinite(scale) or scale <= 0:
+        return False
+    ratio = max(scale, 1.0 / scale)
+    if ratio < 1.2:
+        return False
+    nearest = round(ratio)
+    if nearest >= 2 and abs(ratio / nearest - 1.0) <= _PRICE_CERTIFICATION_REL_TOL:
+        return True
+    for num, den in _SPLIT_FRACTION_RATIOS:
+        if abs(ratio / (num / den) - 1.0) <= _PRICE_CERTIFICATION_REL_TOL:
+            return True
+    return False
+
+
+def _detect_retroactive_split(
+    old: pd.DataFrame, new: pd.DataFrame
+) -> tuple[bool, float | None, float | None]:
+    """Return ``(is_split, close_ratio, factor_ratio)`` for clean constant-ratio splits."""
+    overlap = old.index.intersection(new.index).sort_values()
+    if len(overlap) < 2:
+        return False, None, None
+    close_cmp = _compare_price_paths(
+        old["close"], new["close"], _PRICE_CERTIFICATION_REL_TOL
+    )
+    factor_cmp = _compare_price_paths(
+        old["adjustment_factor"],
+        new["adjustment_factor"],
+        _PRICE_CERTIFICATION_REL_TOL,
+    )
+    if not (close_cmp["comparable"] and factor_cmp["comparable"]):
+        return False, None, None
+    close_scale = close_cmp["scale"]
+    factor_scale = factor_cmp["scale"]
+    if close_scale is None or factor_scale is None:
+        return False, None, None
+    if abs(factor_scale - 1.0) > _PRICE_CERTIFICATION_REL_TOL:
+        return False, None, None
+    if not _is_clean_split_ratio(close_scale):
+        return False, None, None
+    old_c = pd.to_numeric(old["close"].reindex(overlap), errors="coerce").to_numpy(dtype="float64")
+    new_c = pd.to_numeric(new["close"].reindex(overlap), errors="coerce").to_numpy(dtype="float64")
+    ratios = old_c / new_c
+    if float(np.abs(ratios / close_scale - 1.0).max()) > max(5e-2, _PRICE_CERTIFICATION_REL_TOL):
+        return False, None, None
+    return True, close_scale, factor_scale
 
 
 def _scale_ohlcv_extension(
@@ -1098,15 +1267,18 @@ def merge_generation(
     """Decide how a valid adjusted fetch joins a ticker's served history.
 
     ``incoming`` is indexed by session with finite positive ``close`` and
-    ``adjustment_factor`` on the adjusted basis. Served rows are never
-    rewritten, and a comparable served generation is never demoted: a fetch
-    that does not verify against it is kept as the alternate generation.
+    ``adjustment_factor`` on the adjusted basis. Corrupt or truncated served
+    histories and clean constant-ratio retroactive splits self-heal by promoting
+    the valid incoming generation.
     """
     if not _valid_adjusted_frame(incoming):
         raise ValueError(
             "incoming generation must have unique ordered session dates "
             "and finite positive values"
         )
+    incoming_corruption = _detect_price_corruption(incoming)
+    if incoming_corruption is not None:
+        raise ValueError(f"incoming generation failed validation: {incoming_corruption}")
     clean_ohlcv = _clean_ohlcv_frame(incoming_ohlcv, incoming.index)
     incoming_entry = (
         ticker, incoming_generation, incoming["close"],
@@ -1161,20 +1333,69 @@ def merge_generation(
                     None,
                     ohlcv=clean_ohlcv,
                 )
-            if not _valid_adjusted_frame(served.frame):
-                reason = (
-                    "served generation remains comparable; new fetch stored as "
-                    "alternate, not merged: served history lacks verified "
-                    "adjustment-factor evidence"
+            served_issue = (
+                None
+                if _valid_adjusted_frame(served.frame)
+                else "served history lacks valid adjusted-close frame (<2 rows or invalid adjustment factors)"
+            )
+            if served_issue is None:
+                served_issue = _detect_price_corruption(served.frame)
+            if served_issue is not None:
+                promo_reason = (
+                    f"promoted valid adjusted fetch over invalid served generation "
+                    f"{served.generation}: {served_issue}"
                 )
-            else:
-                agreement = adjusted_paths_agree(served.frame, incoming)
-                reason = (
-                    None
-                    if agreement.agrees
-                    else "served generation remains comparable; new fetch stored "
-                    f"as alternate, not merged: {agreement.reason}"
+                logger.warning("%s: %s", ticker, promo_reason)
+                return GenerationMerge(
+                    MergeAction.PROMOTED,
+                    incoming["close"],
+                    (incoming_entry,),
+                    None,
+                    (
+                        ticker,
+                        incoming_generation,
+                        Comparability.COMPARABLE,
+                        None,
+                        promo_reason,
+                    ),
+                    None,
+                    None,
+                    ohlcv=clean_ohlcv,
                 )
+            agreement = adjusted_paths_agree(served.frame, incoming)
+            if not agreement.agrees:
+                is_split, close_ratio, factor_ratio = _detect_retroactive_split(
+                    served.frame, incoming
+                )
+                if is_split:
+                    promo_reason = (
+                        f"promoted retroactive split-adjusted fetch over "
+                        f"{served.generation} (close ratio={close_ratio:.6g}, "
+                        f"factor ratio={factor_ratio:.6g})"
+                    )
+                    logger.warning("%s: %s", ticker, promo_reason)
+                    return GenerationMerge(
+                        MergeAction.PROMOTED,
+                        incoming["close"],
+                        (incoming_entry,),
+                        None,
+                        (
+                            ticker,
+                            incoming_generation,
+                            Comparability.COMPARABLE,
+                            None,
+                            promo_reason,
+                        ),
+                        agreement,
+                        None,
+                        ohlcv=clean_ohlcv,
+                    )
+            reason = (
+                None
+                if agreement.agrees
+                else "served generation remains comparable; new fetch stored "
+                f"as alternate, not merged: {agreement.reason}"
+            )
     if reason is not None:
         alt_generation = incoming_generation
         if alt_generation == served.generation:
@@ -1209,7 +1430,7 @@ def merge_generation(
     # One constant puts the fetch on the served level; returns are unchanged.
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
-    if not _valid_adjusted_frame(scaled):
+    if not _valid_adjusted_frame(scaled, min_rows=1):
         reason = "served generation remains comparable; incoming scale produces invalid values"
         return GenerationMerge(
             MergeAction.REJECTED,
@@ -1383,7 +1604,15 @@ def _merge_fetched_generations(
         )
         if not _valid_adjusted_frame(incoming):
             logger.warning(
-                "%s: fetch lacks finite positive adjustment factors; not stored", ticker
+                "%s: fetch lacks valid >=2-session adjusted history; not stored", ticker
+            )
+            continue
+        corruption = _detect_price_corruption(incoming)
+        if corruption is not None:
+            logger.warning(
+                "%s: fetch quarantined due to price corruption (%s); not stored",
+                ticker,
+                corruption,
             )
             continue
         incoming_ohlcv = None
@@ -1412,6 +1641,8 @@ def _merge_fetched_generations(
                 index=output.index.union(merge.added.index),
                 columns=output.columns.union([ticker], sort=False),
             )
+            if merge.action is MergeAction.PROMOTED:
+                output[ticker] = np.nan
             output.loc[merge.added.index, ticker] = merge.added
     if persist:
         batch.apply(db)
@@ -1449,14 +1680,18 @@ def merge_price_generations(
             unknown: dict[str, str] = {}
             added_rows = 0
             for ticker, incoming in source.items():
-                usable = (
+                valid_frame = (
                     incoming.comparability is Comparability.COMPARABLE
                     and incoming.basis == PRICE_BASIS
                     and _valid_adjusted_frame(incoming.frame)
                 )
+                corruption = _detect_price_corruption(incoming.frame) if valid_frame else None
+                usable = valid_frame and corruption is None
                 if not usable:
                     unknown[ticker] = (
-                        "price comparability unknown: refreshed generation is "
+                        f"price comparability unknown: {corruption}"
+                        if corruption
+                        else "price comparability unknown: refreshed generation is "
                         "not a comparable adjusted history"
                     )
                     continue
@@ -1473,7 +1708,7 @@ def merge_price_generations(
                 )
                 batch.add(str(ticker), merge)
                 added_rows += len(merge.added)
-                if merge.reason is None:
+                if merge.action is not MergeAction.REJECTED or merge.reason is None:
                     continue
                 logger.warning("%s: %s", ticker, merge.reason)
                 if merge.agreement is not None and merge.agreement.overlap_count >= 2:
@@ -1504,7 +1739,8 @@ def merge_price_generations(
             stats["dividend_candidates"] = int(
                 con.execute(
                     "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
-                    "FROM merge_src.dividends) s "
+                    "FROM merge_src.dividends "
+                    "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0) s "
                     "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
                     "SELECT 1 FROM dividends d "
                     "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
@@ -1516,7 +1752,9 @@ def merge_price_generations(
                     "INSERT INTO dividends (ticker, ex_date, cash_amount) "
                     "SELECT s.ticker, s.ex_date, s.cash_amount FROM ("
                     "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
-                    "FROM merge_src.dividends GROUP BY ticker, ex_date) s "
+                    "FROM merge_src.dividends "
+                    "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0 "
+                    "GROUP BY ticker, ex_date) s "
                     "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
                     "SELECT 1 FROM dividends d "
                     "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
@@ -1755,29 +1993,13 @@ def _as_frame(value: object) -> pd.DataFrame:
     return value
 
 
-def fetch_dividend_events(
-    tickers: list[str], *, sleep_s: float = 0.5
-) -> pd.DataFrame:
-    """Cash dividend ex-dates per ticker from provider corporate actions.
-
-    Full history per ticker (ex-dates years back still contaminate old cost
-    bases at replay). Fetch each provider symbol once and materialize its
-    events under both the provider symbol and any requested historical alias.
-    Per-provider failures are logged; a missing row means unknown, never clean.
-    Never raises for fetch issues.
-    """
-    rows = []
-    resolver = TickerResolver()
-    provider_aliases: dict[str, set[str]] = {}
-    for ticker in sorted({str(t).strip().upper() for t in tickers if str(t).strip()}):
-        provider = _price_provider_alias(ticker, resolver) or ticker
-        provider_aliases.setdefault(provider, set()).update({ticker, provider})
-
-    for provider in sorted(provider_aliases):
-        try:
-            actions = yf.Ticker(provider).actions
-            if actions is None or actions.empty or "Dividends" not in actions.columns:
-                continue
+def _fetch_provider_dividends(
+    provider: str, aliases: tuple[str, ...], sleep_s: float
+) -> list[dict]:
+    rows: list[dict] = []
+    try:
+        actions = yf.Ticker(provider).actions
+        if actions is not None and not actions.empty and "Dividends" in actions.columns:
             pays = actions.loc[actions["Dividends"].fillna(0) > 0, "Dividends"]
             for ex_date, cash in pays.items():
                 day = pd.to_datetime(ex_date, errors="coerce")
@@ -1790,27 +2012,120 @@ def fetch_dividend_events(
                         "ex_date": day.date(),
                         "cash_amount": amount,
                     }
-                    for alias in sorted(provider_aliases[provider])
+                    for alias in aliases
                 )
-        except Exception as exc:  # noqa: BLE001 - per-ticker fetch isolation
-            logger.warning("Dividend fetch failed for %s: %s", provider, exc)
-        if sleep_s > 0:
-            time.sleep(sleep_s)
+    except Exception as exc:  # noqa: BLE001 - per-ticker fetch isolation
+        logger.warning("Dividend fetch failed for %s: %s", provider, exc)
+    if sleep_s > 0:
+        time.sleep(sleep_s)
+    return rows
+
+
+def fetch_dividend_events(
+    tickers: list[str], *, sleep_s: float = 0.0, max_workers: int = 8
+) -> pd.DataFrame:
+    """Cash dividend ex-dates per ticker from provider corporate actions.
+
+    Full history per ticker (ex-dates years back still contaminate old cost
+    bases at replay). Fetch each provider symbol once and materialize its
+    events under both the provider symbol and any requested historical alias.
+    Per-provider failures are logged; a missing row means unknown, never clean.
+    Never raises for fetch issues.
+    """
+    resolver = TickerResolver()
+    provider_aliases: dict[str, set[str]] = {}
+    for ticker in sorted({str(t).strip().upper() for t in tickers if str(t).strip()}):
+        provider = _price_provider_alias(ticker, resolver) or ticker
+        provider_aliases.setdefault(provider, set()).update({ticker, provider})
+
+    providers = sorted(provider_aliases)
+    if not providers:
+        return pd.DataFrame(columns=["ticker", "ex_date", "cash_amount"])
+
+    rows: list[dict] = []
+    if max_workers > 1 and len(providers) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(providers))) as pool:
+            for chunk in pool.map(
+                lambda p: _fetch_provider_dividends(p, tuple(sorted(provider_aliases[p])), sleep_s),
+                providers,
+            ):
+                rows.extend(chunk)
+    else:
+        for provider in providers:
+            rows.extend(
+                _fetch_provider_dividends(provider, tuple(sorted(provider_aliases[provider])), sleep_s)
+            )
     return pd.DataFrame(rows, columns=["ticker", "ex_date", "cash_amount"])
 
 
 def upsert_dividends(db: Database, events: pd.DataFrame) -> int:
-    """Persist dividend events idempotently; returns rows present afterwards."""
+    """Persist validated dividend events idempotently; returns rows present afterwards.
+
+    Rejects non-finite or non-positive ``cash_amount`` values and drops
+    impossible dividends exceeding 50% of the prior served raw close.
+    """
     if events.empty:
         return 0
     clean = events.dropna(subset=["ticker", "ex_date"]).copy()
     clean["ticker"] = clean["ticker"].astype(str).str.strip().str.upper()
     clean["ex_date"] = pd.to_datetime(clean["ex_date"], errors="coerce").dt.date
-    clean = clean.dropna(subset=["ex_date"]).drop_duplicates(["ticker", "ex_date"])
+    clean["cash_amount"] = pd.to_numeric(clean["cash_amount"], errors="coerce")
+    valid_amt = np.isfinite(clean["cash_amount"].to_numpy(dtype="float64")) & (
+        clean["cash_amount"] > 0
+    )
+    dropped_invalid = int((~valid_amt).sum())
+    if dropped_invalid:
+        logger.warning(
+            "Dropped %d dividend row(s) with non-finite or non-positive cash_amount",
+            dropped_invalid,
+        )
+    clean = clean.loc[valid_amt].dropna(subset=["ex_date"]).drop_duplicates(["ticker", "ex_date"])
     if clean.empty:
-        return 0
+        return int(db.conn.execute("SELECT COUNT(*) FROM dividends").fetchone()[0])
     db.conn.execute("CREATE TEMP TABLE _div_stage AS SELECT * FROM clean")
     try:
+        if PriceRepository(db.conn).has_generation_store():
+            bad_rows = db.conn.execute(
+                """
+                WITH prior AS (
+                    SELECT d.ticker, d.ex_date, d.cash_amount,
+                           arg_max(v.close / v.adjustment_factor, v.date) AS prev_raw_close
+                    FROM _div_stage d
+                    JOIN price_generation_state s ON s.ticker = d.ticker
+                    JOIN price_generation_values v
+                      ON v.ticker = s.ticker AND v.generation = s.served_generation
+                    WHERE v.date < d.ex_date
+                      AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0
+                      AND v.adjustment_factor IS NOT NULL
+                      AND isfinite(v.adjustment_factor)
+                      AND v.adjustment_factor > 0
+                    GROUP BY d.ticker, d.ex_date, d.cash_amount
+                )
+                SELECT ticker, ex_date, cash_amount, prev_raw_close
+                FROM prior
+                WHERE prev_raw_close > 0 AND cash_amount > ? * prev_raw_close
+                ORDER BY ticker, ex_date
+                """,
+                [_MAX_DIVIDEND_RATIO],
+            ).fetchall()
+            if bad_rows:
+                sample = ", ".join(
+                    f"{t}({d}: {amt:g} > 50% of {raw:.4g})"
+                    for t, d, amt, raw in bad_rows[:5]
+                )
+                logger.warning(
+                    "Quarantined %d impossible dividend(s) (>50%% of prior raw close): %s",
+                    len(bad_rows),
+                    sample,
+                )
+                bad_tickers = [str(r[0]) for r in bad_rows]
+                bad_dates = [r[1] for r in bad_rows]
+                db.conn.execute(
+                    "DELETE FROM _div_stage d "
+                    "USING (SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS ex_date) b "
+                    "WHERE d.ticker = b.ticker AND d.ex_date = b.ex_date",
+                    [bad_tickers, bad_dates],
+                )
         db.conn.execute("""
             INSERT INTO dividends (ticker, ex_date, cash_amount)
             SELECT ticker, ex_date, cash_amount FROM _div_stage
@@ -1819,3 +2134,121 @@ def upsert_dividends(db: Database, events: pd.DataFrame) -> int:
     finally:
         db.conn.execute("DROP TABLE IF EXISTS _div_stage")
     return db.conn.execute("SELECT COUNT(*) FROM dividends").fetchone()[0]
+
+
+def certify_price_generations(
+    db: Database, tickers: list[str] | None = None, *, batch_size: int = 100
+) -> dict[str, int]:
+    """Certify stored adjusted generations and publish updated state rows.
+
+    Demotes any ``COMPARABLE`` ``served_generation`` that fails certification
+    to ``Comparability.UNKNOWN`` and promotes valid alternatives when available.
+    Caller owns snapshot publication.
+    """
+    conn = db.conn
+    if not PriceRepository(conn).has_generation_store():
+        return {"checked": 0, "certified": 0, "promoted": 0, "demoted": 0, "unknown": 0}
+    filter_tickers = sorted({str(t).strip().upper() for t in tickers}) if tickers is not None else None
+    if filter_tickers is not None and not filter_tickers:
+        return {"checked": 0, "certified": 0, "promoted": 0, "demoted": 0, "unknown": 0}
+
+    state_query = (
+        "SELECT ticker, served_generation, comparability, alternate_generation, reason "
+        "FROM price_generation_state"
+    )
+    gen_query = (
+        "SELECT DISTINCT ticker FROM price_generations WHERE basis = ?"
+    )
+    if filter_tickers is not None:
+        state_rows = conn.execute(
+            state_query + " WHERE ticker IN (SELECT UNNEST(?))", [filter_tickers]
+        ).fetchall()
+        gen_tickers = [
+            r[0]
+            for r in conn.execute(
+                gen_query + " AND ticker IN (SELECT UNNEST(?))",
+                [PRICE_BASIS, filter_tickers],
+            ).fetchall()
+        ]
+    else:
+        state_rows = conn.execute(state_query).fetchall()
+        gen_tickers = [r[0] for r in conn.execute(gen_query, [PRICE_BASIS]).fetchall()]
+
+    states = {
+        str(ticker): {
+            "generation_id": served,
+            "comparability_status": Comparability(status),
+            "alternate_generation": alternate,
+            "reason": reason,
+        }
+        for ticker, served, status, alternate, reason in state_rows
+    }
+    target_tickers = sorted(set(states) | set(gen_tickers))
+    if not target_tickers:
+        return {"checked": 0, "certified": 0, "promoted": 0, "demoted": 0, "unknown": 0}
+
+    div_df = conn.execute(
+        "SELECT ticker, ex_date, cash_amount FROM dividends "
+        "WHERE ticker IN (SELECT UNNEST(?)) ORDER BY ticker, ex_date",
+        [target_tickers],
+    ).fetchdf()
+    dividends_by_ticker = {
+        str(t): frame[["ex_date", "cash_amount"]].reset_index(drop=True)
+        for t, frame in div_df.groupby("ticker", sort=False)
+    }
+    empty_divs = pd.DataFrame(columns=["ex_date", "cash_amount"])
+
+    counts = {"checked": 0, "certified": 0, "promoted": 0, "demoted": 0, "unknown": 0}
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        for start_idx in range(0, len(target_tickers), batch_size):
+            batch = target_tickers[start_idx : start_idx + batch_size]
+            batch_rows = conn.execute(
+                "SELECT ticker, generation, date, close, adjustment_factor "
+                "FROM price_generation_values "
+                "WHERE ticker IN (SELECT UNNEST(?)) AND basis = ? "
+                "ORDER BY ticker, generation, date",
+                [batch, PRICE_BASIS],
+            ).fetchdf()
+            by_ticker = {
+                str(t): frame for t, frame in batch_rows.groupby("ticker", sort=False)
+            }
+            for ticker in batch:
+                rows = by_ticker.get(ticker)
+                generations = (
+                    {
+                        str(gen): frame[["date", "close", "adjustment_factor"]].reset_index(drop=True)
+                        for gen, frame in rows.groupby("generation", sort=False)
+                    }
+                    if rows is not None and not rows.empty
+                    else {}
+                )
+                cert = certify_adjusted_price_generations(
+                    generations, dividends_by_ticker.get(ticker, empty_divs)
+                )
+                old_state = states.get(
+                    ticker,
+                    {
+                        "generation_id": None,
+                        "comparability_status": Comparability.UNKNOWN,
+                        "alternate_generation": None,
+                        "reason": "price comparability unknown: persisted state missing",
+                    },
+                )
+                new_state = publish_price_generation_certification(db, ticker, cert, old_state)
+                counts["checked"] += 1
+                old_status = old_state["comparability_status"]
+                new_status = new_state["comparability_status"]
+                if new_status is Comparability.COMPARABLE:
+                    counts["certified"] += 1
+                    if old_status is Comparability.UNKNOWN:
+                        counts["promoted"] += 1
+                else:
+                    counts["unknown"] += 1
+                    if old_status is Comparability.COMPARABLE:
+                        counts["demoted"] += 1
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return counts

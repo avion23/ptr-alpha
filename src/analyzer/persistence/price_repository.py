@@ -131,6 +131,19 @@ def previous_nyse_session(day) -> pd.Timestamp:
     return pd.Timestamp(_previous_nyse_session_ns(day_ts.value))
 
 
+def is_nyse_trading_day(d: date) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` on an NYSE session, else ``(False, reason)``.
+
+    ``reason`` is ``"weekend"`` or ``"nyse_holiday"`` using ``NYSE_HOLIDAYS``.
+    """
+    day_ts = _normalize_session_date(d)
+    if day_ts.weekday() >= 5:
+        return False, "weekend"
+    if len(NYSE_HOLIDAYS.holidays(start=day_ts, end=day_ts)) > 0:
+        return False, "nyse_holiday"
+    return True, None
+
+
 PRICE_BASIS: Final = "yfinance-adjusted-close-v1"
 
 SERVED_CLOSE_COLUMNS: Final = (
@@ -374,24 +387,20 @@ class PriceRepository:
             symbol for symbol in symbols_list if symbol not in state_ticker_set
         ]
 
-        # Only scan active (served / alternate) generations when state names a
-        # stored served generation; never scan thousands of dead historical
-        # generations. Tickers without a stored served state fall back to their
-        # stored generations so window certification still works on partial fixtures.
+        # Only scan the served generation when state names a stored served
+        # generation; never scan dead historical generations or fall back to
+        # unmerged alternate_generation. Tickers without a state row fall back
+        # to their stored non-alternate generations so window certification
+        # still works on partial fixtures.
         frames_to_concat: list[pd.DataFrame] = []
         if state_tickers:
-            gen_match = (
-                "(v.generation = s.served_generation OR v.generation = s.alternate_generation)"
-                if has_alternate
-                else "v.generation = s.served_generation"
-            )
             served_rows = self.conn.execute(
                 "SELECT v.ticker, v.generation, v.date, v.close, "
                 "v.adjustment_factor, v.basis AS value_basis, "
                 "g.basis AS generation_basis, g.created_at "
                 "FROM price_generation_state s "
                 "JOIN price_generation_values v ON v.ticker=s.ticker "
-                f"AND {gen_match} "
+                "AND v.generation = s.served_generation "
                 "JOIN price_generations g ON g.ticker=v.ticker "
                 "AND g.generation=v.generation "
                 "WHERE s.ticker IN (SELECT UNNEST(?)) "
@@ -403,6 +412,14 @@ class PriceRepository:
             if not served_rows.empty:
                 frames_to_concat.append(served_rows)
         if fallback_tickers:
+            alt_exclude = (
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM price_generation_state s "
+                "WHERE s.ticker = v.ticker AND s.alternate_generation = v.generation"
+                ") "
+                if has_alternate
+                else ""
+            )
             fallback_rows = self.conn.execute(
                 "SELECT v.ticker, v.generation, v.date, v.close, "
                 "v.adjustment_factor, v.basis AS value_basis, "
@@ -413,6 +430,7 @@ class PriceRepository:
                 "WHERE v.ticker IN (SELECT UNNEST(?)) "
                 "AND v.date BETWEEN ? AND ? "
                 "AND v.basis=? AND g.basis=? "
+                f"{alt_exclude}"
                 "ORDER BY v.ticker, v.generation, v.date",
                 [fallback_tickers, start, end, PRICE_BASIS, PRICE_BASIS],
             ).fetchdf()
@@ -652,16 +670,24 @@ class PriceRepository:
                 {"ex_date": action_dates.dt.normalize(), "cash_amount": amounts}
             )
 
-        # One internally valid fetch certifies a window. Prefer the served
-        # scale; otherwise try newest evidence first, without requiring another
-        # fetch to agree or letting a bad alternate invalidate good evidence.
-        ordered_generations = sorted(
-            frames,
-            key=lambda generation: (
-                generation == served_generation, created_at[generation], generation
-            ),
-            reverse=True,
+        # Single price authority: when state names a stored served generation,
+        # certify ONLY that served generation (never fall back to unmerged
+        # alternate_generation). When served_generation is absent (partial
+        # test fixture), try newest stored non-alternate generation first.
+        has_served_rows = bool(
+            served_generation
+            and (stored["generation"].astype(str) == served_generation).any()
         )
+        if has_served_rows:
+            ordered_generations = [served_generation] if served_generation in frames else []
+        else:
+            ordered_generations = sorted(
+                frames,
+                key=lambda generation: (
+                    generation == served_generation, created_at[generation], generation
+                ),
+                reverse=True,
+            )
         certifications = {}
         selected = None
         for generation in ordered_generations:

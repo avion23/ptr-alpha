@@ -120,7 +120,7 @@ def test_dividend_actions_fetch_provider_symbols_and_materialize_alias_rows():
             ["ANTM", "ELV", "WLTW", "WTW", "FB", "META"], sleep_s=0
         )
 
-    assert calls == ["ELV", "META", "WTW"]
+    assert sorted(calls) == ["ELV", "META", "WTW"]
     by_alias = {
         row.ticker: row.cash_amount for row in events.itertuples(index=False)
     }

@@ -9,6 +9,7 @@ price generation; anything else is reported, not repaired.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from enum import Enum, StrEnum
@@ -24,9 +25,12 @@ from analyzer.persistence.price_repository import (
     previous_nyse_session,
 )
 
+logger = logging.getLogger(__name__)
+
 # Outcome horizon in calendar days. 180 chosen 2026-11-17 (docs/core-algorithm.md, "Horizon").
 HORIZON_DAYS = 180
 BENCHMARK = "SPY"
+EXTREME_EXCESS_RETURN_PCT = 500.0  # >500% excess return (5.0x ratio excess)
 
 
 class Benchmark(StrEnum):
@@ -180,7 +184,42 @@ def excess_return_for_window(
     ) * 100.0
     if not math.isfinite(excess):
         return math.nan, ReturnStatus.MISSING_PRICE
+    if abs(excess) > EXTREME_EXCESS_RETURN_PCT:
+        logger.warning(
+            "Extreme excess return %.2f%% for %s (%s -> %s vs %s; entry=%.4g, exit=%.4g)",
+            excess,
+            ticker,
+            entry.date(),
+            exit_date.date(),
+            benchmark,
+            security_entry,
+            security_exit,
+        )
     return excess, ReturnStatus.OK
+
+
+def extreme_return_summary(
+    values: pd.Series | np.ndarray, *, threshold_pct: float = EXTREME_EXCESS_RETURN_PCT
+) -> dict:
+    """Summarize extreme return outliers without altering or suppressing values."""
+    arr = pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(dtype="float64")
+    finite = arr[np.isfinite(arr)]
+    if len(finite) == 0:
+        return {
+            "count": 0,
+            "threshold_pct": float(threshold_pct),
+            "max_abs_pct": None,
+            "min_pct": None,
+            "max_pct": None,
+        }
+    extreme = finite[np.abs(finite) > threshold_pct]
+    return {
+        "count": int(len(extreme)),
+        "threshold_pct": float(threshold_pct),
+        "max_abs_pct": float(np.abs(finite).max()),
+        "min_pct": float(finite.min()),
+        "max_pct": float(finite.max()),
+    }
 
 
 def session_close(

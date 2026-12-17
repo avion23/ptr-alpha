@@ -697,7 +697,7 @@ def test_refresh_main_runs_post_merge_certification(tmp_path):
             [(
                 "CRPT",
                 "bad-g",
-                pd.Series([10.0, 40.0, 10.0, 10.5], index=dates),
+                pd.Series([10.0, 150.0, 10.0, 10.5], index=dates),
                 pd.Series(1.0, index=dates),
                 PRICE_BASIS,
             )],

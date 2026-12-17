@@ -341,7 +341,7 @@ def test_cron_module_entrypoint_runs_actual_spawn_worker_without_api(tmp_path):
 
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "1e999"])
 def test_nonfinite_raw_source_is_durable_refusal_without_stopping_other_documents(scope, monkeypatch, number):
-    from analyzer.ocr import common
+    from analyzer.ocr import gemini, glm
 
     root, _ = scope
     second_pdf = root / "2025" / "pdfs" / "b.pdf"
@@ -358,18 +358,24 @@ def test_nonfinite_raw_source_is_durable_refusal_without_stopping_other_document
     prefix = "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nROW: "
     invalid = prefix + json.dumps(row).replace('"NUMBER_TOKEN"', number)
     valid = prefix + json.dumps(row).replace('"NUMBER_TOKEN"', '123')
-    run = common.subprocess.run
     calls = []
 
-    def provider(command, *args, **kwargs):
-        if command[0] != "llm":
-            return run(command, *args, **kwargs)
-        artifact = Path(command[command.index("-a") + 1])
-        doc = "b" if artifact.read_bytes() == second_bytes else "a"
-        calls.append(doc)
-        return SimpleNamespace(returncode=0, stdout=invalid if doc == "a" else valid, stderr="")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
 
-    monkeypatch.setattr(common.subprocess, "run", provider)
+    def fake_rasterize(pdf_path, dpi=200):
+        doc = "b" if Path(pdf_path).read_bytes() == second_bytes else "a"
+        return [f"data:image/png;base64,{doc}"]
+
+    def fake_read_pages(page_data_urls, config, *, response_sink=None):
+        doc = page_data_urls[0].split(",", 1)[1]
+        calls.append(doc)
+        text = invalid if doc == "a" else valid
+        if response_sink is not None:
+            response_sink(text)
+        return text
+
+    monkeypatch.setattr(glm, "rasterize_page_data_urls", fake_rasterize)
+    monkeypatch.setattr(gemini, "read_pages", fake_read_pages)
     summary = coordinator.run_pipeline(root, [2025], local_workers=0, gemini_workers=1)
     assert sorted(calls) == ["a", "b"]
     assert summary["completed_attempts"] == 2

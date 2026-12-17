@@ -50,7 +50,16 @@ def extraction_recipe(lane: ExtractionLane) -> str:
     else:
         options.update(prompt_sha256=common.PROMPT_SHA256, temperature=0)
         if lane == ExtractionLane.GEMINI:
-            options.update(model=common.MODEL, parser=common.GEMINI_PARSER_VERSION)
+            from analyzer.ocr import gemini, glm
+
+            paths.extend([Path(gemini.__file__), Path(glm.__file__)])
+            # The model and render options are public recipe data; API keys are NOT recipe material.
+            options.update(
+                model=gemini.resolve_gemini_model(),
+                parser=common.GEMINI_PARSER_VERSION,
+                render_dpi=gemini.RENDER_DPI,
+                pages_per_request=gemini.MAX_PAGES_PER_REQUEST,
+            )
         else:
             from analyzer.ocr import glm
 
@@ -212,24 +221,26 @@ def _extract(work: WorkEnvelope, spool_dir: str, evidence: dict) -> tuple[list[d
                 # normalized parser rows and pretend they were source text.
                 return rows, source.stdout if source.stdout.strip("\f\n\r\t ") else None, None
             case ExtractionLane.GEMINI:
-                raw, error, metadata = common.call_gemini(
-                    str(snapshot.path), doc_id=work.doc_id,
-                    cache_dir=str(Path(spool_dir) / "gemini_cache"),
-                    parser_version=work.extraction_recipe,
-                    response_sink=evidence["provider_responses"].append,
-                )
-                if error:
-                    # Error text is evidence, not an operational log/detail.
-                    evidence["provider_error"] = error
+                from analyzer.ocr import gemini
+
+                try:
+                    raw, parsed, model = gemini.read_pdf(
+                        work,
+                        snapshot.path,
+                        response_sink=evidence["provider_responses"].append,
+                    )
+                except gemini.GeminiReadError as exc:
+                    evidence["provider_error"] = str(exc)
+                    raise _Failed(exc.kind, str(exc), raw=exc.raw_response) from exc
+                except common.GeminiOutputError as exc:
+                    msg = f"invalid_response: {exc}"
+                    evidence["provider_error"] = msg
                     raise _Failed(
-                        FailureKind.RATE_LIMITED if common.is_quota_error(error)
-                        else FailureKind.PROVIDER_ERROR, "provider extraction failed")
-                if (raw is None or metadata is None or metadata.parsed is None
-                        or metadata.sha256 != work.artifact_sha256
-                        or metadata.page_count != work.page_count):
-                    raise _Failed(FailureKind.PARSE_ERROR,
-                                  "provider success lacks bound validated response metadata")
-                parsed = metadata.parsed
+                        FailureKind.PARSE_ERROR,
+                        msg,
+                        raw=evidence["provider_responses"][-1] if evidence["provider_responses"] else None,
+                    ) from exc
+                evidence["model"] = model
             case ExtractionLane.GLM:
                 from analyzer.ocr import glm
                 from analyzer.ocr.ingestion import publish_glm_staging_record

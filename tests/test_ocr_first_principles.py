@@ -133,7 +133,11 @@ def test_normal_replay_preserves_legacy_canonical_rowset(env, monkeypatch, sourc
 @pytest.mark.slow
 def test_empty_replay_sees_row_delivery_even_when_it_sorts_later(env, monkeypatch):
     db, root = env
-    nonempty = bundle(register(db, root, "same"), [BAD, BAD])
+    nonempty = replace(
+        bundle(register(db, root, "same"), [row(), row(asset="Microsoft (MSFT)")]),
+        outcome=ExtractionOutcome.NEEDS_REVIEW,
+        detail="quarantined",
+    )
     row_path = publish(nonempty, root)
     work = register(db, root, "same", ExtractionLane.GLM, new_document=False)
     empty = ResultBundle(work, ExtractionOutcome.CANDIDATE, [], evidence={

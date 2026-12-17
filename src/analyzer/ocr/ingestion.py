@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import duckdb
 from pathlib import Path
 
+from analyzer.member_names import canonical_member_key, chamber_scoped_member_key
 from analyzer.persistence.database import Database
 from analyzer.persistence.parse_run_repository import parse_run_source
 from analyzer.ocr.common import (
@@ -277,12 +278,12 @@ def get_ocr_work_items(
             SELECT doc_id,
                    COUNT(*) FILTER (
                        WHERE source = 'gemini_ocr'
-                             AND (chamber = 'House' OR chamber IS NULL)
+                             AND LOWER(COALESCE(chamber, 'house')) = 'house'
                              AND ingestion_generation = ?
                    ) AS current_ocr_row_count,
                    COUNT(*) FILTER (
                        WHERE source = 'gemini_ocr'
-                         AND (chamber = 'House' OR chamber IS NULL)
+                         AND LOWER(COALESCE(chamber, 'house')) = 'house'
                          AND (ingestion_generation IS NULL OR ingestion_generation <> ?)
                    ) AS stale_ocr_row_count
             FROM transactions
@@ -362,7 +363,7 @@ def get_ocr_work_items(
                    instrument_type, strike_price, expiry_date
             FROM transactions
             WHERE doc_id = ? AND source = 'gemini_ocr'
-              AND (chamber = 'House' OR chamber IS NULL)
+              AND LOWER(COALESCE(chamber, 'house')) = 'house'
               AND ingestion_generation = ? AND artifact_sha256 = ?
             ORDER BY source_row_id
             """,
@@ -373,7 +374,7 @@ def get_ocr_work_items(
             """
             SELECT COUNT(*) FROM transactions
             WHERE doc_id = ? AND source = 'gemini_ocr'
-              AND (chamber = 'House' OR chamber IS NULL)
+              AND LOWER(COALESCE(chamber, 'house')) = 'house'
               AND NOT (
                   ingestion_generation IS NOT DISTINCT FROM ?
                   AND artifact_sha256 IS NOT DISTINCT FROM ?
@@ -589,6 +590,13 @@ def normalize_date(date_str):
     return f"{year}-{month_i:02d}-{day_i:02d}"
 
 
+_NON_TICKER_TOKENS = frozenset({
+    "LLC", "LP", "LLP", "INC", "ETF", "ST", "MF", "OT", "THE", "NEW", "CMN", "COM",
+    "JAPAN", "IRA", "CHINA", "ADR", "INDIA", "CORP", "TRUST", "REDEM", "STATUS",
+    "SIGNED", "SYMBOL", "CRYPTO", "SOLANA", "RIPPLE",
+})
+
+
 def extract_ticker(asset, *, explicit_only=False):
     """Extract stock ticker from common House asset formats."""
     if not asset:
@@ -603,10 +611,9 @@ def extract_ticker(asset, *, explicit_only=False):
             r"\$([A-Z]{1,5}(?:\.[AB])?)\b",
         ])
     for pattern in patterns:
-        match = re.search(pattern, text)
-        if match:
+        for match in re.finditer(pattern, text):
             ticker = match.group(1)
-            if ticker not in {"LLC", "LP", "LLP", "INC", "ETF", "ST", "MF", "OT", "THE", "NEW", "CMN", "COM"}:
+            if ticker not in _NON_TICKER_TOKENS:
                 return ticker
     return None
 
@@ -1496,6 +1503,22 @@ def _retain_partial_ocr_result(
     )
 
 
+def _delete_ticker_overlays(conn, transaction_ids: list[int]) -> None:
+    """Delete ticker_overlay fills bound to retired or in-place-mutated transaction IDs."""
+    if not transaction_ids:
+        return
+    exists = conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = current_schema() AND table_name = 'ticker_overlay' LIMIT 1"
+    ).fetchone()
+    if exists is None:
+        return
+    conn.execute(
+        "DELETE FROM ticker_overlay WHERE transaction_id IN (SELECT UNNEST(?))",
+        [transaction_ids],
+    )
+
+
 def archive_rows(conn, table, predicate, parameters):
     """Archive exactly the rows a transactional mutation is about to retire."""
     history = {"transactions": "transaction_versions", "pdf_parse_runs": "parse_run_versions"}[table]
@@ -1530,18 +1553,20 @@ def record_failed_ocr_attempt(
         if artifact_sha256 and ingestion_generation:
             archive_rows(conn, "transactions",
                           "source = 'gemini_ocr' AND doc_id = ? "
-                          "AND (chamber = 'House' OR chamber IS NULL) "
+                          "AND LOWER(COALESCE(chamber, 'house')) = 'house' "
                           "AND ingestion_generation = ? AND artifact_sha256 = ?",
                           [str(doc_id), ingestion_generation, artifact_sha256])
-            conn.execute(
+            deleted = conn.execute(
                 """
                 DELETE FROM transactions
                 WHERE source = 'gemini_ocr' AND doc_id = ?
-                  AND (chamber = 'House' OR chamber IS NULL)
+                  AND LOWER(COALESCE(chamber, 'house')) = 'house'
                   AND ingestion_generation = ? AND artifact_sha256 = ?
+                RETURNING id
                 """,
                 [str(doc_id), ingestion_generation, artifact_sha256],
-            )
+            ).fetchall()
+            _delete_ticker_overlays(conn, [row[0] for row in deleted])
         record_parse_run(
             conn,
             doc_id,
@@ -1807,12 +1832,14 @@ def _insert_transactions(
             if status == "no_txs":
                 archive_rows(conn, "transactions",
                               "source = 'gemini_ocr' AND doc_id = ? "
-                              "AND (chamber = 'House' OR chamber IS NULL)", [str(doc_id)])
-                conn.execute(
+                              "AND LOWER(COALESCE(chamber, 'house')) = 'house'", [str(doc_id)])
+                deleted = conn.execute(
                     "DELETE FROM transactions WHERE source = 'gemini_ocr' "
-                    "AND doc_id = ? AND (chamber = 'House' OR chamber IS NULL)",
+                    "AND doc_id = ? AND LOWER(COALESCE(chamber, 'house')) = 'house' "
+                    "RETURNING id",
                     [str(doc_id)],
-                )
+                ).fetchall()
+                _delete_ticker_overlays(conn, [row[0] for row in deleted])
             record_parse_run(
                 conn,
                 doc_id,
@@ -1886,9 +1913,14 @@ def _normalize_ocr_rows(
                 errors.append(f"bad transaction date: {tx['date']}")
                 continue
 
+            member_name = tx.get("member") or member
+            member_key = canonical_member_key(member_name) or None
+            chamber_member_key = chamber_scoped_member_key(member_name, "house") or None
             values = {
                 "doc_id": str(doc_id),
-                "member": tx.get("member") or member,
+                "member": member_name,
+                "member_key": member_key,
+                "chamber_member_key": chamber_member_key,
                 "ticker": ticker,
                 "transaction_date": tx_date,
                 "disclosure_date": disclosure_date,
@@ -1909,7 +1941,7 @@ def _normalize_ocr_rows(
                 else f"{doc_id}:row:{source_row_number}"
             )
             authoritative_provenance = {
-                "chamber": "House",
+                "chamber": "house",
                 "source_record_id": str(doc_id),
                 "source_row_id": row_identity,
                 "official_filing_date": filing_date,
@@ -1998,7 +2030,7 @@ def _verified_final_admission(conn, doc_id, admission):
         raise ValueError("transaction columns changed; update the final projection")
     stored = conn.execute(
         f"SELECT {', '.join(OCR_INSERT_COLUMNS)} FROM transactions "
-        "WHERE source = 'gemini_ocr' AND doc_id = ? AND (chamber = 'House' OR chamber IS NULL)",
+        "WHERE source = 'gemini_ocr' AND doc_id = ? AND LOWER(COALESCE(chamber, 'house')) = 'house'",
         [str(doc_id)],
     ).fetchall()
     actual = canonical_ocr_projection([dict(zip(OCR_INSERT_COLUMNS, row)) for row in stored])
@@ -2008,14 +2040,19 @@ def _verified_final_admission(conn, doc_id, admission):
         raise ValueError("final SQL rows differ from the validated projection")
     digest = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":"),
                                        ensure_ascii=True, allow_nan=False).encode()).hexdigest()
-    return {"schema": "house-row-validated-admission-v1", "document_review": "none",
-            "normalization_recipe": admission["normalization_recipe"],
-            "raw_result_id": admission["raw_result_id"],
-            "raw_row_count": admission["raw_row_count"],
-            "admitted_row_count": len(expected), "dropped_rows": admission["dropped_rows"],
-            "cleared_notification_claims": admission["cleared_notification_claims"],
-            "member_disagreement": admission["member_disagreement"],
-            "final_projection_sha256": digest}
+    decision = {"schema": "house-row-validated-admission-v1", "document_review": "none",
+                "normalization_recipe": admission["normalization_recipe"],
+                "raw_result_id": admission["raw_result_id"],
+                "raw_row_count": admission["raw_row_count"],
+                "admitted_row_count": len(expected), "dropped_rows": admission["dropped_rows"],
+                "cleared_notification_claims": admission["cleared_notification_claims"],
+                "member_disagreement": admission["member_disagreement"],
+                "final_projection_sha256": digest}
+    if admission.get("warnings"):
+        decision["warnings"] = admission["warnings"]
+    if admission.get("supersedes_stored_row_reads") is not None:
+        decision["supersedes_stored_row_reads"] = admission["supersedes_stored_row_reads"]
+    return decision
 
 
 def _replace_accepted_ocr_rows(
@@ -2080,16 +2117,18 @@ def _replace_accepted_ocr_rows(
                           "OR LOWER(COALESCE(engines_attempted, '')) LIKE 'visionb%') "
                           "AND status IN ('success', 'no_txs')",
                           [str(doc_id), ingestion_generation, artifact_sha256])
-            conn.execute(
+            deleted_house = conn.execute(
                 """
                 DELETE FROM transactions
                 WHERE source = 'house_pdf'
                   AND doc_id = ?
                   AND ingestion_generation = ?
                   AND artifact_sha256 = ?
+                RETURNING id
                 """,
                 [str(doc_id), ingestion_generation, artifact_sha256],
-            )
+            ).fetchall()
+            _delete_ticker_overlays(conn, [row[0] for row in deleted_house])
             conn.execute(
                 """
                 UPDATE pdf_parse_runs
@@ -2130,10 +2169,12 @@ def _replace_accepted_ocr_rows(
         archive_rows(conn, "transactions",
                       f"EXISTS (SELECT 1 FROM {staging_table} AS staged WHERE "
                       + identity_join.replace("target.", "transactions.") + ")", [])
-        conn.execute(
+        updated = conn.execute(
             f"UPDATE transactions AS target SET {updates}, created_at = ? "
-            f"FROM {staging_table} AS staged WHERE {identity_join}", [datetime.datetime.now()]
-        )
+            f"FROM {staging_table} AS staged WHERE {identity_join} RETURNING target.id",
+            [datetime.datetime.now()],
+        ).fetchall()
+        _delete_ticker_overlays(conn, [row[0] for row in updated])
         conn.execute(
             f"INSERT INTO transactions ({', '.join(columns)}) "
             f"SELECT {', '.join(f'staged.{column}' for column in columns)} "
@@ -2145,17 +2186,18 @@ def _replace_accepted_ocr_rows(
         )
         archive_rows(conn, "transactions",
                       "source = 'gemini_ocr' AND doc_id = ? "
-                      "AND (chamber = 'House' OR chamber IS NULL) "
+                      "AND LOWER(COALESCE(chamber, 'house')) = 'house' "
                       f"AND NOT EXISTS (SELECT 1 FROM {staging_table} AS staged WHERE "
                       + stale_identity_join.replace("target.", "transactions.") + ")", [str(doc_id)])
-        conn.execute(
+        deleted_stale = conn.execute(
             "DELETE FROM transactions AS target "
             "WHERE target.source = 'gemini_ocr' AND target.doc_id = ? "
-            "AND (target.chamber = 'House' OR target.chamber IS NULL) "
+            "AND LOWER(COALESCE(target.chamber, 'house')) = 'house' "
             f"AND NOT EXISTS (SELECT 1 FROM {staging_table} AS staged "
-            f"WHERE {stale_identity_join})",
+            f"WHERE {stale_identity_join}) RETURNING target.id",
             [str(doc_id)],
-        )
+        ).fetchall()
+        _delete_ticker_overlays(conn, [row[0] for row in deleted_stale])
         count = len(rows)
         record_parse_run(
             conn,

@@ -158,6 +158,8 @@ def ingest_manual_result(
     data_dir: str | Path,
     work: WorkEnvelope,
     result: ResultBundle,
+    *,
+    replace: bool = False,
 ) -> tuple[str, Path]:
     """Persist and admit a saved manual result using the parent-owned connection.
 
@@ -168,6 +170,8 @@ def ingest_manual_result(
     from analyzer.ocr.coordinator import (
         _current_binding,
         _ingest,
+        _ingest_registered,
+        _register_receipt,
         _stored_result_blocker,
     )
     from analyzer.ocr.workers import _publish, load_result
@@ -239,10 +243,17 @@ def ingest_manual_result(
             raise ValueError(
                 "manual work is not running and has no saved idempotent result"
             )
-        blocked = _stored_result_blocker(db, work.doc_id)
-        if blocked:
-            raise ValueError(blocked)
+        if not replace:
+            blocked = _stored_result_blocker(db, work.doc_id)
+            if blocked:
+                raise ValueError(blocked)
         result_path = Path(_publish(result, str(Path(data_dir) / "pipeline")))
 
-    state = _ingest(db, result, result_path, Path(data_dir), source=None)
+    if replace:
+        receipt, predecessor = _register_receipt(db, result, result_path)
+        state = _ingest_registered(
+            db, result, receipt, predecessor, Path(data_dir), source=None, replace=True
+        )
+    else:
+        state = _ingest(db, result, result_path, Path(data_dir), source=None)
     return state, result_path

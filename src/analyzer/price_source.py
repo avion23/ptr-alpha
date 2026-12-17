@@ -57,8 +57,11 @@ _PRICE_CERTIFICATION_REL_TOL = 2e-2
 _DIVIDEND_STEP_REL_TOL = 1e-3
 _RECENT_PATH_OVERLAP_SESSIONS = 252
 _PING_PONG_RATIO = 3.0
+_PING_PONG_MIN_COUNT = 3
+_EXTREME_PING_PONG_RATIO = 10.0
 _PING_PONG_WINDOW_SESSIONS = 10
-_CATASTROPHIC_JUMP_RATIO = 5.0
+_CATASTROPHIC_UP_RATIO = 20.0
+_CATASTROPHIC_DOWN_RATIO = 0.02
 _MAX_DIVIDEND_RATIO = 0.5
 _SPLIT_FRACTION_RATIOS = ((3, 2), (5, 2), (4, 3))
 
@@ -734,8 +737,8 @@ def _detect_price_corruption(frame: pd.DataFrame) -> str | None:
         if not np.isfinite(ratios).all() or (ratios <= 0).any():
             return f"invalid {label} price transitions"
         catastrophic = np.flatnonzero(
-            (ratios >= _CATASTROPHIC_JUMP_RATIO)
-            | (ratios <= 1.0 / _CATASTROPHIC_JUMP_RATIO)
+            (ratios >= _CATASTROPHIC_UP_RATIO)
+            | (ratios <= _CATASTROPHIC_DOWN_RATIO)
         )
         if len(catastrophic):
             idx = int(catastrophic[0])
@@ -746,28 +749,38 @@ def _detect_price_corruption(frame: pd.DataFrame) -> str | None:
         spikes = np.flatnonzero(
             (ratios >= _PING_PONG_RATIO) | (ratios <= 1.0 / _PING_PONG_RATIO)
         )
+        ping_pongs: list[str] = []
         for idx in spikes.tolist():
             base = float(arr[idx])
             spike_val = float(arr[idx + 1])
             lookahead = arr[idx + 2 : idx + 2 + _PING_PONG_WINDOW_SESSIONS]
             if len(lookahead) == 0:
                 continue
-            if spike_val >= _PING_PONG_RATIO * base:
+            ratio = spike_val / base
+            if ratio >= _PING_PONG_RATIO:
                 reversals = np.flatnonzero(lookahead <= 2.0 * base)
                 if len(reversals):
                     rev_day = dates[idx + 2 + int(reversals[0])].date()
-                    return (
-                        f"reversible {label} ping-pong spike ({spike_val / base:.4g}x) "
+                    msg = (
+                        f"reversible {label} ping-pong spike ({ratio:.4g}x) "
                         f"on {dates[idx + 1].date()} reversed by {rev_day}"
                     )
+                    if ratio >= _EXTREME_PING_PONG_RATIO:
+                        return msg
+                    ping_pongs.append(msg)
             else:
                 reversals = np.flatnonzero(lookahead >= 0.5 * base)
                 if len(reversals):
                     rev_day = dates[idx + 2 + int(reversals[0])].date()
-                    return (
-                        f"reversible {label} ping-pong drop ({spike_val / base:.4g}x) "
+                    msg = (
+                        f"reversible {label} ping-pong drop ({ratio:.4g}x) "
                         f"on {dates[idx + 1].date()} reversed by {rev_day}"
                     )
+                    if ratio <= 1.0 / _EXTREME_PING_PONG_RATIO:
+                        return msg
+                    ping_pongs.append(msg)
+        if len(ping_pongs) >= _PING_PONG_MIN_COUNT:
+            return f"{len(ping_pongs)} repeated ping-pong spikes (first: {ping_pongs[0]})"
     return None
 
 

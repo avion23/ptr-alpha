@@ -216,10 +216,11 @@ def test_merge_generation_promotes_clean_retroactive_split_like_sndk(caplog):
 @pytest.mark.parametrize(
     "series",
     [
-        [10.0, 35.0, 10.2, 10.5],          # 3.5x reversible ping-pong spike
-        [30.0, 9.0, 29.0, 29.5],           # 0.3x reversible ping-pong drop
-        [10.0, 100.0, 101.0, 102.0],       # 10x unadjusted jump (MARUY)
-        [83_000_000.0, 1.60, 1.62, 1.65],  # catastrophic drop (PARA alt)
+        [10.0, 110.0, 10.5, 10.6],                          # 11x extreme reversible ping-pong spike
+        [30.0, 2.5, 29.0, 29.5],                            # 0.083x extreme reversible ping-pong drop
+        [10.0, 35.0, 10.0, 35.0, 10.0, 35.0, 10.0],         # >=3 repeated 3.5x ping-pong spikes (EFI/BBS)
+        [10.0, 250.0, 251.0, 252.0],                        # 25x catastrophic upward jump
+        [83_000_000.0, 1.60, 1.62, 1.65],                   # catastrophic drop <= 0.02x (PARA alt)
     ],
 )
 def test_corrupted_spikes_and_jumps_fail_certification_and_incoming_merge(tmp_path, series):
@@ -241,6 +242,19 @@ def test_corrupted_spikes_and_jumps_fail_certification_and_incoming_merge(tmp_pa
             persist=True,
         )
         assert "BAD" not in out.columns
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        [10.0, 1.0, 0.95, 1.05],   # real -90% biotech clinical trial crash (no survivorship bias)
+        [5.0, 20.0, 8.5, 8.2],     # real one-time 4x short squeeze (AMC Jan 2021)
+    ],
+)
+def test_real_biotech_crashes_and_single_squeezes_are_not_rejected(series):
+    no_divs = pd.DataFrame(columns=["ex_date", "cash_amount"])
+    cert = certify_adjusted_price_generations({"real": _cert_frame(series)}, no_divs)
+    assert cert["certified"]
 
 
 def test_impossible_dividends_quarantined_in_upsert_and_certification(tmp_path, caplog):
@@ -286,8 +300,8 @@ def test_publish_certification_demotes_corrupt_comparable_and_promotes_valid_alt
         store_generations(
             db,
             [
-                ("EFI", "g-bad", pd.Series([10.0, 50.0, 10.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
-                ("FIX", "g-bad", pd.Series([10.0, 50.0, 10.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
+                ("EFI", "g-bad", pd.Series([10.0, 150.0, 10.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
+                ("FIX", "g-bad", pd.Series([10.0, 150.0, 10.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
                 ("FIX", "g-good", pd.Series([10.0, 10.5, 11.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
             ],
         )

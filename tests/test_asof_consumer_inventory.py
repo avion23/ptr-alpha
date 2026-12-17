@@ -64,6 +64,7 @@ EXEMPT = {
     "src/analyzer/persistence/database.py:Database.replace_transactions_for_docs": 6,  # Persistence/history maintenance.
     "src/analyzer/download.py:preserve_existing_fields": 1,  # Reparse repair preserves existing fields.
     "src/analyzer/freshness.py:house_ingestion_freshness": 1,  # Monitoring aggregate: newest House disclosure date, not decision selection.
+    "src/analyzer/freshness.py:_non_trading_day_tx_check": 1,  # Monitoring diagnostic: weekend/NYSE-holiday transaction_date count, not decision selection.
     "src/analyzer/house_refresh.py:complete_house_refresh": 1,  # Refresh reporting and generation finalization, not decision selection.
     "src/analyzer/house_refresh.py:house_refresh_counts": 2,  # Refresh before/after population counts, not decision selection.
     "src/analyzer/persistence/parse_run_repository.py:ParseRunRepository.upsert": 1,  # Ingestion timestamp provenance.

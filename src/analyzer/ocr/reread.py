@@ -1,4 +1,4 @@
-"""Explicit re-read of named scanned filings by the Z.AI vision lane.
+"""Explicit re-read of named scanned filings by a vision lane (Gemini or Z.AI).
 
 A normal pipeline run never changes the rows of a filing that already has
 canonical rows. This module is the one path that does, and only when a script
@@ -29,6 +29,7 @@ LEASE_SECONDS = 3600
 
 def reread_batch(
     db: Database, data_dir: str | Path, doc_ids: list[str], *, workers: int = 6,
+    lane: ExtractionLane = ExtractionLane.GEMINI,
     log: Callable[[str], None] = print,
 ) -> dict:
     """Re-read ``doc_ids`` once each; return per-filing outcomes.
@@ -45,15 +46,17 @@ def reread_batch(
 
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    if not isinstance(lane, ExtractionLane) or lane not in (ExtractionLane.GEMINI, ExtractionLane.GLM):
+        raise ValueError(f"unsupported reread lane: {lane!r}")
     base = Path(data_dir).resolve()
     spool = base / "pipeline"
-    recipe = extraction_recipe(ExtractionLane.GLM)
+    recipe = extraction_recipe(lane)
     scope = _scope(db, None, sorted(set(doc_ids)))
     outcomes: dict[str, str] = {}
     queue: deque[tuple[str, float]] = deque()  # (task_id, not before monotonic time)
     tasks: dict[str, dict] = {}
     for item in scope:
-        work = _envelope(item, base, ExtractionLane.GLM, recipe)
+        work = _envelope(item, base, lane, recipe)
         db.work.register(work, priority=0)
         status = db.conn.execute("SELECT status FROM extraction_work WHERE task_id = ?",
                                  [work.task_id]).fetchone()[0]

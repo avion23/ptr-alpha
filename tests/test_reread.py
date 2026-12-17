@@ -14,14 +14,14 @@ ROWS = ("SELECT source_row_id, asset_description, transaction_date, transaction_
 
 
 def canonical_document(db, root, doc_id="canon"):
-    first = register(db, root, doc_id)
+    first = register(db, root, doc_id, ExtractionLane.GLM)
     assert coordinator._ingest(db, bundle(first, OLD), publish(bundle(first, OLD), root), root, None) == "accepted"
     db.conn.execute("UPDATE house_archive_generations SET metadata_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata), "
                     "ptr_count=(SELECT COUNT(DISTINCT doc_id) FROM house_generation_metadata)")
 
 
-def fresh_read(db, root, result_rows, doc_id="canon", outcome=ExtractionOutcome.CANDIDATE):
-    work = register(db, root, doc_id, ExtractionLane.GLM, new_document=False)
+def fresh_read(db, root, result_rows, doc_id="canon", outcome=ExtractionOutcome.CANDIDATE, lane=ExtractionLane.GEMINI):
+    work = register(db, root, doc_id, lane, new_document=False)
     result = bundle(work, result_rows or [row()])
     if outcome is not ExtractionOutcome.CANDIDATE:
         result = ResultBundle(work, outcome, [], None, result.evidence)
@@ -63,14 +63,29 @@ def test_a_read_that_admits_no_row_leaves_the_canonical_rows(env):
     assert db.conn.execute(ROWS, ["canon"]).fetchall() == before
 
 
-def test_an_empty_read_never_deletes_canonical_rows_even_when_replacing(env):
+def test_an_empty_read_supersedes_canonical_rows_only_when_replacing(env):
+    import json
+
     db, root = env
     canonical_document(db, root)
     before = db.conn.execute(ROWS, ["canon"]).fetchall()
     result, receipt, predecessor = fresh_read(db, root, [], outcome=ExtractionOutcome.VERIFIED_EMPTY)
-    state = coordinator._ingest_registered(db, result, receipt, predecessor, root, None, replace=True)
-    assert state == "needs_review"
+    assert coordinator._ingest_registered(db, result, receipt, predecessor, root, None, replace=False) == "needs_review"
     assert db.conn.execute(ROWS, ["canon"]).fetchall() == before
+    # Explicit replacement (replace=True) lets verified_empty supersede stale canonical rows and archive them.
+    db.work.requeue(result.work.task_id)
+    result2, receipt2, predecessor2 = fresh_read(db, root, [], outcome=ExtractionOutcome.VERIFIED_EMPTY, lane=ExtractionLane.GEMINI)
+    state = coordinator._ingest_registered(db, result2, receipt2, predecessor2, root, None, replace=True)
+    assert state == "verified_empty"
+    assert db.conn.execute(ROWS, ["canon"]).fetchall() == []
+    archived = {tuple(r) for r in db.conn.execute(
+        "SELECT source_row_id, asset_description, transaction_date, transaction_type "
+        "FROM transaction_versions WHERE doc_id='canon'").fetchall()}
+    assert set(map(tuple, before)) <= archived
+    detail = json.loads(db.conn.execute(
+        "SELECT detail FROM extraction_results WHERE result_id=?", [receipt2["result_id"]]
+    ).fetchone()[0])
+    assert detail["supersedes_stored_row_reads"]["superseded_canonical"] is True
 
 
 def test_reread_batch_reads_each_named_filing_once_and_replaces_its_rows(env, monkeypatch):

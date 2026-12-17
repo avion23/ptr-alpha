@@ -371,9 +371,12 @@ def test_a_failed_read_is_not_retried_without_being_named(env, monkeypatch):
 
 
 def test_an_empty_read_never_hides_rows_another_stored_read_reported(env):
+    from dataclasses import replace
+
     db, root = env
     first = register(db, root, "d1")
-    assert ingest(db, bundle(first, [BAD, BAD]), root) == "needs_review"
+    admissible = replace(bundle(first, [row(), row(asset="Microsoft (MSFT)")]), outcome=ExtractionOutcome.NEEDS_REVIEW, detail="quarantined")
+    assert ingest(db, admissible, root) == "needs_review"
     second = register(db, root, "d1", ExtractionLane.GLM, new_document=False)
     empty = ResultBundle(second, ExtractionOutcome.CANDIDATE, [], "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS\n", {
         "artifact_verified": True, "output_schema_version": 4, "page_count": 1,

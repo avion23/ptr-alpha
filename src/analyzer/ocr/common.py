@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from analyzer.member_names import canonical_member_key, same_member_identity
+from analyzer.member_names import _same_person, canonical_member_key, same_member_identity
 from analyzer.ocr.paths import DATA_DIR
 
 MODEL = "gemini/gemini-3.1-flash-lite"
@@ -829,21 +829,34 @@ def apply_verified_house_corrections(doc_id, artifact_sha256, transactions):
     return corrected
 
 
-def member_reading_disagrees(member, expected_member) -> bool:
-    """True when the name the model read differs from the filing-index member.
+def member_disagreement_reason(member, expected_member) -> str | None:
+    """Classify a disagreement between the model-read name and filing-index member.
 
     Surname-only filings ("Malliotakis") agree when the single filed token equals
     the metadata surname. Rows always carry the filing-index member, so a
     disagreement is evidence to record, never a reason to drop rows.
     """
     if not str(member or "").strip() or not str(expected_member or "").strip():
-        return False
+        return None
     if same_member_identity(str(member), str(expected_member)):
-        return False
+        return None
     filed_tokens = canonical_member_key(str(member)).split()
     expected_tokens = canonical_member_key(str(expected_member)).split()
-    return not (len(filed_tokens) == 1 and len(expected_tokens) > 1
-                and filed_tokens[0] == expected_tokens[-1])
+    if len(filed_tokens) == 1 and len(expected_tokens) > 1 and filed_tokens[0] == expected_tokens[-1]:
+        return None
+    if (
+        len(filed_tokens) >= 2
+        and len(expected_tokens) >= 2
+        and filed_tokens[-1] == expected_tokens[-1]
+        and not _same_person(filed_tokens[0].lower(), expected_tokens[0].lower())
+    ):
+        return "distinct_first_name_mismatch"
+    return "member_identity_mismatch"
+
+
+def member_reading_disagrees(member, expected_member) -> bool:
+    """True when the name the model read differs from the filing-index member."""
+    return member_disagreement_reason(member, expected_member) is not None
 
 
 def validate_transactions(doc_id, member, transactions, filing_date, expected_member, *, as_of_date=None):
@@ -916,7 +929,11 @@ def validate_transactions(doc_id, member, transactions, filing_date, expected_me
         if amount["amount_kind"] == "unknown":
             rejections["invalid_amount"] += 1
             continue
-        if filing and parsed_date > filing + timedelta(days=FILING_DATE_SLACK_DAYS):
+        if (
+            parsed_date < date(2010, 1, 1)
+            or parsed_date > date(2030, 1, 1)
+            or (filing and parsed_date > filing + timedelta(days=FILING_DATE_SLACK_DAYS))
+        ):
             rejections["date_out_of_window"] += 1
             continue
         cleaned = dict(tx)

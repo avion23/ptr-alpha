@@ -1,7 +1,9 @@
 """Versioned, database-free OCR normalization; raw evidence is never mutated."""
 
+from collections import defaultdict
 from copy import deepcopy
 from decimal import Decimal
+import logging
 import math
 import re
 
@@ -9,7 +11,10 @@ from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelo
 from analyzer.parsing.cells import extract_owner_code
 from analyzer.parsing.columns import _normalize_header
 
-NORMALIZATION_RECIPE = "house-ocr-normalization-v9"
+logger = logging.getLogger(__name__)
+
+NORMALIZATION_RECIPE = "house-ocr-normalization-v10"
+MAX_CLOSED_PTR_AMOUNT = Decimal("50000000")
 
 
 def typed_instrument_fields(row):
@@ -74,7 +79,7 @@ def normalize_amount(value):
                       amount_upper=amount, amount_midpoint=float(amount))
     elif bounds:
         low, high = [Decimal(v.replace(",", "")) for v in bounds.groups()]
-        if low <= high:
+        if low <= high and low <= MAX_CLOSED_PTR_AMOUNT and high <= MAX_CLOSED_PTR_AMOUNT:
             result.update(amount_kind="range", amount_lower=str(low), amount_upper=str(high),
                           amount_midpoint=float((low + high) / 2))
     elif opened:
@@ -380,7 +385,85 @@ def raw_cell_consistency_findings(row, occurrence):
     return findings
 
 
-def normalize_rows(doc_id, member, transactions, filing_date, expected_member, artifact_sha256):
+def non_trading_tx_date_warnings(rows) -> list[dict]:
+    """Flag transactions dated on weekends or NYSE holidays without rejecting them."""
+    if not rows:
+        return []
+    import pandas as pd
+    from analyzer.ocr.common import _strict_date
+    from analyzer.persistence.price_repository import NYSE_HOLIDAYS
+
+    flagged = []
+    for row in rows:
+        tx_date = _strict_date(row.get("transaction_date") or row.get("date"))
+        if tx_date is None:
+            continue
+        if tx_date.weekday() >= 5:
+            flagged.append({
+                "source_occurrence": row.get("source_occurrence"),
+                "transaction_date": tx_date.isoformat(),
+                "reason": "weekend",
+            })
+        elif pd.Timestamp(tx_date) in NYSE_HOLIDAYS.holidays(start=tx_date, end=tx_date):
+            flagged.append({
+                "source_occurrence": row.get("source_occurrence"),
+                "transaction_date": tx_date.isoformat(),
+                "reason": "nyse_holiday",
+            })
+    return flagged
+
+
+def repeat_hallucination_warnings(rows, *, doc_id=None) -> list[dict]:
+    """Flag suspicious >=5 identical rows spanning >=2 distinct pages without dropping lots."""
+    if len(rows) < 5:
+        return []
+    groups: dict[tuple[str, str, str, str, str], list[dict]] = defaultdict(list)
+    for row in rows:
+        key = (
+            str(row.get("transaction_date") or row.get("date") or "").strip(),
+            str(row.get("asset") or "").strip(),
+            str(row.get("type") or "").strip(),
+            str(row.get("amount_raw") or row.get("amount_letter") or "").strip(),
+            str(row.get("owner_code") or row.get("raw_owner") or row.get("owner") or "").strip(),
+        )
+        groups[key].append(row)
+    flagged = []
+    for key, group in groups.items():
+        if len(group) < 5:
+            continue
+        pages = sorted({row.get("page_number") for row in group if isinstance(row.get("page_number"), int)})
+        if len(pages) < 2:
+            continue
+        entry = {
+            "transaction_date": key[0],
+            "asset": key[1],
+            "transaction_type": key[2],
+            "amount_raw": key[3],
+            "owner": key[4] or None,
+            "count": len(group),
+            "pages": pages,
+        }
+        flagged.append(entry)
+        logger.warning(
+            "Possible OCR repeat hallucination on doc_id=%s: %d identical rows across pages %s (%s %s %s %s)",
+            doc_id, len(group), pages, key[0], key[2], key[1], key[3],
+        )
+    return flagged
+
+
+def collect_row_warnings(rows, *, doc_id=None) -> dict:
+    """Collect non-blocking quality/audit warnings on validated rows."""
+    warnings = {}
+    non_trading = non_trading_tx_date_warnings(rows)
+    if non_trading:
+        warnings["non_trading_tx_date"] = non_trading
+    repeats = repeat_hallucination_warnings(rows, doc_id=doc_id)
+    if repeats:
+        warnings["possible_ocr_repeat_hallucination"] = repeats
+    return warnings
+
+
+def normalize_rows(doc_id, member, transactions, filing_date, expected_member, artifact_sha256, *, warnings=None):
     """Shared admission/cache projection, preserving order and repeated occurrences."""
     from analyzer.ocr.common import (
         _strict_date,
@@ -435,6 +518,8 @@ def normalize_rows(doc_id, member, transactions, filing_date, expected_member, a
         row["owner_code"] = extract_owner_code(owner)
         row["source_occurrence"] = source_occurrence
         rows.append(row)
+    if warnings is not None:
+        warnings.update(collect_row_warnings(rows, doc_id=doc_id))
     return rows, findings
 
 
@@ -462,9 +547,10 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
     if work != result.work:
         raise ValueError("result work identity does not match admission work")
     member = result.evidence.get("member", work.member)
-    from analyzer.ocr.common import member_reading_disagrees
+    from analyzer.ocr.common import member_disagreement_reason
+    disagreement_reason = member_disagreement_reason(member, work.member)
     member_disagreement = (dict(member_read=member, filing_index_member=work.member)
-                           if member_reading_disagrees(member, work.member) else None)
+                           if disagreement_reason is not None else None)
     raw_rows = result.rows
     rows, findings = normalize_rows(work.doc_id, member, raw_rows, work.filing_date,
                                     work.member, work.artifact_sha256)
@@ -493,6 +579,12 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
                 continue
             admitted.append(row)
         rows = admitted
+    warnings = collect_row_warnings(rows, doc_id=work.doc_id)
+    if member_disagreement is not None:
+        warnings["member_disagreement"] = {
+            **member_disagreement,
+            "reason": disagreement_reason,
+        }
     match result.outcome:
         case ExtractionOutcome.CANDIDATE | ExtractionOutcome.VERIFIED_EMPTY:
             if document_findings:
@@ -506,4 +598,4 @@ def normalize_candidate(work: WorkEnvelope, result: ResultBundle) -> dict:
             status = result.outcome.value
     return dict(normalization_recipe=NORMALIZATION_RECIPE, rows=rows, raw_row_count=len(raw_rows),
                 member_disagreement=member_disagreement, findings=findings,
-                document_findings=document_findings, status=status)
+                document_findings=document_findings, warnings=warnings, status=status)

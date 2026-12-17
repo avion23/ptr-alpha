@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 import json
+import logging
 import multiprocessing
 from pathlib import Path
 import time
@@ -19,6 +20,8 @@ from uuid import uuid4
 from analyzer.exceptions import DataSourceError
 from analyzer.ocr.contracts import ExtractionLane, ExtractionOutcome, WorkEnvelope, task_key
 from analyzer.persistence.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 def provider_code(result) -> str | None:
@@ -288,9 +291,10 @@ def _engine_model_for(result) -> str:
         from analyzer.ocr.glm import ENGINE_PREFIX
 
         return ENGINE_PREFIX + str(result.evidence.get("staging_record", {}).get("model", "glm"))
-    from analyzer.ocr.common import MODEL
+    from analyzer.ocr import gemini
 
-    return MODEL
+    model = str((result.evidence or {}).get("model") or gemini.resolve_gemini_model()).strip()
+    return model if model.startswith("gemini/") else f"gemini/{model}"
 
 
 MAX_RETRY_ATTEMPTS_PER_RUN = 3  # per document; also consecutive failures that stop a lane for the run
@@ -309,7 +313,8 @@ def _failure_streak(lane: ExtractionLane, outcome: ExtractionOutcome, previous: 
 
 
 def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
-    """Largest row count any stored read of this filing reported (any lane, any generation)."""
+    """Largest admissible row count any stored read of this filing reported (any lane, any generation)."""
+    from analyzer.ocr.normalization import normalize_candidate
     from analyzer.ocr.workers import load_result
 
     paths = db.conn.execute("""SELECT DISTINCT r.path FROM extraction_results r
@@ -317,7 +322,16 @@ def _stored_row_reads(db: Database, work: WorkEnvelope) -> int:
         WHERE json_extract_string(a.envelope, '$.doc_id') = ?
           AND CAST(json_extract_string(a.envelope, '$.archive_year') AS INTEGER) = ?""",
         [work.doc_id, work.archive_year]).fetchall()
-    return max((len(load_result(path).rows) for (path,) in paths), default=0)
+    max_admissible = 0
+    for (path,) in paths:
+        bundle = load_result(path)
+        if not bundle.rows:
+            continue
+        candidate = normalize_candidate(bundle.work, bundle)
+        if candidate["document_findings"]:
+            continue
+        max_admissible = max(max_admissible, len(candidate["rows"]))
+    return max_admissible
 
 
 def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | None,
@@ -403,6 +417,32 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
         else result.outcome.value if candidate is None else candidate["status"]
     )
 
+    if candidate is not None:
+        warnings = candidate.get("warnings") or {}
+        if warnings.get("member_disagreement"):
+            logger.warning(
+                "OCR member disagreement on doc_id=%s (%s): read=%r expected=%r (%s)",
+                work.doc_id,
+                work.archive_year,
+                warnings["member_disagreement"]["member_read"],
+                warnings["member_disagreement"]["filing_index_member"],
+                warnings["member_disagreement"]["reason"],
+            )
+        if warnings.get("non_trading_tx_date"):
+            logger.warning(
+                "OCR non-trading transaction date(s) on doc_id=%s (%s): %s",
+                work.doc_id,
+                work.archive_year,
+                warnings["non_trading_tx_date"],
+            )
+        if warnings.get("possible_ocr_repeat_hallucination"):
+            logger.warning(
+                "OCR repeat hallucination warning on doc_id=%s (%s): %s",
+                work.doc_id,
+                work.archive_year,
+                warnings["possible_ocr_repeat_hallucination"],
+            )
+
     def refuse(disposition: str, reason: str) -> str:
         if finished:
             # The registered result stays immutable; its work row shows the current reason.
@@ -419,20 +459,28 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
             "extraction recipe changed", "artifact verification evidence missing"}
         return refuse("blocked" if permanent else "needs_review",
                       gate["reason"] if not gate["allowed"] else _refusal_reason(result, candidate))
+    supersedes_stored_row_reads = None
     if work.lane != ExtractionLane.LOCAL and not replace:
         blocked = _stored_result_blocker(db, work.doc_id, canonical_docs, allow_legacy=not replaying)
         if blocked:
             return refuse("needs_review", blocked)
     if status == "verified_empty":
-        # An empty read must not hide trades another read saw; no extra read is spent.
-        if _has_canonical_rows(db, work.doc_id, canonical_docs):
+        # An empty read must not hide trades another read saw unless explicitly
+        # verified by manual intake or an explicit reread replacement.
+        has_canonical = _has_canonical_rows(db, work.doc_id, canonical_docs)
+        if has_canonical and not replace:
             # An empty read deletes the filing's OCR rows on admission; it must
             # never do that to rows a reader already produced (legacy intake included).
             return refuse("needs_review", "empty read conflicts with existing canonical rows")
         reported = _stored_row_reads(db, work)
-        if reported:
+        if reported and work.lane != ExtractionLane.MANUAL and not replace:
             return refuse("needs_review",
                           f"empty read conflicts with a stored read reporting {reported} rows")
+        if reported or (has_canonical and replace):
+            supersedes_stored_row_reads = {
+                "admitted_row_count": reported,
+                "superseded_canonical": bool(has_canonical),
+            }
     if local_candidate:
         source._save_parse_results(
             work.archive_year,
@@ -452,16 +500,23 @@ def _ingest_registered(db: Database, result, receipt: dict, predecessor: dict | 
                 "predecessor": predecessor, "result": result,
                 "spool": str(data_dir / "pipeline" / "admission-decisions"),
             }
+        admission_payload = dict(
+            raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
+            normalization_recipe=candidate["normalization_recipe"],
+            raw_row_count=candidate["raw_row_count"],
+            member_disagreement=candidate["member_disagreement"],
+            cleared_notification_claims=sum(
+                1 for row in admitted if row["cleared_notification_claim"]),
+            dropped_rows=_dropped(candidate),
+        )
+        if candidate.get("warnings"):
+            admission_payload["warnings"] = candidate["warnings"]
+        if supersedes_stored_row_reads is not None:
+            admission_payload["supersedes_stored_row_reads"] = supersedes_stored_row_reads
         insert_transactions_outcome(
             work.doc_id, work.archive_year, work.member, admitted,
             conn=db.conn, receipt=receipt, evidence=result.evidence,
-            admission=dict(raw_result_id=receipt["result_id"], work=work.to_dict(), projection=projection,
-                           normalization_recipe=candidate["normalization_recipe"],
-                           raw_row_count=candidate["raw_row_count"],
-                           member_disagreement=candidate["member_disagreement"],
-                           cleared_notification_claims=sum(
-                               1 for row in admitted if row["cleared_notification_claim"]),
-                           dropped_rows=_dropped(candidate)),
+            admission=admission_payload,
             raw_count=candidate["raw_row_count"],
             parser_version=row_validated_version(work.extraction_recipe),
             artifact_sha256=work.artifact_sha256, ingestion_generation=work.generation_id,

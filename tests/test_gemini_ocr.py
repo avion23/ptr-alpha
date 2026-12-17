@@ -1003,7 +1003,7 @@ def test_projection_retains_authoritative_provenance_without_authorizing_inserti
     projected, = _projection('doc-provenance', [_tx()], sha='abc123')
     assert tuple(projected[key] for key in ('chamber', 'source_record_id', 'source_row_id',
         'official_filing_date', 'notification_date', 'raw_asset_description', 'ingestion_generation', 'artifact_sha256')) == (
-        "House",
+        "house",
         "doc-provenance",
         "doc-provenance:row:1",
         date(2024, 1, 20),
@@ -1295,8 +1295,8 @@ def test_unreviewed_row_construction_failure_cannot_retire_current_artifact_rows
 
 
 def test_bound_worker_reports_quota_without_retry_or_database(monkeypatch, tmp_path):
-    from analyzer.ocr import workers
-    from analyzer.ocr.contracts import ExtractionOutcome
+    from analyzer.ocr import gemini, workers
+    from analyzer.ocr.contracts import ExtractionOutcome, FailureKind
 
     work = _bound_work(tmp_path)
     calls = []
@@ -1309,13 +1309,13 @@ def test_bound_worker_reports_quota_without_retry_or_database(monkeypatch, tmp_p
     def quota(*args, **kwargs):
         calls.append(kwargs)
         kwargs["response_sink"]("raw quota response")
-        return None, "429 RESOURCE_EXHAUSTED", None
+        raise gemini.GeminiReadError(FailureKind.RATE_LIMITED, "429 RESOURCE_EXHAUSTED", raw_response="raw quota response")
 
     def forbidden(*args, **kwargs):
         raise AssertionError("worker opened a database")
 
     monkeypatch.setattr(gemini_ocr_common, "snapshot_pdf", snapshot)
-    monkeypatch.setattr(gemini_ocr_common, "call_gemini", quota)
+    monkeypatch.setattr(gemini, "read_pdf", quota)
     monkeypatch.setattr(duckdb, "connect", forbidden)
     result = workers.load_result(workers.extract_document(work, str(tmp_path / "spool")))
     assert len(calls) == 1

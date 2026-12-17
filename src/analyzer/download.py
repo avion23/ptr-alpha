@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import shutil
 import signal
+import subprocess  # nosec B404
 import threading
 import uuid
 import zipfile
@@ -19,7 +21,9 @@ import pandas as pd
 import requests
 import requests_cache
 
+from analyzer.member_names import canonical_member_key, chamber_scoped_member_key
 from analyzer.persistence.database import Database
+from analyzer.persistence.price_repository import NYSE_HOLIDAYS
 from analyzer.exceptions import DataSourceError, ParsingError
 from analyzer.settings import Settings
 from analyzer.models import DownloadResult, DownloadStatus, FilingType
@@ -65,11 +69,14 @@ def _row_findings(df: pd.DataFrame) -> tuple[pd.Series, dict[str, set[str]]]:
     tx_date = pd.to_datetime(df["transaction_date"], errors="coerce")
     disclosure = pd.to_datetime(df["disclosure_date"], errors="coerce")
     add(tx_date.isna() | disclosure.isna(), "missing chronology date")
+    add(tx_date.notna() & (tx_date < pd.Timestamp(date(2010, 1, 1))), "transaction date before 2010")
     add(tx_date.notna() & disclosure.notna() & (tx_date > disclosure), "transaction after disclosure")
     if "notification_date" in df.columns:
         notification = pd.to_datetime(df["notification_date"], errors="coerce")
         add(df["notification_date"].notna() & notification.isna(),
             "invalid notification date")
+        add(notification.notna() & (notification > pd.Timestamp(date(2030, 1, 1))),
+            "notification date after 2030")
         add(notification.notna() & tx_date.notna() & (notification < tx_date),
             "notification before transaction")
         add(notification.notna() & disclosure.notna() & (notification > disclosure),
@@ -97,6 +104,70 @@ def _normalize_utc_naive(value: datetime | date | str | None) -> datetime | None
     return value
 
 
+def _extract_cover_page_name(pdf_path: Path) -> str | None:
+    """Best-effort extraction of the cover-page ``Name:`` field from a PTR PDF."""
+    if not pdf_path.is_file() or not is_valid_pdf(pdf_path):
+        return None
+    text = ""
+    try:
+        completed = subprocess.run(  # nosec B603, B607
+            ["pdftotext", "-f", "1", "-l", "1", "-layout", str(pdf_path), "-"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if completed.returncode == 0 and completed.stdout:
+            text = completed.stdout
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    if not text:
+        try:
+            import pdfplumber
+
+            with pdfplumber.open(pdf_path) as pdf:
+                if pdf.pages:
+                    text = pdf.pages[0].extract_text(layout=True) or ""
+        except Exception:  # noqa: BLE001 -- cover cross-check is non-blocking
+            return None
+    for line in text.splitlines():
+        match = re.match(r"^\s*Name\s*:\s*(.+?)\s*$", line, re.IGNORECASE)
+        if match:
+            name = re.split(
+                r"\s{2,}(?:Status|State/District|Filing\s+ID)\s*:",
+                match.group(1),
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip()
+            if name:
+                return name
+    return None
+
+
+def _warn_cover_name_disagreements(pdf_paths: list[Path], member_lookup: dict) -> None:
+    """Emit a non-blocking warning when cover-page Name disagrees with metadata."""
+    try:
+        from analyzer.ocr.common import member_reading_disagrees
+    except ImportError:
+        return
+    for pdf_path in pdf_paths:
+        doc_id = pdf_path.stem
+        info = member_lookup.get(doc_id)
+        if not info:
+            continue
+        expected_member = f"{info.get('First', '')} {info.get('Last', '')}".strip()
+        if not expected_member:
+            continue
+        cover_name = _extract_cover_page_name(pdf_path)
+        if cover_name and member_reading_disagrees(cover_name, expected_member):
+            logger.warning(
+                "House PTR %s cover-page Name %r disagrees with metadata member %r (non-blocking)",
+                doc_id,
+                cover_name,
+                expected_member,
+            )
+
+
 def prepare_house_parse_batch(
     pdf_transactions: dict[Path, list[dict]],
     member_lookup: dict,
@@ -111,6 +182,7 @@ def prepare_house_parse_batch(
     not block its siblings; ``findings`` lists every reason found, also for
     documents that keep rows. A document with no admitted row stays unresolved.
     """
+    _warn_cover_name_disagreements(list(pdf_transactions), member_lookup)
     findings: dict[str, set[str]] = {}
     readable: dict[Path, list[dict]] = {}
     for path, rows in pdf_transactions.items():
@@ -138,6 +210,33 @@ def prepare_house_parse_batch(
             findings.setdefault(path.stem, set()).add("rows lost during consolidation")
     if not df.empty:
         df["chamber"] = "house"
+        df["member_key"] = df["member"].map(
+            lambda value: canonical_member_key(str(value))
+            if pd.notna(value) and str(value).strip()
+            else None
+        )
+        df["chamber_member_key"] = df["member"].map(
+            lambda value: chamber_scoped_member_key(str(value), "house")
+            if pd.notna(value) and str(value).strip()
+            else None
+        )
+        tx_dates = pd.to_datetime(df["transaction_date"], errors="coerce").dropna()
+        if not tx_dates.empty:
+            normalized_dates = tx_dates.dt.normalize()
+            holidays = NYSE_HOLIDAYS.holidays(
+                start=normalized_dates.min(),
+                end=normalized_dates.max(),
+            )
+            non_session = (normalized_dates.dt.dayofweek >= 5) | normalized_dates.isin(holidays)
+            if non_session.any():
+                non_session_docs = sorted(
+                    df.loc[normalized_dates.index[non_session], "doc_id"].astype(str).unique()
+                )
+                logger.warning(
+                    "House parse batch has %d row(s) with weekend or NYSE-holiday transaction_date (non-blocking): %s",
+                    int(non_session.sum()),
+                    ", ".join(non_session_docs[:10]),
+                )
         df["ingestion_generation"] = ingestion_generation
         df["source_record_id"] = df["doc_id"].astype(str)
         df["official_filing_date"] = df["disclosure_date"]

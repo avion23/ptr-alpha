@@ -23,6 +23,7 @@ from analyzer.persistence.ownership import (
 )
 from analyzer.persistence.parse_run_repository import (
     ParseRunRepository,
+    ParseSource,
     shadow_unmigrated_parse_runs,
 )
 from analyzer.persistence.price_repository import PriceRepository
@@ -453,19 +454,157 @@ class Database:
                 """,
                 [archive_year, generation_id, generation_id],
             )
+            deleted_ids = [
+                row[0]
+                for row in self.conn.execute(
+                    """
+                    DELETE FROM transactions
+                    WHERE doc_id IN (
+                        SELECT doc_id FROM house_archive_quarantine
+                        WHERE archive_year = ? AND generation_id = ?
+                          AND reason = 'removed_from_authoritative_archive'
+                    )
+                      AND (source = 'house_pdf' OR source = 'gemini_ocr'
+                           OR source IS NULL)
+                      AND ingestion_generation IS DISTINCT FROM ?
+                    RETURNING id
+                    """,
+                    [archive_year, generation_id, generation_id],
+                ).fetchall()
+            ]
+            if deleted_ids:
+                self.conn.execute(
+                    "DELETE FROM ticker_overlay WHERE transaction_id IN (SELECT UNNEST(?))",
+                    [deleted_ids],
+                )
+            if not _in_transaction:
+                self.conn.execute("COMMIT")
+        except Exception:
+            if not _in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
+    def mark_house_doc_invalid(
+        self,
+        doc_id: str,
+        archive_year: int,
+        reason: str,
+        generation_id: str | None = None,
+        *,
+        parser_version: str = "manual-invalid-v1",
+        _in_transaction: bool = False,
+    ) -> dict[str, int | str]:
+        """Canonically mark a permanently source-defective House PTR as invalid.
+
+        Archives and removes any existing transaction rows (and their
+        ticker_overlay entries) bound to ``(doc_id, generation_id,
+        artifact_sha256)``, records a terminal ``pdf_parse_runs`` row with
+        ``status='invalid'`` and ``error_message=reason``, and supersedes any
+        pending/review extraction work items for this binding.
+        """
+        if self._read_only or self._closed:
+            raise DatabaseError("Invalidation requires an open writer database")
+        doc_id = str(doc_id).strip()
+        if not doc_id:
+            raise ValueError("Invalidation requires a non-empty doc_id")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Invalidation requires a non-empty reason")
+        reason = reason.strip()
+
+        if generation_id is None:
+            generation_id = self.get_latest_house_generation(archive_year)
+            if generation_id is None:
+                raise ValueError(
+                    f"No house archive generation found for archive_year={archive_year}"
+                )
+
+        if not _in_transaction:
+            self.conn.execute("BEGIN TRANSACTION")
+        try:
+            artifact_row = self.conn.execute(
+                """
+                SELECT artifact_sha256
+                FROM house_pdf_artifacts
+                WHERE archive_year = ? AND doc_id = ? AND generation_id = ?
+                """,
+                [archive_year, doc_id, generation_id],
+            ).fetchone()
+            if artifact_row is None or not artifact_row[0]:
+                raise ValueError(
+                    f"House artifact missing for archive_year={archive_year} "
+                    f"generation_id={generation_id} doc_id={doc_id}"
+                )
+            artifact_sha256 = str(artifact_row[0])
+
             self.conn.execute(
                 """
-                DELETE FROM transactions
-                WHERE doc_id IN (
-                    SELECT doc_id FROM house_archive_quarantine
-                    WHERE archive_year = ? AND generation_id = ?
-                      AND reason = 'removed_from_authoritative_archive'
-                )
-                  AND (source = 'house_pdf' OR source = 'gemini_ocr'
-                       OR source IS NULL)
-                  AND ingestion_generation IS DISTINCT FROM ?
+                INSERT INTO transaction_versions
+                SELECT *, CURRENT_TIMESTAMP FROM transactions
+                WHERE doc_id = ?
+                  AND ingestion_generation = ?
+                  AND artifact_sha256 IS NOT DISTINCT FROM ?
                 """,
-                [archive_year, generation_id, generation_id],
+                [doc_id, generation_id, artifact_sha256],
+            )
+            deleted_ids = [
+                row[0]
+                for row in self.conn.execute(
+                    """
+                    DELETE FROM transactions
+                    WHERE doc_id = ?
+                      AND ingestion_generation = ?
+                      AND artifact_sha256 IS NOT DISTINCT FROM ?
+                    RETURNING id
+                    """,
+                    [doc_id, generation_id, artifact_sha256],
+                ).fetchall()
+            ]
+            if deleted_ids:
+                self.conn.execute(
+                    "DELETE FROM ticker_overlay WHERE transaction_id IN (SELECT UNNEST(?))",
+                    [deleted_ids],
+                )
+
+            self.conn.execute(
+                """
+                INSERT INTO parse_run_versions
+                SELECT *, CURRENT_TIMESTAMP FROM pdf_parse_runs
+                WHERE doc_id = ?
+                  AND ingestion_generation IS NOT DISTINCT FROM ?
+                  AND artifact_sha256 IS NOT DISTINCT FROM ?
+                  AND source IS DISTINCT FROM ?
+                """,
+                [doc_id, generation_id, artifact_sha256, str(ParseSource.HOUSE_PDF)],
+            )
+            self.conn.execute(
+                """
+                DELETE FROM pdf_parse_runs
+                WHERE doc_id = ?
+                  AND ingestion_generation IS NOT DISTINCT FROM ?
+                  AND artifact_sha256 IS NOT DISTINCT FROM ?
+                  AND source IS DISTINCT FROM ?
+                """,
+                [doc_id, generation_id, artifact_sha256, str(ParseSource.HOUSE_PDF)],
+            )
+            self.parse_runs.upsert(
+                doc_id=doc_id,
+                year=archive_year,
+                parser_version=parser_version,
+                status="invalid",
+                engines_attempted="manual-invalid",
+                raw_row_count=0,
+                transaction_count=0,
+                error_message=reason,
+                artifact_sha256=artifact_sha256,
+                ingestion_generation=generation_id,
+                _in_transaction=True,
+            )
+            superseded = self.work.supersede_pending_for_doc(
+                doc_id=doc_id,
+                archive_year=archive_year,
+                generation_id=generation_id,
+                artifact_sha256=artifact_sha256,
+                detail=f"invalid_source_document: {reason}",
             )
             if not _in_transaction:
                 self.conn.execute("COMMIT")
@@ -473,6 +612,13 @@ class Database:
             if not _in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
+        return {
+            "doc_id": doc_id,
+            "archive_year": archive_year,
+            "generation_id": generation_id,
+            "archived_transactions": len(deleted_ids),
+            "superseded_work_items": superseded,
+        }
 
     def promote_house_archive(
         self,
@@ -721,13 +867,25 @@ class Database:
              AND old_metadata.filing_date IS NOT DISTINCT FROM new_metadata.filing_date
              AND old_metadata.filing_type IS NOT DISTINCT FROM new_metadata.filing_type
         """
+        valid_carry_dates = """
+            (transaction_date IS NULL OR transaction_date >= DATE '2010-01-01')
+            AND (transaction_date IS NULL OR disclosure_date IS NULL OR transaction_date <= disclosure_date)
+            AND (
+                notification_date IS NULL
+                OR (
+                    notification_date <= DATE '2030-01-01'
+                    AND (transaction_date IS NULL OR notification_date >= transaction_date)
+                    AND (disclosure_date IS NULL OR notification_date <= disclosure_date)
+                )
+            )
+        """
         scope = "new_artifact.archive_year = ? AND new_artifact.generation_id = ?"
         latest = "old_generation.promoted_at DESC, old_generation.generation_id DESC"
         self.conn.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE carried_house_rowsets AS
             SELECT accepted.doc_id, accepted.artifact_sha256, held.source,
-                   accepted.source_generation
+                   accepted.source_generation, held.has_valid, held.invalid_date_count
             FROM (
                 SELECT new_artifact.doc_id, new_artifact.artifact_sha256,
                        old_artifact.generation_id AS source_generation
@@ -739,29 +897,49 @@ class Database:
                 ) = 1
             ) accepted
             JOIN (
-                SELECT DISTINCT doc_id, ingestion_generation, source
+                SELECT doc_id, ingestion_generation, source,
+                       BOOL_OR({valid_carry_dates}) AS has_valid,
+                       COUNT(*) FILTER (WHERE NOT ({valid_carry_dates})) AS invalid_date_count
                 FROM transactions
                 WHERE source IN ('house_pdf', 'gemini_ocr')
+                GROUP BY doc_id, ingestion_generation, source
             ) held
               ON held.doc_id = accepted.doc_id
              AND held.ingestion_generation = accepted.source_generation
             """,  # nosec B608
             [archive_year, generation_id],
         )
+        excluded_broken = self.conn.execute(
+            """
+            SELECT doc_id, invalid_date_count
+            FROM carried_house_rowsets
+            WHERE invalid_date_count > 0
+            ORDER BY doc_id
+            """
+        ).fetchall()
+        if excluded_broken:
+            logger.warning(
+                "Excluding %d legacy house row(s) with impossible dates from carry-forward into generation %s: %s",
+                sum(int(count) for _, count in excluded_broken),
+                generation_id,
+                ", ".join(f"{doc_id}({count})" for doc_id, count in excluded_broken[:10]),
+            )
         # Rebind unchanged filings' rows in-place to the new generation rather
         # than copying them, so repeated promotions do not duplicate every
         # transaction and ticker_overlay row of the year. Original row ids,
         # created_at timestamps, and overlay applied_at timestamps stay intact.
         self.conn.execute(
-            """
+            f"""
             UPDATE transactions AS t
             SET ingestion_generation = ?,
                 artifact_sha256 = carried.artifact_sha256
             FROM carried_house_rowsets carried
-            WHERE carried.doc_id = t.doc_id
+            WHERE carried.has_valid
+              AND carried.doc_id = t.doc_id
               AND carried.source = t.source
               AND carried.source_generation = t.ingestion_generation
-            """,
+              AND ({valid_carry_dates})
+            """,  # nosec B608
             [generation_id],
         )
         self.conn.execute(
@@ -774,7 +952,8 @@ class Database:
               ON carried.doc_id = t.doc_id
              AND carried.source = t.source
              AND carried.artifact_sha256 = t.artifact_sha256
-            WHERE fill.transaction_id = t.id
+            WHERE carried.has_valid
+              AND fill.transaction_id = t.id
               AND t.ingestion_generation = ?
               AND fill.ingestion_generation IS NOT DISTINCT FROM carried.source_generation
             """,
@@ -786,7 +965,8 @@ class Database:
             """
             DELETE FROM ticker_overlay AS fill
             USING carried_house_rowsets carried
-            WHERE fill.doc_id = carried.doc_id
+            WHERE carried.has_valid
+              AND fill.doc_id = carried.doc_id
               AND fill.source = carried.source
               AND fill.artifact_sha256 = carried.artifact_sha256
               AND fill.ingestion_generation IS DISTINCT FROM ?
@@ -798,18 +978,20 @@ class Database:
             [generation_id, archive_year],
         )
         self.conn.execute(
-            """
+            f"""
             DELETE FROM transactions AS t
             USING carried_house_rowsets carried
-            WHERE t.doc_id = carried.doc_id
+            WHERE carried.has_valid
+              AND t.doc_id = carried.doc_id
               AND t.source = carried.source
               AND t.artifact_sha256 = carried.artifact_sha256
               AND t.ingestion_generation IS DISTINCT FROM ?
+              AND ({valid_carry_dates})
               AND t.ingestion_generation IN (
                   SELECT generation_id FROM house_archive_generations
                   WHERE archive_year = ?
               )
-            """,
+            """,  # nosec B608
             [generation_id, archive_year],
         )
         run_columns = """
@@ -834,7 +1016,12 @@ class Database:
              AND carried.source = p.source
              AND carried.source_generation = p.ingestion_generation
              AND carried.artifact_sha256 = p.artifact_sha256
-            WHERE p.status = 'success'
+            WHERE carried.has_valid
+              AND p.status = 'success'
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY p.doc_id, p.source
+                ORDER BY p.parsed_at DESC NULLS LAST, p.rowid DESC
+            ) = 1
             """,  # nosec B608
             [generation_id, generation_id],
         )
@@ -941,7 +1128,18 @@ class Database:
                     f"INSERT INTO transaction_versions SELECT *, CURRENT_TIMESTAMP FROM transactions WHERE {predicate}",
                     params,
                 )
-                self.conn.execute(f"DELETE FROM transactions WHERE {predicate}", params)
+                deleted_ids = [
+                    row[0]
+                    for row in self.conn.execute(
+                        f"DELETE FROM transactions WHERE {predicate} RETURNING id",
+                        params,
+                    ).fetchall()
+                ]
+                if deleted_ids:
+                    self.conn.execute(
+                        "DELETE FROM ticker_overlay WHERE transaction_id IN (SELECT UNNEST(?))",
+                        [deleted_ids],
+                    )
             if not df.empty:
                 self.transactions.upsert(df, source=source, _in_transaction=True)
 

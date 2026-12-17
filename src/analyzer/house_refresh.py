@@ -113,9 +113,35 @@ def complete_house_refresh(
             archive_year, generation_id
         )
         if not unresolved:
+            invalid_docs = [
+                str(row[0])
+                for row in transaction_source.db.conn.execute(
+                    """
+                    SELECT DISTINCT p.doc_id
+                    FROM pdf_parse_runs p
+                    JOIN house_pdf_artifacts a
+                      ON a.doc_id = p.doc_id
+                     AND a.generation_id = p.ingestion_generation
+                     AND a.artifact_sha256 = p.artifact_sha256
+                    WHERE a.archive_year = ?
+                      AND a.generation_id = ?
+                      AND p.status = 'invalid'
+                    ORDER BY p.doc_id
+                    """,
+                    [archive_year, generation_id],
+                ).fetchall()
+            ]
             transaction_source.db.mark_house_generation_parse_complete(
                 archive_year, generation_id
             )
+            if invalid_docs:
+                logger.info(
+                    "House %d generation=%s activated with %d source-invalid doc(s): %s",
+                    archive_year,
+                    generation_id,
+                    len(invalid_docs),
+                    ", ".join(invalid_docs[:10]),
+                )
         outcomes[archive_year] = (generation_id, unresolved)
 
     summary_year = archive_years[-1]

@@ -546,11 +546,30 @@ class TransactionRepository:
                     f"INSERT INTO transaction_versions SELECT t.*, CURRENT_TIMESTAMP "
                     f"FROM transactions t WHERE EXISTS (SELECT 1 FROM staging_transactions s WHERE {identity_sql})"
                 )
-                self.conn.execute(
+                updated_rows = self.conn.execute(
                     f"""UPDATE transactions AS t SET {update_sql}
                         FROM staging_transactions AS s
-                        WHERE {identity_sql}"""  # nosec B608
-                )
+                        WHERE {identity_sql}
+                        RETURNING t.id, t.transaction_date, t.asset_description,
+                                  t.raw_asset_description, t.instrument_type""",  # nosec B608
+                ).fetchall()
+                if updated_rows:
+                    has_overlay = self.conn.execute(
+                        "SELECT 1 FROM information_schema.tables "
+                        "WHERE table_schema = 'main' AND table_name = 'ticker_overlay'"
+                    ).fetchone()
+                    if has_overlay:
+                        self.conn.executemany(
+                            """DELETE FROM ticker_overlay
+                               WHERE transaction_id = ?
+                                 AND (
+                                     transaction_date IS DISTINCT FROM ?
+                                     OR asset_description IS DISTINCT FROM ?
+                                     OR raw_asset_description IS DISTINCT FROM ?
+                                     OR instrument_type IS DISTINCT FROM ?
+                                 )""",
+                            updated_rows,
+                        )
                 self.conn.execute(
                     f"""INSERT INTO transactions ({insert_columns_sql})
                         SELECT {insert_columns_sql}

@@ -412,6 +412,22 @@ def chamber_scoped_member_key(name: str, chamber: str) -> str:
     return f"{chamber_key}:{member_key}"
 
 
+# Explicit Bioguide alias overrides for filed names that cannot be derived
+# mechanically from roster entries (e.g. married surname or legal first name).
+_EXPLICIT_MEMBER_BIOGUIDE_ALIASES: dict[str, str] = {
+    "ASHLEY HINSON ARENHOLZ": "H001091",  # Ashley Elizabeth Hinson (IA)
+    "JOHN THOMAS GRAVES": "G000560",  # Tom Graves (GA)
+}
+
+# Verified non-member candidates who filed disclosures but never served in
+# Congress (no Bioguide ID exists).
+_NON_MEMBER_CANDIDATES: frozenset[str] = frozenset(
+    {
+        "ADA NORAH HENRIQUEZ",  # Puerto Rico Resident Commissioner candidate
+    }
+)
+
+
 @dataclass(frozen=True)
 class PersonResolution:
     person_id: str | None
@@ -497,6 +513,8 @@ class MemberResolver:
             key = ""
         if not key:
             return PersonResolution(None, "missing_name")
+        if key in _NON_MEMBER_CANDIDATES:
+            return PersonResolution(None, "non_member_candidate")
         # Explicit quoted/parenthetical nicknames are source evidence, not a
         # first-name guess. Keep both legal and nickname forms for matching.
         forms = {key}
@@ -504,17 +522,22 @@ class MemberResolver:
             nick = next(part for part in nickname if part)
             surname = re.sub(r'\b(?:Jr|Sr)\.?\s*$', '', name, flags=re.IGNORECASE).strip(' ,').split()[-1]
             forms.add(self.name_key(f"{nick} {surname}"))
+        expected_term_type = "sen" if expected == "senate" else "rep"
         candidates = set()
+        alias_pid = _EXPLICIT_MEMBER_BIOGUIDE_ALIASES.get(key)
+        if alias_pid is not None and alias_pid in self.people:
+            if any(t["type"] == expected_term_type for t in self.people[alias_pid][1]):
+                candidates.add(alias_pid)
         for pid in self.by_surname.get(key.split()[-1], set()):
             keys, terms = self.people[pid]
-            if not any(t["type"] == ("sen" if expected == "senate" else "rep") for t in terms):
+            if not any(t["type"] == expected_term_type for t in terms):
                 continue
             if any(self.name_matches(form, keys, self.surnames[pid]) for form in forms):
                 candidates.add(pid)
         active = {
             pid for pid in candidates
             if day is not None and any(
-                t["type"] == ("sen" if expected == "senate" else "rep")
+                t["type"] == expected_term_type
                 and date.fromisoformat(t["start"]) <= day <= date.fromisoformat(t["end"])
                 for t in self.people[pid][1]
             )

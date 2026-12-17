@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from analyzer.asset_ticker_map import _without_account_metadata
+from analyzer.parsing.cells import _PARENTHETICAL_TICKER, _TICKER_BLACKLIST
 
 # Trailing broker-statement text that is not part of the name.
 _TRAILING_NOISE = re.compile(
@@ -24,7 +25,7 @@ _TRAILING_NOISE = re.compile(
 _BRACKETED = re.compile(r"\[[^\]]*\]|\([^)]*\)|/[A-Z]{2,3}/|\"")
 _LEGAL_PHRASE = re.compile(r"\bPUBLIC\s+LIMI\w*(?:\s+COMP\w*)?\b|\bNON[- ]?V(?:OTING|TG)\b|\bVOTING\b", re.IGNORECASE)
 _DOTTED_INITIALS = re.compile(r"\b([A-Z])\.\s?(?=[A-Z]\b)")
-_CLASS = re.compile(r"\b(?:CLASS|CL|SERIES|SER)\s*-?\s*([A-Z])\b(?!\s*&)|\s-\s*([A-Z])\s*$")
+_CLASS = re.compile(r"\b(?:CLASS|CL|SERIES|SER)\.?\s*-?\s*([A-Z])\b(?!\s*&)|\s-\s*([A-Z])\s*$")
 # Words that describe the security or the legal form, not the issuer.
 _DROPPED = frozenset(
     "COM CMN CMIN COMN CAM CLM CN STOCK COMMON STK SHS SHRS SHARES SHARE ORD ORDINARY NEW DE DEL "
@@ -34,7 +35,7 @@ _DROPPED = frozenset(
 )
 _EXPANSIONS = {
     "INTL": "INTERNATIONAL", "FINL": "FINANCIAL", "FIN": "FINANCIAL", "HLDGS": "HOLDINGS",
-    "HLDG": "HOLDINGS", "HOLDING": "HOLDINGS", "GRP": "GROUP", "SVCS": "SERVICES",
+    "HLDG": "HOLDINGS", "HLDGCO": "HOLDINGS", "HOLDING": "HOLDINGS", "GRP": "GROUP", "SVCS": "SERVICES",
     "SVC": "SERVICES", "SERVICE": "SERVICES", "SYS": "SYSTEMS", "SYSTEM": "SYSTEMS",
     "LABS": "LABORATORIES", "MGMT": "MANAGEMENT", "NATL": "NATIONAL", "TECHS": "TECHNOLOGIES",
     "TECH": "TECHNOLOGIES", "TECHNOLOGY": "TECHNOLOGIES", "PHARMA": "PHARMACEUTICALS",
@@ -62,7 +63,10 @@ def name_tokens(text: str) -> tuple[tuple[str, ...], str]:
     text = _TRAILING_NOISE.sub(" ", text)
     text = re.sub(r"^\s*(?:SP|JT|DC)\s+", " ", text)  # owner code printed in front of the asset
     text = _LEGAL_PHRASE.sub(" ", text.upper()).replace("&", " AND ").replace("'", "")
+    text = re.sub(r"/THE\b", " ", text)
+    text = re.sub(r"\bOP(?=\s*,?\s*(?:LLC|L\.?P\.?|LP)\b)", " ", text)
     text = _DOTTED_INITIALS.sub(r"\1", text)  # L.P. -> LP, N.V. -> NV
+    text = re.sub(r"\b(CLASS|CL\.?)(?:\s+\1\b)+", r"\1", text)
     found = _CLASS.search(text)
     share_class = (found.group(1) or found.group(2)) if found else ""
     words = re.sub(r"[^A-Z0-9]+", " ", _CLASS.sub(" ", text)).split()
@@ -133,6 +137,7 @@ class NameDirectory:
         self.by_joined: dict[str, list[NameEntry]] = defaultdict(list)
         self.by_sorted: dict[tuple[str, ...], list[NameEntry]] = defaultdict(list)
         self.by_initial: dict[str, list[NameEntry]] = defaultdict(list)
+        self.known_symbols: set[str] = set()
         seen = set()
         for symbol, name, share_class, valid in entries:
             words, named_class = name_tokens(name)
@@ -143,6 +148,85 @@ class NameDirectory:
             self.by_joined["".join(words)].append(entry)
             self.by_sorted[tuple(sorted(words))].append(entry)
             self.by_initial[words[0][0]].append(entry)
+            self.known_symbols.add(symbol)
+
+    def _resolve_tier(
+        self, candidates: Iterable[NameEntry], share_class: str, tier: str, day: date
+    ) -> tuple[str | None, str | None]:
+        evidence = {
+            (entry.symbol, entry.share_class): self.priced(entry.symbol, day)
+            for entry in candidates
+            if entry.valid[0] <= day <= entry.valid[1]
+        }
+        # A symbol listed under its own name on the day outranks one that only has
+        # stored prices for it: the latter is a later symbol of the same issuer.
+        best = max(evidence.values(), default=0)
+        if not best:
+            return None, None
+        usable = {key for key, level in evidence.items() if level == best}
+        symbols = {symbol for symbol, _ in usable}
+        if share_class:
+            # A symbol whose class is not recorded cannot contradict the description.
+            symbols = {s for s, c in usable if c == share_class} or {
+                s for s in symbols if all(c == "" for t, c in usable if t == s)
+            }
+            if not symbols:
+                return None, "class_unavailable"
+        if len(symbols) == 1:
+            return next(iter(symbols)), tier
+        return None, f"ambiguous_{tier}"
+
+    def _is_multi_company_concat(
+        self, description: str, words: tuple[str, ...], day: date
+    ) -> bool:
+        cleaned = _without_account_metadata(description or "")
+        paren_tickers = {
+            match.group(1).upper()
+            for match in re.finditer(_PARENTHETICAL_TICKER, cleaned)
+            if match.group(1).upper() not in _TICKER_BLACKLIST
+            and match.group(1).upper() in self.known_symbols
+        }
+        if len(paren_tickers) >= 2:
+            return True
+        n = len(words)
+        if n < 2:
+            return False
+        # DP over contiguous issuer segments in words; _MULTI sentinel means
+        # two or more segments with disjoint symbol sets cover the whole line.
+        multi = object()
+        state: list[object] = [None] * (n + 1)
+        for i in range(n):
+            if i > 0 and state[i] is None:
+                continue
+            for j in range(i + 1, n + 1):
+                if i == 0 and j == n:
+                    continue
+                seg = "".join(words[i:j])
+                if j - i == 1 and len(seg) < 4:
+                    continue
+                syms = frozenset(
+                    entry.symbol
+                    for entry in self.by_joined.get(seg, ())
+                    if entry.valid[0] <= day <= entry.valid[1]
+                    and self.priced(entry.symbol, day)
+                )
+                if not syms:
+                    continue
+                if i == 0:
+                    next_state: object = syms
+                elif state[i] is multi:
+                    next_state = multi
+                else:
+                    common = state[i] & syms  # type: ignore[operator]
+                    next_state = common if common else multi
+                if state[j] is None:
+                    state[j] = next_state
+                elif state[j] is multi or next_state is multi:
+                    state[j] = multi
+                else:
+                    common = state[j] & next_state  # type: ignore[operator]
+                    state[j] = common if common else multi
+        return state[n] is multi
 
     def resolve(self, description: str, day: date) -> tuple[str | None, str]:
         """(symbol, tier) or (None, why not)."""
@@ -150,36 +234,23 @@ class NameDirectory:
         if not words:
             return None, "no_name_words"
         joined = "".join(words)
+        symbol, outcome = self._resolve_tier(
+            self.by_joined.get(joined, ()), share_class, "name_exact", day
+        )
+        if outcome is not None:
+            return symbol, outcome
+        if self._is_multi_company_concat(description, words, day):
+            return None, "multi_company_concat"
         tiers = (
-            ("name_exact", lambda: self.by_joined.get(joined, ())),
             ("name_lead", lambda: self._leading(words)),
             ("name_order", lambda: self.by_sorted.get(tuple(sorted(words)), ()) if len(words) > 1 else ()),
             ("name_abbrev", lambda: self._abbreviated(words)),
             ("name_typo", lambda: self._misspelled(joined, words[0][0])),
         )
         for tier, candidates in tiers:
-            evidence = {
-                (entry.symbol, entry.share_class): self.priced(entry.symbol, day)
-                for entry in candidates()
-                if entry.valid[0] <= day <= entry.valid[1]
-            }
-            # A symbol listed under its own name on the day outranks one that only has
-            # stored prices for it: the latter is a later symbol of the same issuer.
-            best = max(evidence.values(), default=0)
-            if not best:
-                continue
-            usable = {key for key, level in evidence.items() if level == best}
-            symbols = {symbol for symbol, _ in usable}
-            if share_class:
-                # A symbol whose class is not recorded cannot contradict the description.
-                symbols = {s for s, c in usable if c == share_class} or {
-                    s for s in symbols if all(c == "" for t, c in usable if t == s)
-                }
-                if not symbols:
-                    return None, "class_unavailable"
-            if len(symbols) == 1:
-                return next(iter(symbols)), tier
-            return None, f"ambiguous_{tier}"
+            symbol, outcome = self._resolve_tier(candidates(), share_class, tier, day)
+            if outcome is not None:
+                return symbol, outcome
         return None, "no_match"
 
     def names(self, description: str, symbol: str) -> bool:

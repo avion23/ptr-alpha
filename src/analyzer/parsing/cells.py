@@ -10,7 +10,10 @@ from datetime import date
 
 from analyzer.models import TransactionType
 
-_PARENTHETICAL_TICKER = r"\(([A-Za-z][A-Za-z0-9.\-]{0,5})\)"
+_TICKER_TOKEN = r"[A-Za-z]{1,5}(?:[.-][ABab])?"
+_PARENTHETICAL_TICKER = rf"\(({_TICKER_TOKEN})\)"
+_DOLLAR_TICKER = rf"\$({_TICKER_TOKEN})(?![A-Za-z0-9.\-])"
+_COLON_TICKER = rf"\b({_TICKER_TOKEN}):(?!//)"
 
 # Filing metadata labels that leak into asset cells (row folding, camelot
 # one-cell collapses, cached tables). Their trailing word must never be
@@ -38,6 +41,50 @@ _TICKER_BLACKLIST = {
     "NEW",
     "DEL",
     "OLD",
+    # Filing metadata, qualifier, legal-form, country, and crypto words
+    "STATUS",
+    "SIGNED",
+    "SYMBOL",
+    "OWNER",
+    "HTTP",
+    "HTTPS",
+    "JAPAN",
+    "IRA",
+    "CHINA",
+    "ADR",
+    "INDIA",
+    "CORP",
+    "TRUST",
+    "REDEM",
+    "WINTER",
+    "LISTED",
+    "CRYPTO",
+    "SOLANA",
+    "RIPPLE",
+    "BITCOIN",
+    "ETHEREUM",
+    "LLC",
+    "LP",
+    "LLP",
+    "INC",
+    "ETF",
+    "ETN",
+    "MF",
+    "ST",
+    "OP",
+    "CT",
+    "CS",
+    "GS",
+    "OT",
+    "CMN",
+    "COM",
+    "USD",
+    "EUR",
+    "GBP",
+    "JPY",
+    "CAD",
+    "AUD",
+    "CHF",
     # Single letters with high false-positive rate in garbled PDFs
     "A",
     "I",
@@ -46,6 +93,8 @@ _TICKER_BLACKLIST = {
     "Y",
     # Confirmed garbage fragments present in the DB (partial company name words
     # that OCR/pdftotext incorrectly captures as ticker symbols)
+    "ALLI",
+    "MATT",
     "UNIT",
     "TECH",
     "NORT",
@@ -82,22 +131,11 @@ def extract_ticker(asset_cell: str | None) -> str | None:
     # Search on a copy with metadata labels removed so a label's trailing
     # word ("STATUS:", "OF:") can never satisfy the ticker patterns below.
     searchable = _FILING_METADATA_LABEL.sub(" ", identity)
-    ticker_match = re.search(_PARENTHETICAL_TICKER, searchable)
-    if ticker_match:
-        candidate = ticker_match.group(1).upper()
-        if candidate not in _TICKER_BLACKLIST:
-            return candidate
-    # Also match $TICKER and TICKER: formats
-    dollar_match = re.search(r"\$([A-Za-z][A-Za-z0-9.\-]{0,5})", searchable)
-    if dollar_match:
-        candidate = dollar_match.group(1).upper()
-        if candidate not in _TICKER_BLACKLIST:
-            return candidate
-    colon_match = re.search(r"\b([A-Za-z][A-Za-z0-9.\-]{0,5}):", searchable)
-    if colon_match:
-        candidate = colon_match.group(1).upper()
-        if candidate not in _TICKER_BLACKLIST:
-            return candidate
+    for pattern in (_PARENTHETICAL_TICKER, _DOLLAR_TICKER, _COLON_TICKER):
+        for match in re.finditer(pattern, searchable):
+            candidate = match.group(1).upper()
+            if candidate not in _TICKER_BLACKLIST:
+                return candidate
     return _resolve_company_name_ticker(identity)
 
 

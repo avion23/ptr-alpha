@@ -114,6 +114,24 @@ class TickerResolver:
             "WISC",
             "KING",
             "TIPS",
+            "JAPAN",
+            "IRA",
+            "CHINA",
+            "ADR",
+            "INDIA",
+            "CORP",
+            "TRUST",
+            "REDEM",
+            "STATUS",
+            "SIGNED",
+            "SYMBOL",
+            "CRYPTO",
+            "SOLANA",
+            "RIPPLE",
+            "BITCOIN",
+            "ETHEREUM",
+            "WINTER",
+            "LISTED",
         }
     )
     # Real listed securities whose symbols also occur as parser/OCR artifacts
@@ -182,6 +200,14 @@ class TickerResolver:
 
         trade_date = _normalize_trade_date(trade_date)
         normalized = raw_ticker.strip().upper()
+        if normalized.endswith(("-WI", ".WI")):
+            return TickerResolution(
+                raw_ticker=raw_ticker,
+                price_symbol=normalized,
+                status="unresolved",
+                confidence=0.0,
+                notes=f"When-issued ticker {normalized} is not eligible for equity strategies",
+            )
         if normalized in self.AMBIGUOUS_PARSER_TOKENS or (
             normalized in self.CONTEXTUAL_PARSER_TOKENS
             and self._is_contextual_parser_artifact(normalized, asset_description)

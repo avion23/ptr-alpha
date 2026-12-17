@@ -12,6 +12,7 @@ from analyzer.asset_ticker_map import (
     AssetResolution,
     _without_account_metadata,
     asset_reason,
+    has_llc_marker,
     issuer_key,
 )
 from analyzer.persistence.price_repository import previous_nyse_session
@@ -39,8 +40,12 @@ def symbol_key(symbol):
     return {"BRKA": "BRK-A", "BRKB": "BRK-B"}.get(symbol, symbol)
 
 
+def _dedupe_class_tokens(text: str) -> str:
+    return re.sub(r"\b(CL(?:ASS)?\.?)(?:\s+\1\b)+", r"\1", text, flags=re.IGNORECASE)
+
+
 def description_class(description):
-    text = _without_account_metadata(description)
+    text = _dedupe_class_tokens(_without_account_metadata(description))
     matches = _CLASS_PHRASE.findall(text)
     if not matches:
         return UNSUPPORTED_CLASS if re.search(r"\bCL(?:ASS)?\b", text, re.IGNORECASE) else None
@@ -51,7 +56,7 @@ def description_class(description):
 
 
 def company_key(description):
-    text = _CLASS_PHRASE.sub(" ", _without_account_metadata(description))
+    text = _CLASS_PHRASE.sub(" ", _dedupe_class_tokens(_without_account_metadata(description)))
     return re.sub(r"\s+SHARES?$", "", issuer_key(text)).strip()
 
 
@@ -187,7 +192,7 @@ class IssuerNameResolver:
             description, symbol = pair[:2]
             day = _normalize_trade_date(pair[2]) if len(pair) > 2 else None
             instrument = pair[3] if len(pair) > 3 else ""
-            if asset_reason(_without_account_metadata(description)):
+            if asset_reason(_without_account_metadata(description), include_llc=False):
                 continue
             key, symbol = company_key(description), symbol_key(symbol)
             label = description_class(description)
@@ -208,7 +213,8 @@ class IssuerNameResolver:
     def resolve(self, description, day, instrument_type=""):
         if not description:
             return AssetResolution(None, "missing_description")
-        reason = asset_reason(_without_account_metadata(description), instrument_type or "")
+        cleaned = _without_account_metadata(description)
+        reason = asset_reason(cleaned, instrument_type or "", include_llc=False)
         if reason:
             return AssetResolution(None, reason)
         day = _normalize_trade_date(day)
@@ -216,6 +222,8 @@ class IssuerNameResolver:
             return AssetResolution(None, "date_required")
         issuers = self.names.get(company_key(description), {})
         if not issuers:
+            if has_llc_marker(cleaned, instrument_type or ""):
+                return AssetResolution(None, "private")
             return AssetResolution(None, "unknown_issuer")
         support = sum(issuers.values())
         if len(issuers) != 1:

@@ -850,6 +850,25 @@ def recommend(
         "their edge is still computed in stock_signal)"
     )
     signal = signal.loc[bought]
+    # UX clarity, never suppression: say how many listed stocks beat mu.
+    n_listed = int(bought.sum())
+    n_pos = int((signal.loc[bought, "expected_excess"] > 0).sum())
+    print(
+        f"listed {n_listed} stocks with at least one buyer; "
+        f"positive expected_excess {n_pos}/{n_listed}"
+    )
+    if (
+        hyper is not None
+        and hyper["between_member_variance_detected"]
+        and n_pos == 0
+        and n_listed > 0
+    ):
+        max_ee = float(signal.loc[bought, "expected_excess"].max())
+        print(
+            f"WARNING: 0 of {n_listed} listed stocks have expected_excess > 0 "
+            f"(max {max_ee:+.3f} pp, baseline mu {hyper['mu']:.3f} pp); "
+            "ranking orders relative edge above mu"
+        )
     signal = signal.assign(current=latest.reindex(signal.index))
     signal["ratio"] = signal["current"] / signal["entry_ref"]
     signal["below_entry"] = [

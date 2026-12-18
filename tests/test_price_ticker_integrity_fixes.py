@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 import pandas as pd
@@ -541,3 +541,190 @@ def test_extreme_return_warning_deduplicated_in_cli_while_programmatic_callers_w
         assert not any("Detected" in r.message for r in caplog.records)
     finally:
         ro_db.close()
+
+
+# ── 5. get_comparable_window fast paths ──
+
+
+def _wp2_store(tmp_path):
+    db_path = tmp_path / "wp2.duckdb"
+    days = pd.date_range("2024-03-04", periods=5, freq="B")
+    with Database(db_path) as db:
+        store_generations(
+            db,
+            [("AAA", "g1", pd.Series([100.0] * 5, index=days), pd.Series([1.0] * 5, index=days), PRICE_BASIS)],
+        )
+        set_generation_states(db, [("AAA", "g1", Comparability.COMPARABLE, None, None)])
+    return db_path
+
+
+def test_single_session_helper_matches_nyse_sessions():
+    from analyzer.persistence.price_repository import is_nyse_session, nyse_sessions
+
+    for day in pd.date_range("2023-12-20", periods=20):
+        expected = pd.Timestamp(day) in nyse_sessions(day, day)
+        assert is_nyse_session(day) == expected
+        assert is_nyse_session(day) == expected  # cached path
+    assert is_nyse_session("2024-03-04")
+    assert not is_nyse_session("2024-03-16")  # Saturday
+    assert not is_nyse_session("2024-03-29")  # Good Friday
+
+
+def test_uncached_session_scan_not_used_per_window_call(monkeypatch, tmp_path):
+    import analyzer.persistence.price_repository as pr
+
+    pr._is_nyse_session_ns.cache_clear()
+    db_path = _wp2_store(tmp_path)
+    calls = []
+    original = pr.nyse_sessions
+
+    def counting(start, end):
+        calls.append((str(start), str(end)))
+        return original(start, end)
+
+    # A warm cache means no calendar rescan; count uncached scans and cache hits.
+    hits = []
+    monkeypatch.setattr(pr, "nyse_sessions", counting)
+    cached = pr._is_nyse_session_ns
+    monkeypatch.setattr(pr, "_is_nyse_session_ns", lambda ns: (hits.append(ns), cached(ns))[1])
+    ro_db = Database(db_path, read_only=True)
+    try:
+        repo = PriceRepository(ro_db.conn)
+        repo.get_comparable_window(
+            "AAA", entry_date=date(2024, 3, 4), exit_date=date(2024, 3, 8)
+        )
+        first = len(calls)
+        assert 0 < first <= 2  # cold cache only, one per distinct endpoint
+        for _ in range(5):
+            repo.get_comparable_window(
+                "AAA", entry_date=date(2024, 3, 4), exit_date=date(2024, 3, 8)
+            )
+        assert len(calls) == first
+        assert len(hits) == 12  # 2 endpoints x 6 calls, all served by the cache
+    finally:
+        cached.cache_clear()
+        ro_db.close()
+
+
+def test_missing_ticker_short_circuits_without_pandas_work(monkeypatch, tmp_path):
+    import analyzer.persistence.price_repository as pr_mod
+
+    db_path = _wp2_store(tmp_path)
+    ro_db = Database(db_path, read_only=True)
+    try:
+        repo = PriceRepository(ro_db.conn)
+        evidence = repo.prepare_comparable_windows(["AAA", "ZZZ"], date(2024, 3, 4), date(2024, 3, 8))
+        # Any pandas boolean-mask slicing of the stored frame is forbidden.
+        with patch.object(
+            pd.DataFrame, "loc", new=PropertyMock(side_effect=AssertionError("pandas slicing on empty ticker"))
+        ):
+            result = repo.get_comparable_window(
+                "ZZZ", entry_date=date(2024, 3, 4), exit_date=date(2024, 3, 8), evidence=evidence
+            )
+    finally:
+        ro_db.close()
+    assert isinstance(result, pr_mod.WindowUnavailable)
+    assert result.reason is pr_mod.WindowUnavailableReason.NO_GENERATION_DATA
+
+
+def test_cached_vs_uncached_window_results_are_identical(monkeypatch, tmp_path):
+    import analyzer.persistence.price_repository as pr_mod
+    from analyzer.persistence.price_repository import WindowUnavailable, is_nyse_session
+
+    pr_mod._is_nyse_session_ns.cache_clear()
+    db_path = _wp2_store(tmp_path)
+    entry, exit_ = date(2024, 3, 4), date(2024, 3, 8)
+    requests = [
+        ("AAA", entry, exit_),
+        ("AAA", entry, date(2024, 3, 9)),  # not a session
+        ("AAA", date(2024, 3, 10), exit_),  # not a session
+        ("AAA", date(2024, 3, 6), date(2024, 3, 4)),  # reversed
+        ("AAA", date(2024, 3, 4), date(2024, 3, 1)),  # out of range
+        ("ZZZ", entry, exit_),  # no data
+        ("AAA", date(2024, 3, 1), date(2024, 3, 9)),  # wider than stored
+        ("AAA", date(2024, 3, 5), date(2024, 3, 7)),  # interior
+        ("AAA", date(2024, 3, 16), date(2024, 3, 17)),  # weekend
+    ]
+    ro_db = Database(db_path, read_only=True)
+    try:
+        repo = PriceRepository(ro_db.conn)
+        evidence = repo.prepare_comparable_windows(["AAA"], date(2024, 3, 1), date(2024, 3, 9))
+        results = []
+        for use_cache in (True, False):
+            monkeypatch.setattr(
+                pr_mod, "is_nyse_session",
+                is_nyse_session if use_cache else (lambda d: pd.Timestamp(d) in pr_mod.nyse_sessions(d, d)),
+            )
+            for use_evidence in (True, False):
+                results.append((use_evidence, [
+                    repo.get_comparable_window(t, entry_date=a, exit_date=b, evidence=evidence if use_evidence else None)
+                    for t, a, b in requests
+                ]))
+    finally:
+        monkeypatch.undo()
+        pr_mod._is_nyse_session_ns.cache_clear()
+        ro_db.close()
+    assert isinstance(results[0][1][4], WindowUnavailable)
+    assert isinstance(results[0][1][0], ComparablePriceWindow)
+    baseline_evidence, baseline_direct = results[0][1], results[1][1]
+    for use_evidence, other in results[2:]:
+        reference = baseline_evidence if use_evidence else baseline_direct
+        for a, b in zip(reference, other):
+            assert type(a) is type(b), (a, b)
+            assert a == b, (a, b)
+
+
+# ── 6. recommend: positive expected_excess count and WARNING ──
+
+
+def _recommend_all_nonpositive(monkeypatch, tmp_path, caplog, q1_history):
+    episodes = _extreme_episodes()
+    episodes.loc[episodes["person_id"] == "P0", "q1"] = q1_history
+    db_path = tmp_path / "cli_nonpos.duckdb"
+    with Database(db_path) as db:
+        days = pd.date_range("2020-01-02", periods=5, freq="B")
+        store_generations(
+            db,
+            [("ACT1", "g1", pd.Series([100.0] * 5, index=days), pd.Series([1.0] * 5, index=days), PRICE_BASIS)],
+        )
+        set_generation_states(db, [("ACT1", "g1", Comparability.COMPARABLE, None, None)])
+    funnel = {
+        "option_rows": {}, "purchase_rows": 0, "invalid_dates": 0, "below_ptr_floor": 0,
+        "no_person_id": 0, "no_person_id_by_reason": {}, "eligible_rows": 0,
+        "episodes": len(episodes), "episodes_scanned": 0, "excluded_by_reason": {},
+        "row_quality": {
+            part: {"rows": 0, "usable": 0, "no_person_id": 0, "no_ticker": 0, "no_price_series": 0}
+            for part in ("all", "electronic", "scanned")
+        },
+    }
+    ro_db = Database(db_path, read_only=True)
+    try:
+        monkeypatch.setattr(
+            cli, "_load_member_score_inputs",
+            lambda *a: (episodes, {}, funnel, "snap", "roster", ro_db),
+        )
+        monkeypatch.setattr("analyzer.member_score_data.load_roster", lambda *a: ([], "test"))
+        monkeypatch.setattr(
+            "analyzer.member_score_data.load_sale_episodes",
+            lambda *a: (episodes.iloc[:0], {"episodes": 0, "excluded_by_reason": {}}),
+        )
+        monkeypatch.setattr("analyzer.member_score_data.latest_closes", lambda *a: pd.Series({"ACT1": 100.0}))
+        res = CliRunner().invoke(cli.app, ["recommend", "--as-of", "2020-01-15"])
+    finally:
+        ro_db.close()
+    assert res.exit_code == 0, res.output
+    return res.output
+
+
+def test_recommend_reports_positive_expected_excess_and_warns_when_none(monkeypatch, tmp_path):
+    out = _recommend_all_nonpositive(monkeypatch, tmp_path, caplog=None, q1_history=-40.0)
+    assert "positive expected_excess 0/1" in out
+    assert "WARNING: 0 of 1 listed stocks have expected_excess > 0 (max " in out
+    assert "ranking orders relative edge above mu" in out
+    # Rows are never suppressed: the single listed stock is still printed.
+    assert "ACT1" in out.split("WARNING: 0 of 1")[1]
+
+    out_pos = _recommend_all_nonpositive(monkeypatch, tmp_path, caplog=None, q1_history=40.0)
+    assert "positive expected_excess 1/1" in out_pos
+    assert "listed stocks have expected_excess > 0" not in out_pos
+    assert "ACT1" in out_pos

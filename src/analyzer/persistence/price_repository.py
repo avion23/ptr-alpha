@@ -134,6 +134,17 @@ def next_nyse_session(day) -> pd.Timestamp:
 
 
 @lru_cache(maxsize=8192)
+def _is_nyse_session_ns(day_ns: int) -> bool:
+    """Cached single-day membership in ``nyse_sessions(day, day)``."""
+    return len(nyse_sessions(day_ns, day_ns)) == 1
+
+
+def is_nyse_session(day) -> bool:
+    """Return True when ``day`` (normalized) is an NYSE session."""
+    return _is_nyse_session_ns(_normalize_session_date(day).value)
+
+
+@lru_cache(maxsize=8192)
 def _previous_nyse_session_ns(day_ns: int) -> int:
     day_ts = pd.Timestamp(day_ns)
     return pd.Timestamp(_NYSE_BUSINESS_DAY.rollback(day_ts)).value
@@ -517,7 +528,7 @@ class PriceRepository:
         if identity_issue:
             return WindowUnavailable(WindowUnavailableReason.HISTORICAL_ISSUER_UNAVAILABLE, identity_issue)
         for endpoint in (entry, exit_day):
-            if pd.Timestamp(endpoint) not in nyse_sessions(endpoint, endpoint):
+            if not is_nyse_session(endpoint):
                 return WindowUnavailable(
                     WindowUnavailableReason.ENDPOINT_NOT_SESSION,
                     f"{endpoint.isoformat()} is not an NYSE session",
@@ -542,16 +553,25 @@ class PriceRepository:
                 "ticker or requested dates are outside the prepared evidence",
             )
 
+        # Most callers ask about tickers with no stored rows at all: answer
+        # before touching pandas. The slice bounds cover the whole prepared
+        # range, so an empty slice means no row can overlap the window.
         price_bounds = evidence._price_slices.get(symbol)
-        stored = (
-            evidence._price_rows.iloc[slice(*price_bounds)]
-            if price_bounds is not None
-            else evidence._price_rows.iloc[0:0]
-        )
+        if price_bounds is None or price_bounds[0] >= price_bounds[1]:
+            return WindowUnavailable(
+                WindowUnavailableReason.NO_GENERATION_DATA,
+                "no stored adjusted-generation rows overlap the requested window",
+            )
+        stored = evidence._price_rows.iloc[slice(*price_bounds)]
         if not stored.empty:
-            stored = stored.loc[
-                stored["date"].between(pd.Timestamp(entry), pd.Timestamp(exit_day))
-            ].copy()
+            # Dates are normalized in prepare_comparable_windows and sorted
+            # per ticker, so a contiguous row range selects the window.
+            dates = stored["date"].to_numpy()
+            lo = int(np.searchsorted(dates, np.datetime64(pd.Timestamp(entry)), side="left"))
+            # NaT rows compare False and stay excluded, as with ``between``.
+            hi = lo + int(((dates[lo:] >= np.datetime64(pd.Timestamp(entry)))
+                           & (dates[lo:] <= np.datetime64(pd.Timestamp(exit_day)))).sum())
+            stored = stored.iloc[lo:hi]
         if stored.empty:
             return WindowUnavailable(
                 WindowUnavailableReason.NO_GENERATION_DATA,
@@ -564,7 +584,6 @@ class PriceRepository:
         state = evidence._states.get(symbol)
         served_generation, served_status = state if state else (None, None)
 
-        stored["date"] = pd.to_datetime(stored["date"], errors="coerce").dt.normalize()
         frames: dict[str, pd.DataFrame] = {}
         created_at: dict[str, int] = {}
         rejected_basis = 0

@@ -21,7 +21,13 @@ from analyzer.member_score import (
     overlap_lag,
     stock_signal,
 )
-from analyzer.member_score_eval import MIN_HALF_MONTHS, _scaled_bartlett_cov, split_half
+from analyzer.member_score_eval import (
+    MIN_HALF_MONTHS,
+    _scaled_bartlett_cov,
+    fama_macbeth,
+    purge_gap_months,
+    split_half,
+)
 
 
 def _make_ma_episodes(
@@ -239,16 +245,15 @@ def test_overlapping_ma5_null_inflates_iid_tau_but_gls_collapses_tau_to_zero():
 
 
 def test_split_half_purges_cross_cut_overlap_and_computes_exact_gls_implied():
-    # MA(5) null with 20 consecutive months (10 vs 10 unpurged; 10 vs 5 purged with gap H=6).
+    # MA(5) null with 22 consecutive months (11 vs 11 unpurged at H=1; 11 vs 5 purged with gap=7 at 180d).
     # True c1 = 36 / (36 + 4/4) = 36 / 37 = 0.973.
-    # Theoretical unpurged cross-half corr = (36/37) * (35/6) / (10 + 2*115/6) = 0.117.
     episodes = _make_ma_episodes(
-        n_persons=400, n_months=20, tau=0.0, shock_sd=6.0, noise_sd=2.0, per_month=4, lag=6, seed=1
+        n_persons=400, n_months=22, tau=0.0, shock_sd=6.0, noise_sd=2.0, per_month=4, lag=6, seed=1
     )
-    unpurged = split_half(episodes, horizon_days=30)
+    unpurged = split_half(episodes, horizon_days=1)
     purged = split_half(episodes, horizon_days=180)
     assert unpurged["purge_gap_months"] == 1
-    assert purged["purge_gap_months"] == 6
+    assert purged["purge_gap_months"] == 7
     assert unpurged["pearson"] > 0.08
     assert unpurged["implied"] > 0.50
     assert abs(purged["pearson"]) < 0.12
@@ -260,8 +265,68 @@ def test_split_half_purges_cross_cut_overlap_and_computes_exact_gls_implied():
     short = episodes.loc[episodes["transaction_date"] < pd.Timestamp("2017-01-01")]  # 12 months
     with pytest.raises(ValueError, match="members"):
         split_half(short, horizon_days=180)
-    # 12 months pass at H=1 (6 and 6) when >= MIN_HALF_MONTHS=5.
-    assert split_half(short, horizon_days=30)["members"] == 400
+    # 12 months pass at horizon_days=1 (gap=1 -> 6 and 6) when >= MIN_HALF_MONTHS=5.
+    assert split_half(short, horizon_days=1)["members"] == 400
+
+
+def test_purge_gap_months_prevents_calendar_day_overlap():
+    assert purge_gap_months(1) == 1
+    assert purge_gap_months(30) == 3
+    assert purge_gap_months(90) == 4
+    assert purge_gap_months(180) == 7
+    assert purge_gap_months(365) == 13
+    for h in (1, 7, 30, 60, 90, 120, 180, 365):
+        gap = purge_gap_months(h)
+        assert gap >= overlap_lag(h)
+        for year in (2023, 2024):
+            for month in range(1, 13):
+                last_day = (pd.Timestamp(year, month, 1) + pd.offsets.MonthEnd(0))
+                first_half2 = pd.Timestamp(year, month, 1) + pd.DateOffset(months=gap)
+                assert first_half2 >= last_day + pd.Timedelta(days=h)
+
+
+def test_fama_macbeth_weighted_standardise_uses_weighted_sd_and_is_scale_invariant():
+    rows = []
+    for m in range(12):
+        x = np.concatenate([np.linspace(-1.0, 1.0, 10), np.linspace(-10.0, 10.0, 10)])
+        w = np.concatenate([np.full(10, 100.0), np.full(10, 1.0)])
+        wn = w / w.sum()
+        mu_w = float(wn @ x)
+        sd_w = float(np.sqrt(float((wn * (x - mu_w)) @ (x - mu_w)) / (1.0 - float(wn @ wn))))
+        slope_m = 1.0 + (0.02 if m % 2 == 0 else -0.02)
+        y = slope_m * (x - mu_w) / sd_w
+        rows.append(
+            pd.DataFrame(
+                {
+                    "month": pd.Period("2020-01", "M") + m,
+                    "between_member_variance_detected": True,
+                    "x": x,
+                    "y": y,
+                    "w": w,
+                    "w_scaled": 7.5 * w,
+                    "w_const": np.full(len(x), 3.0),
+                }
+            )
+        )
+    df = pd.concat(rows, ignore_index=True)
+    weighted = fama_macbeth(df, "x", standardise=True, lag=1, weight="w")
+    scaled = fama_macbeth(df, "x", standardise=True, lag=1, weight="w_scaled")
+    assert weighted["slope"] == pytest.approx(1.0, abs=1e-12)
+    assert scaled["slope"] == pytest.approx(weighted["slope"], abs=1e-12)
+    assert scaled["se"] == pytest.approx(weighted["se"], abs=1e-12)
+
+    # Constant weights must match unweighted (ddof=1) identically.
+    unweighted = fama_macbeth(df, "x", standardise=True, lag=1)
+    const_weighted = fama_macbeth(df, "x", standardise=True, lag=1, weight="w_const")
+    assert const_weighted["slope"] == pytest.approx(unweighted["slope"], abs=1e-12)
+    assert const_weighted["se"] == pytest.approx(unweighted["se"], abs=1e-12)
+
+    # Positive weights all on identical x values must be skipped as flat, not raise ZeroDivisionError.
+    flat_w = df.copy()
+    flat_w["x"] = np.where(flat_w["w"] > 10.0, 5.0, flat_w["x"])
+    flat_w["w"] = np.where(flat_w["w"] > 10.0, 1.0, 0.0)
+    with pytest.raises(ValueError, match="usable months"):
+        fama_macbeth(flat_w, "x", standardise=True, lag=1, weight="w")
 
 
 def test_split_half_exact_implied_matches_cov_matrix_on_mixed_lengths():

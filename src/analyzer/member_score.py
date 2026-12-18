@@ -1382,6 +1382,8 @@ def stock_signal(
         t_entry_sum = np.zeros(n_stocks, dtype=np.float64)
         t_entry_cnt = np.zeros(n_stocks, dtype=np.int64)
         for (p, t), total in entry_sum.items():
+            if net_side.get((p, t), 0) <= 0:
+                continue
             i = stock_idx.get(t)
             if i is not None:
                 t_entry_sum[i] += total / entry_cnt[(p, t)]

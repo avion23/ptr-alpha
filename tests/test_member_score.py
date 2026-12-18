@@ -700,6 +700,30 @@ def test_entry_ref_is_the_long_buyers_price_not_the_put_buyers():
     assert signal.loc["AAA", "entry_ref"] == pytest.approx(80.0)
 
 
+def test_entry_ref_excludes_canceled_and_net_put_members():
+    # Member a cancels (stock + put -> net_side == 0); member c is net put (+1, -1, -1 -> net_side == -1);
+    # only member b (50.0) is a net long buyer on AAA. On BBB, a cancels while b only sells -> NaN.
+    purchases = _active(
+        [
+            ("a", "AAA", False, False, 1),
+            ("a", "AAA", True, False, -1),
+            ("c", "AAA", False, False, 1),
+            ("c", "AAA", True, False, -1),
+            ("c", "AAA", True, False, -1),
+            ("b", "AAA", False, False, 1),
+            ("a", "BBB", False, False, 1),
+            ("a", "BBB", True, False, -1),
+        ]
+    )
+    purchases["q1_entry_close"] = [100.0, 100.0, 200.0, 200.0, 200.0, 50.0, 90.0, 90.0]
+    sales = pd.DataFrame({"person_id": ["b"], "ticker": ["BBB"]})
+    signal = stock_signal(purchases, _table(a=1.0, b=1.0, c=1.0), HYPER, sales)
+    assert signal.loc["AAA", "n_buyers"] == 1
+    assert signal.loc["AAA", "entry_ref"] == pytest.approx(50.0)
+    assert signal.loc["BBB", "n_buyers"] == 0
+    assert pd.isna(signal.loc["BBB", "entry_ref"])
+
+
 # Benchmark, terminal exit, data-quality share and option consistency (2026-11-17).
 
 

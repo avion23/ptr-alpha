@@ -26,10 +26,11 @@ month, so no history window overlaps them.
    then carry little weight instead of an exploding monthly slope (the
    Fama-MacBeth form had a standard error of 2.4 to 11.6).
 4. Split-half. Each member with >= 5 traded months in each half separated by
-   a purge gap of H = overlap_lag(horizon_days) calendar months between the
-   last month of half 1 and the first month of half 2: correlation across
-   members of the mean of the first half of their member-months with the mean
-   of the purged second half, next to the exact GLS model-implied correlation.
+   a purge gap of ``purge_gap_months(horizon_days)`` calendar months (7 at
+   180 days) between the last month of half 1 and the first month of half 2 so
+   zero return windows overlap across the cut: correlation across members of
+   the mean of the first half of their member-months with the mean of the
+   purged second half, next to the exact GLS model-implied correlation.
 
 Months with fewer than MIN_MONTH_OBS points have no usable slope; they are
 skipped and counted, as are months without score spread (tau^2 == 0).
@@ -37,6 +38,7 @@ skipped and counted, as are months without score spread (tau^2 == 0).
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import math
 
 import numpy as np
@@ -64,6 +66,31 @@ Z_95 = 1.96
 MIN_HALF_MONTHS = 5
 
 
+def purge_gap_months(horizon_days: int = HORIZON_DAYS) -> int:
+    """Minimum calendar-month gap guaranteeing zero return-window overlap across a cut.
+
+    A purchase on the last day of calendar month ``m1`` exits at most on
+    ``last_day(m1) + horizon_days``, while a purchase in month ``m2`` enters on
+    or after the 1st of ``m2``. Requiring ``first_day(m2) >= last_day(m1) + horizon_days``
+    across all 12 months in leap and non-leap years guarantees zero shared
+    return days (e.g. 7 months at 180d, 3 at 30d, 1 at 1d, 13 at 365d) and
+    always satisfies ``purge_gap_months(h) >= overlap_lag(h)``.
+    """
+    if horizon_days < 1:
+        raise ValueError(f"horizon_days must be >= 1, got {horizon_days}")
+    gap = overlap_lag(horizon_days)
+    for year in (2023, 2024):
+        for month in range(1, 13):
+            next_m = date(year + (month // 12), (month % 12) + 1, 1)
+            last_day = next_m - timedelta(days=1)
+            max_exit = last_day + timedelta(days=horizon_days)
+            m1_ord = year * 12 + month - 1
+            exit_ord = max_exit.year * 12 + max_exit.month - 1
+            m2_ord = exit_ord if max_exit.day == 1 else exit_ord + 1
+            gap = max(gap, m2_ord - m1_ord)
+    return gap
+
+
 def newey_west_se(values: np.ndarray, lag: int) -> float:
     """Bartlett-kernel long-run standard error of the mean of ``values``."""
     x = np.asarray(values, dtype=float)
@@ -81,12 +108,13 @@ def fama_macbeth(
     """Mean monthly slope of ``y`` on ``x`` with a Newey-West standard error.
 
     ``sample`` has month, between_member_variance_detected, the column ``x`` and
-    y. With ``standardise`` x is z-scored within the month (slope per 1 SD of
-    x). ``weight`` names a column of regression weights (weighted least squares
-    within the month); without it every row counts equally. Months with fewer
-    than MIN_MONTH_OBS rows, or without detected between-member variance or
-    spread in x, are skipped and counted. Raises ValueError when too few months
-    remain.
+    y. With ``standardise`` x is z-scored within the month using the same
+    weights (slope per 1 weighted SD of x; reduces identically to ``ddof=1``
+    when unweighted). ``weight`` names a column of regression weights (weighted
+    least squares within the month); without it every row counts equally.
+    Months with fewer than MIN_MONTH_OBS rows, or without detected
+    between-member variance or spread in x, are skipped and counted. Raises
+    ValueError when too few months remain.
     """
     sample = sample.dropna(subset=[x, "y"])
     slopes, used, skipped_small, skipped_flat = {}, 0, 0, 0
@@ -94,15 +122,28 @@ def fama_macbeth(
         if len(group) < MIN_MONTH_OBS:
             skipped_small += 1
             continue
-        spread = group[x].std(ddof=1)
-        if not group["between_member_variance_detected"].all() or not spread > 0:
+        w = group[weight].to_numpy(dtype=float) if weight else np.ones(len(group))
+        if not np.all(np.isfinite(w)) or np.any(w < 0.0):
+            raise ValueError(f"weights must be finite and non-negative in month {month}")
+        w_sum = float(w.sum())
+        if not group["between_member_variance_detected"].all() or w_sum <= 0.0:
             skipped_flat += 1
             continue
-        w = group[weight].to_numpy(dtype=float) if weight else np.ones(len(group))
         values = group[x].to_numpy(dtype=float)
-        centred = values - np.average(values, weights=w)
+        w_norm = w / w_sum
+        centred = values - float(w_norm @ values)
+        denom = 1.0 - float(w_norm @ w_norm)
+        var_w = float((w_norm * centred) @ centred) / denom if denom > 0.0 else 0.0
+        spread = float(np.sqrt(max(var_w, 0.0)))
+        if not spread > 0.0:
+            skipped_flat += 1
+            continue
         regressor = centred / spread if standardise else centred
-        slopes[month] = float((w * regressor) @ group["y"].to_numpy(dtype=float) / ((w * regressor) @ regressor))
+        sxx = float((w * regressor) @ regressor)
+        if not sxx > 0.0:
+            skipped_flat += 1
+            continue
+        slopes[month] = float((w * regressor) @ group["y"].to_numpy(dtype=float) / sxx)
         used += len(group)
     series = np.array(list(slopes.values()))
     if len(series) < lag + 2:
@@ -403,17 +444,19 @@ def split_half(
     Units are the member-months of all priced episodes, winsorised at the limits
     of all of them. For each member with months m_0 < ... < m_{n-1} and
     ``cut = n // 2``, half 1 is ``m[:cut]`` and half 2 is the months with
-    ``m >= m[cut - 1] + H`` where ``H = overlap_lag(horizon_days)`` so no return
-    window overlaps across the cut. Members need >= ``MIN_HALF_MONTHS`` months
-    on each side of the purge. Returns cross-member Pearson and Spearman
-    correlations with Fisher-z 95% intervals, n members, and ``implied``: the
-    mean over included members of the exact GLS correlation
+    ``m >= m[cut - 1] + G`` where ``G = purge_gap_months(horizon_days)`` (7 at
+    180 days) so zero return windows overlap across the cut even for late-month
+    buys in ``m[cut - 1]`` vs early-month buys in half 2. Members need >=
+    ``MIN_HALF_MONTHS`` months on each side of the purge. Returns cross-member
+    Pearson and Spearman correlations with Fisher-z 95% intervals, n members,
+    and ``implied``: the mean over included members of the exact GLS correlation
     ``(tau^2 + w1^T R w2) / sqrt((tau^2 + w1^T R w1) (tau^2 + w2^T R w2))``.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
     if priced.empty:
         raise ValueError("no priced episodes")
     lag = overlap_lag(horizon_days)
+    purge_gap = purge_gap_months(horizon_days)
     limits = winsor_limits(priced["q1"])
     extreme_return_diagnostics(
         priced, limits=limits, log_warning=log_extreme_warnings
@@ -436,7 +479,7 @@ def split_half(
         m_ord = member["month_ord"].to_numpy(dtype=np.int64)
         m1_end = m_ord[cut - 1]
         idx1 = np.arange(cut, dtype=np.int64)
-        idx2 = np.flatnonzero(m_ord >= m1_end + lag)
+        idx2 = np.flatnonzero(m_ord >= m1_end + purge_gap)
         idx2 = idx2[idx2 >= cut]
         if len(idx1) < MIN_HALF_MONTHS or len(idx2) < MIN_HALF_MONTHS:
             dropped_by_purge += 1
@@ -459,7 +502,7 @@ def split_half(
     result = {
         "members": members,
         "members_dropped_by_purge": dropped_by_purge,
-        "purge_gap_months": lag,
+        "purge_gap_months": purge_gap,
         "implied": float(np.mean(implied)),
         "tau2": tau2,
         "month_var": hyper["month_var"],

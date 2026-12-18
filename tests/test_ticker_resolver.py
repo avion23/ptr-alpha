@@ -66,6 +66,16 @@ class TestTickerResolver(unittest.TestCase):
         self.assertEqual((before.price_symbol, before.status), ("BK", "pre_rename"))
         self.assertEqual((after.price_symbol, after.status), ("BNY", "renamed"))
 
+    def test_tcbi_uses_ticker_change_date(self):
+        before = self.resolver.resolve("TCBI", date(2026, 11, 8))
+        on_effective_date = self.resolver.resolve("TCBI", date(2026, 11, 9))
+
+        self.assertEqual((before.price_symbol, before.status), ("TCBI", "pre_rename"))
+        self.assertEqual(
+            (on_effective_date.price_symbol, on_effective_date.status),
+            ("TXCP", "renamed"),
+        )
+
     def test_unknown_symbol_is_not_claimed_verified(self):
         for ticker in ("AAPL", "ZZZZZ"):
             result = self.resolver.resolve(ticker)

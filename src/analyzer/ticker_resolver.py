@@ -75,6 +75,8 @@ class TickerResolver:
         # retains the continuous adjusted history while PSKY collapsed to a
         # 1-day delisted stub.
         "PSKY": ("SKYD", "2026-10-06"),
+        # Texas Capital Bancshares ticker change effective 2026-11-09.
+        "TCBI": ("TXCP", "2026-11-09"),
     }
 
     ACQUISITION_MAP: dict[str, tuple[str, str]] = {

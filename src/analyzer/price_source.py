@@ -261,41 +261,14 @@ class YFinancePriceSource:
             missing_tickers,
         )
 
-    def _fetch_and_merge_prices(
+    def _extract_download_frames(
         self,
-        all_tickers,
-        raw_to_yf,
-        yf_to_raw,
-        cached_prices,
-        start,
-        end,
-        missing_tickers,
-    ) -> pd.DataFrame:
-        """Fetch missing data from yfinance and merge with the cache.
-
-        A ticker that needs any data is re-fetched over the **full** analysis
-        window. yfinance ``auto_adjust`` prices are only self-consistent within
-        a single download; a narrow gap repair would mix a stale pre-action
-        cached basis with the post-action basis after a split. Re-fetching the
-        full window keeps every ticker on one adjustment basis. Gaps are
-        counted against the NYSE calendar, so complete tickers are never
-        fetched again.
-        """
-        fetch_resolved = sorted({raw_to_yf.get(t, t) for t in missing_tickers})
-
-        logger.info(
-            f"Fetching price data for {len(fetch_resolved)} tickers using yfinance"
-        )
-
-        data = self._download_yfinance(fetch_resolved, start, end)
-        if data.empty:
-            if not cached_prices.empty:
-                logger.warning("yfinance failed, using cached data")
-                return _validate_and_log_prices(cached_prices, all_tickers)
-            raise DataSourceError(
-                "No price data could be fetched from yfinance. Data source may be blocked or down."
-            )
-
+        data: pd.DataFrame,
+        fetch_resolved: list[str],
+        raw_to_yf: dict[str, str],
+        start: date,
+        end: date,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, pd.DataFrame]]:
         raw_prices = self._extract_close_prices(data, fetch_resolved)
         adjusted_prices = self._extract_field_prices(
             data, "Adj Close", fetch_resolved, required=False
@@ -364,7 +337,47 @@ class YFinancePriceSource:
                     ~np.isfinite(adjusted_field) | adjusted_field.le(0)
                 )
                 ohlcv_fields[col_name] = adjusted_field.mask(invalid_field)
+        return new_prices, adjustment_factors, ohlcv_fields
 
+    def _fetch_and_merge_prices(
+        self,
+        all_tickers,
+        raw_to_yf,
+        yf_to_raw,
+        cached_prices,
+        start,
+        end,
+        missing_tickers,
+    ) -> pd.DataFrame:
+        """Fetch missing data from yfinance and merge with the cache.
+
+        A ticker that needs any data is re-fetched over the **full** analysis
+        window. yfinance ``auto_adjust`` prices are only self-consistent within
+        a single download; a narrow gap repair would mix a stale pre-action
+        cached basis with the post-action basis after a split. Re-fetching the
+        full window keeps every ticker on one adjustment basis. Gaps are
+        counted against the NYSE calendar, so complete tickers are never
+        fetched again.
+        """
+        fetch_resolved = sorted({raw_to_yf.get(t, t) for t in missing_tickers})
+
+        logger.info(
+            f"Fetching price data for {len(fetch_resolved)} tickers using yfinance"
+        )
+
+        data = self._download_yfinance(fetch_resolved, start, end)
+        if data.empty:
+            if not cached_prices.empty:
+                logger.warning("yfinance failed, using cached data")
+                return _validate_and_log_prices(cached_prices, all_tickers)
+            raise DataSourceError(
+                "No price data could be fetched from yfinance. Data source may be blocked or down."
+            )
+
+        new_prices, adjustment_factors, ohlcv_fields = self._extract_download_frames(
+            data, fetch_resolved, raw_to_yf, start, end
+        )
+        refetch_tickers: list[str] = []
         prices = _merge_fetched_generations(
             self.db,
             new_prices,
@@ -372,7 +385,46 @@ class YFinancePriceSource:
             cached_prices,
             persist=not self.db.is_read_only,
             ohlcv_fields=ohlcv_fields or None,
+            refetch_tickers=refetch_tickers,
         )
+        if refetch_tickers:
+            served_bounds = _served_min_dates(self.db.conn, refetch_tickers)
+            full_start = min([start, *served_bounds.values()]) if served_bounds else start
+            if full_start < start:
+                sub_raw_to_yf = {
+                    t: raw_to_yf.get(t, t) for t in refetch_tickers
+                }
+                sub_resolved = sorted(set(sub_raw_to_yf.values()))
+                logger.info(
+                    "Escalating %d ticker(s) to full-history fetch (%s..%s) due to spanned dividend(s)",
+                    len(refetch_tickers),
+                    full_start,
+                    end,
+                )
+                full_data = self._download_yfinance(sub_resolved, full_start, end)
+                if not full_data.empty:
+                    full_prices, full_factors, full_ohlcv = self._extract_download_frames(
+                        full_data, sub_resolved, sub_raw_to_yf, full_start, end
+                    )
+                    keep_cols = [c for c in full_prices.columns if c in refetch_tickers]
+                    if keep_cols:
+                        full_prices = full_prices[keep_cols]
+                        full_factors = full_factors.reindex(
+                            index=full_prices.index, columns=keep_cols
+                        )
+                        full_ohlcv = {
+                            k: v.reindex(index=full_prices.index, columns=keep_cols)
+                            for k, v in full_ohlcv.items()
+                        }
+                        prices = _merge_fetched_generations(
+                            self.db,
+                            full_prices,
+                            full_factors,
+                            prices,
+                            persist=not self.db.is_read_only,
+                            ohlcv_fields=full_ohlcv or None,
+                        )
+                        prices = _clip_price_window(prices, start, end)
         return _validate_and_log_prices(prices, all_tickers)
 
     def _download_yfinance(self, fetch_resolved: list[str], start, end) -> pd.DataFrame:
@@ -885,7 +937,7 @@ def _raw_jump_dates(frame: pd.DataFrame) -> list[str]:
 
 
 def certify_adjusted_price_generations(
-    generations: dict[str, pd.DataFrame], dividends: pd.DataFrame
+    generations: dict[str, pd.DataFrame], dividends: pd.DataFrame, *, min_rows: int = 1
 ) -> dict:
     """Certify the latest valid adjusted fetch of a ticker.
 
@@ -955,12 +1007,15 @@ def certify_adjusted_price_generations(
         frame = frame.set_index("date").sort_index()
         if (
             frame.empty
+            or len(frame) < min_rows
             or frame.index.has_duplicates
             or not np.isfinite(frame[["close", "adjustment_factor"]].to_numpy()).all()
             or (frame[["close", "adjustment_factor"]] <= 0).any().any()
         ):
             invalid[generation] = (
-                f"{generation}: duplicate dates or invalid close/adjustment factor"
+                f"{generation}: fewer than {min_rows} valid sessions"
+                if len(frame) < min_rows
+                else f"{generation}: duplicate dates or invalid close/adjustment factor"
             )
             continue
         reason, residual = _generation_break(generation, frame, actions)
@@ -1187,6 +1242,7 @@ class GenerationMerge:
     agreement: PathAgreement | None
     reason: str | None
     ohlcv: pd.DataFrame | None = None
+    requires_full_refetch: bool = False
 
 
 def _valid_adjusted_frame(frame: pd.DataFrame, *, min_rows: int = 2) -> bool:
@@ -1270,12 +1326,89 @@ def _scale_ohlcv_extension(
     return ext_ohlcv
 
 
+def _spanned_dividend_ex_dates(
+    dividends: pd.DataFrame | None,
+    after_date: pd.Timestamp,
+    up_to_date: pd.Timestamp,
+) -> list[date]:
+    """Return sorted ex-dates strictly in ``(after_date, up_to_date]``."""
+    if dividends is None or dividends.empty or "ex_date" not in dividends.columns:
+        return []
+    ex_dates = (
+        pd.to_datetime(dividends["ex_date"], errors="coerce")
+        .dt.tz_localize(None)
+        .dt.normalize()
+    )
+    mask = ex_dates.notna() & (ex_dates > after_date) & (ex_dates <= up_to_date)
+    return sorted({ts.date() for ts in ex_dates.loc[mask]})
+
+
+def _unadjusted_spanned_dividend_reason(
+    incoming: pd.DataFrame,
+    dividends: pd.DataFrame | None,
+    after_date: pd.Timestamp,
+    up_to_date: pd.Timestamp,
+) -> str | None:
+    """Detect incoming ex-date bars whose adjustment_factor was not adjusted yet."""
+    if (
+        dividends is None
+        or dividends.empty
+        or not {"ex_date", "cash_amount"}.issubset(dividends.columns)
+    ):
+        return None
+    actions = dividends[["ex_date", "cash_amount"]].copy()
+    actions["ex_date"] = (
+        pd.to_datetime(actions["ex_date"], errors="coerce")
+        .dt.tz_localize(None)
+        .dt.normalize()
+    )
+    actions["cash_amount"] = pd.to_numeric(actions["cash_amount"], errors="coerce")
+    actions = actions.loc[
+        actions["ex_date"].notna()
+        & (actions["ex_date"] > after_date)
+        & (actions["ex_date"] <= up_to_date)
+        & np.isfinite(actions["cash_amount"].to_numpy(dtype="float64"))
+        & (actions["cash_amount"] > 0)
+    ].sort_values("ex_date")
+    if actions.empty:
+        return None
+    dates = incoming.index
+    close = incoming["close"].to_numpy(dtype="float64")
+    factors = incoming["adjustment_factor"].to_numpy(dtype="float64")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        raw = close / factors
+    if not np.isfinite(raw).all() or (raw <= 0).any():
+        return None
+    for action in actions.itertuples(index=False):
+        position = dates.get_indexer([action.ex_date])[0]
+        if position <= 0:
+            continue
+        prior_raw = float(raw[position - 1])
+        cash_amount = float(action.cash_amount)
+        if prior_raw <= 0 or cash_amount > _MAX_DIVIDEND_RATIO * prior_raw:
+            continue
+        event_factor = 1.0 - cash_amount / prior_raw
+        if not math.isfinite(event_factor) or event_factor <= 0:
+            continue
+        expected_step = 1.0 / event_factor
+        observed_step = float(factors[position] / factors[position - 1])
+        local_error = abs(observed_step / expected_step - 1.0)
+        if not math.isfinite(local_error) or local_error > _DIVIDEND_STEP_REL_TOL:
+            return (
+                f"incoming fetch has unadjusted dividend step on {action.ex_date.date()} "
+                f"(observed factor step {observed_step:.6g}, expected {expected_step:.6g})"
+            )
+    return None
+
+
 def merge_generation(
     ticker: str,
     served: ServedGeneration | None,
     incoming_generation: str,
     incoming: pd.DataFrame,
     incoming_ohlcv: pd.DataFrame | None = None,
+    *,
+    dividends: pd.DataFrame | None = None,
 ) -> GenerationMerge:
     """Decide how a valid adjusted fetch joins a ticker's served history.
 
@@ -1409,9 +1542,11 @@ def merge_generation(
                 else "served generation remains comparable; new fetch stored "
                 f"as alternate, not merged: {agreement.reason}"
             )
-    if reason is not None:
+    def _rejected(
+        rej_reason: str, *, use_unique_alt: bool, requires_full_refetch: bool = False
+    ) -> GenerationMerge:
         alt_generation = incoming_generation
-        if alt_generation == served.generation:
+        if use_unique_alt and alt_generation == served.generation:
             alt_generation = _generation_id(
                 ticker, incoming["close"], incoming["adjustment_factor"], PRICE_BASIS
             )
@@ -1429,31 +1564,55 @@ def merge_generation(
             incoming["close"].iloc[0:0],
             (alt_entry,),
             None,
-            (ticker, served.generation, served.comparability, alt_generation, reason),
+            (ticker, served.generation, served.comparability, alt_generation, rej_reason),
             agreement,
-            reason,
+            rej_reason,
             ohlcv=clean_ohlcv,
+            requires_full_refetch=requires_full_refetch,
         )
+
+    if reason is not None:
+        return _rejected(reason, use_unique_alt=True)
 
     new_sessions = incoming.index.difference(served.frame.index)
     if new_sessions.empty:
         return GenerationMerge(
             MergeAction.UNCHANGED, incoming["close"].iloc[0:0], (), None, None, agreement, None
         )
+
+    served_min = served.frame.index.min()
+    served_max = served.frame.index.max()
+    incoming_min = incoming.index.min()
+    incoming_max = incoming.index.max()
+    spanned_divs = _spanned_dividend_ex_dates(dividends, served_max, incoming_max)
+    if spanned_divs and incoming_min > served_min:
+        sample = ", ".join(d.isoformat() for d in spanned_divs[:5]) + (
+            "..." if len(spanned_divs) > 5 else ""
+        )
+        return _rejected(
+            "served generation remains comparable; incremental fetch "
+            f"({incoming_min.date()}..{incoming_max.date()}) spans dividend ex-date(s) "
+            f"({sample}) after {served_max.date()} and requires a full-history re-fetch",
+            use_unique_alt=True,
+            requires_full_refetch=True,
+        )
+    if spanned_divs:
+        unadjusted_reason = _unadjusted_spanned_dividend_reason(
+            incoming, dividends, served_max, incoming_max
+        )
+        if unadjusted_reason is not None:
+            return _rejected(
+                f"served generation remains comparable; {unadjusted_reason}",
+                use_unique_alt=True,
+            )
+
     # One constant puts the fetch on the served level; returns are unchanged.
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
     if not _valid_adjusted_frame(scaled, min_rows=1):
-        reason = "served generation remains comparable; incoming scale produces invalid values"
-        return GenerationMerge(
-            MergeAction.REJECTED,
-            incoming["close"].iloc[0:0],
-            (incoming_entry,),
-            None,
-            (ticker, served.generation, served.comparability, incoming_generation, reason),
-            agreement,
-            reason,
-            ohlcv=clean_ohlcv,
+        return _rejected(
+            "served generation remains comparable; incoming scale produces invalid values",
+            use_unique_alt=False,
         )
     # Served rows are never rewritten and the history is not stored again: the
     # new sessions are appended to the served generation, which keeps its id.
@@ -1482,6 +1641,12 @@ def served_generations(
     ``catalog`` names an attached database; the default is the connection's own.
     """
     prefix = f"{catalog}." if catalog else ""
+    if not (
+        _table_exists(conn, "price_generation_state", catalog=catalog)
+        and _table_exists(conn, "price_generation_values", catalog=catalog)
+        and _table_exists(conn, "price_generations", catalog=catalog)
+    ):
+        return {}
     table_cols = {
         row[1]
         for row in conn.execute(
@@ -1578,6 +1743,173 @@ class _MergeWriteBatch:
             )
 
 
+def _table_exists(
+    conn, table_name: str, *, catalog: str | None = None
+) -> bool:
+    """Return True if ``table_name`` exists in ``catalog`` (or current database)."""
+    if catalog is not None:
+        return bool(
+            conn.execute(
+                "SELECT COUNT(*) FROM duckdb_tables() "
+                "WHERE database_name = ? AND table_name = ?",
+                [catalog, table_name],
+            ).fetchone()[0]
+        )
+    return bool(
+        conn.execute(
+            "SELECT COUNT(*) FROM duckdb_tables() "
+            "WHERE database_name = current_database() AND table_name = ?",
+            [table_name],
+        ).fetchone()[0]
+    )
+
+
+def _served_min_dates(conn, tickers: list[str]) -> dict[str, date]:
+    """Return earliest served session date per ticker when the generation store exists."""
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not clean or not PriceRepository(conn).has_generation_store():
+        return {}
+    rows = conn.execute(
+        "SELECT s.ticker, MIN(v.date) "
+        "FROM price_generation_state s "
+        "JOIN price_generation_values v "
+        "  ON v.ticker = s.ticker AND v.generation = s.served_generation "
+        "WHERE s.ticker IN (SELECT UNNEST(?)) "
+        "GROUP BY s.ticker",
+        [clean],
+    ).fetchall()
+    return {
+        str(ticker): pd.Timestamp(min_d).date()
+        for ticker, min_d in rows
+        if min_d is not None
+    }
+
+
+def _load_dividends_by_ticker(
+    conn,
+    tickers: list[str],
+    *,
+    extra_catalog: str | None = None,
+    extra_table: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Load positive finite dividend events per ticker from main and optional attached/temp table."""
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not clean:
+        return {}
+    frames: list[pd.DataFrame] = []
+    sources: list[str] = []
+    if _table_exists(conn, "dividends"):
+        sources.append("dividends")
+    if extra_catalog is not None and _table_exists(conn, "dividends", catalog=extra_catalog):
+        sources.append(f"{extra_catalog}.dividends")
+    if extra_table is not None:
+        sources.append(extra_table)
+    for table_ref in sources:
+        df = conn.execute(
+            f"SELECT ticker, ex_date, cash_amount FROM {table_ref} "
+            "WHERE ticker IN (SELECT UNNEST(?)) "
+            "AND cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0 "
+            "ORDER BY ticker, ex_date",
+            [clean],
+        ).fetchdf()
+        if not df.empty:
+            frames.append(df)
+    if not frames:
+        return {}
+    combined = pd.concat(frames, ignore_index=True)
+    combined["ticker"] = combined["ticker"].astype(str).str.strip().str.upper()
+    combined["ex_date"] = pd.to_datetime(combined["ex_date"], errors="coerce").dt.normalize()
+    combined["cash_amount"] = pd.to_numeric(combined["cash_amount"], errors="coerce")
+    combined = combined.dropna(subset=["ticker", "ex_date", "cash_amount"])
+    combined = (
+        combined.groupby(["ticker", "ex_date"], as_index=False, sort=True)["cash_amount"]
+        .max()
+        .sort_values(["ticker", "ex_date"])
+    )
+    return {
+        str(t): frame[["ex_date", "cash_amount"]].reset_index(drop=True)
+        for t, frame in combined.groupby("ticker", sort=False)
+    }
+
+
+def _impossible_dividend_rows(conn, source_sql: str) -> list[tuple]:
+    """Return ``(ticker, ex_date, cash_amount, prev_raw_close)`` exceeding 50% of prior raw close.
+
+    Prefers ``served_generation`` when it holds a valid session before
+    ``ex_date`` and falls back to any generation in ``price_generation_values``.
+    """
+    if not _table_exists(conn, "price_generation_values"):
+        return []
+    has_state = _table_exists(conn, "price_generation_state")
+    state_join = (
+        "LEFT JOIN price_generation_state s ON s.ticker = d.ticker "
+        if has_state
+        else ""
+    )
+    order_pref = (
+        "CASE WHEN s.served_generation IS NOT NULL AND v.generation = s.served_generation "
+        "THEN 0 ELSE 1 END, "
+        if has_state
+        else ""
+    )
+    return conn.execute(
+        f"""
+        WITH div_src AS ({source_sql}),
+        ranked AS (
+            SELECT d.ticker,
+                   d.ex_date,
+                   d.cash_amount,
+                   TRY_CAST(v.close AS DOUBLE) / TRY_CAST(v.adjustment_factor AS DOUBLE) AS prev_raw_close,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY d.ticker, d.ex_date
+                       ORDER BY {order_pref}v.date DESC, v.generation DESC
+                   ) AS rn
+            FROM div_src d
+            JOIN price_generation_values v ON v.ticker = d.ticker
+            {state_join}
+            WHERE v.date < d.ex_date
+              AND TRY_CAST(v.close AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.close AS DOUBLE))
+              AND TRY_CAST(v.close AS DOUBLE) > 0
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.adjustment_factor AS DOUBLE))
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) > 0
+        )
+        SELECT ticker, ex_date, cash_amount, prev_raw_close
+        FROM ranked
+        WHERE rn = 1 AND prev_raw_close > 0 AND cash_amount > ? * prev_raw_close
+        ORDER BY ticker, ex_date
+        """,
+        [_MAX_DIVIDEND_RATIO],
+    ).fetchall()
+
+
+def _quarantine_impossible_dividends(conn, stage_table: str) -> list[tuple]:
+    """Delete impossible (>50% prior raw close) rows from ``stage_table`` and log a warning."""
+    bad_rows = _impossible_dividend_rows(
+        conn, f"SELECT ticker, ex_date, cash_amount FROM {stage_table}"
+    )
+    if bad_rows:
+        sample = ", ".join(
+            f"{t}({d}: {amt:g} > 50% of {raw:.4g})"
+            for t, d, amt, raw in bad_rows[:5]
+        )
+        logger.warning(
+            "Quarantined %d impossible dividend(s) (>50%% of prior raw close): %s",
+            len(bad_rows),
+            sample,
+        )
+        bad_tickers = [str(r[0]) for r in bad_rows]
+        bad_dates = [r[1] for r in bad_rows]
+        conn.execute(
+            f"DELETE FROM {stage_table} d "
+            "USING (SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS ex_date) b "
+            "WHERE d.ticker = b.ticker AND d.ex_date = b.ex_date",
+            [bad_tickers, bad_dates],
+        )
+    return bad_rows
+
+
 def _merge_fetched_generations(
     db,
     new_prices,
@@ -1586,6 +1918,7 @@ def _merge_fetched_generations(
     *,
     persist: bool,
     ohlcv_fields: dict[str, pd.DataFrame] | None = None,
+    refetch_tickers: list[str] | None = None,
 ) -> pd.DataFrame:
     """Merge one fetch per ticker into the store; return cached plus added closes.
 
@@ -1597,13 +1930,15 @@ def _merge_fetched_generations(
         if not cached_prices.empty
         else pd.DataFrame(index=pd.DatetimeIndex([]))
     )
+    tickers = list(new_prices.columns)
     served = (
-        served_generations(db.conn, list(new_prices.columns))
+        served_generations(db.conn, tickers)
         if PriceRepository(db.conn).has_generation_store()
         else {}
     )
+    dividends_by_ticker = _load_dividends_by_ticker(db.conn, tickers)
     batch = _MergeWriteBatch()
-    for ticker in new_prices.columns:
+    for ticker in tickers:
         close = new_prices[ticker].dropna().astype(float)
         if close.empty:
             continue
@@ -1645,9 +1980,12 @@ def _merge_fetched_generations(
             _generation_id(ticker, close, incoming["adjustment_factor"], PRICE_BASIS),
             incoming,
             incoming_ohlcv=incoming_ohlcv,
+            dividends=dividends_by_ticker.get(str(ticker)),
         )
         if merge.reason:
             logger.warning("%s: %s", ticker, merge.reason)
+        if merge.requires_full_refetch and refetch_tickers is not None:
+            refetch_tickers.append(str(ticker))
         batch.add(str(ticker), merge)
         if not merge.added.empty:
             output = output.reindex(
@@ -1688,9 +2026,29 @@ def merge_price_generations(
                 if PriceRepository(con).has_generation_store()
                 else {}
             )
+            if _table_exists(con, "dividends", catalog="merge_src"):
+                con.execute(
+                    "CREATE OR REPLACE TEMP TABLE _merge_div_stage AS "
+                    "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
+                    "FROM merge_src.dividends "
+                    "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0 "
+                    "  AND ticker IN (SELECT UNNEST(?)) "
+                    "GROUP BY ticker, ex_date",
+                    [tickers],
+                )
+                _quarantine_impossible_dividends(con, "_merge_div_stage")
+            else:
+                con.execute(
+                    "CREATE OR REPLACE TEMP TABLE _merge_div_stage "
+                    "(ticker VARCHAR, ex_date DATE, cash_amount DOUBLE)"
+                )
+            dividends_by_ticker = _load_dividends_by_ticker(
+                con, sorted(source), extra_table="_merge_div_stage"
+            )
             batch = _MergeWriteBatch()
             conflicts: dict[str, GenerationMerge] = {}
             unknown: dict[str, str] = {}
+            full_refetch_tickers: list[str] = []
             added_rows = 0
             for ticker, incoming in source.items():
                 valid_frame = (
@@ -1718,9 +2076,12 @@ def merge_price_generations(
                     incoming.generation,
                     incoming.frame[["close", "adjustment_factor"]],
                     incoming_ohlcv=incoming_ohlcv,
+                    dividends=dividends_by_ticker.get(str(ticker)),
                 )
                 batch.add(str(ticker), merge)
                 added_rows += len(merge.added)
+                if merge.requires_full_refetch:
+                    full_refetch_tickers.append(str(ticker))
                 if merge.action is not MergeAction.REJECTED or merge.reason is None:
                     continue
                 logger.warning("%s: %s", ticker, merge.reason)
@@ -1739,6 +2100,7 @@ def merge_price_generations(
                 },
                 "price_unknown_tickers": len(unknown),
                 "price_unknown_reasons": unknown,
+                "full_refetch_tickers": sorted(full_refetch_tickers),
                 "max_relative_divergence": max(
                     (
                         float(merge.agreement.max_close_error or 0.0)
@@ -1751,28 +2113,21 @@ def merge_price_generations(
                 batch.apply(canon, in_transaction=True)
             stats["dividend_candidates"] = int(
                 con.execute(
-                    "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
-                    "FROM merge_src.dividends "
-                    "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0) s "
-                    "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                    "SELECT COUNT(*) FROM _merge_div_stage s "
+                    "WHERE NOT EXISTS ("
                     "SELECT 1 FROM dividends d "
-                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
-                    [tickers],
+                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)"
                 ).fetchone()[0]
             )
             if not dry_run and stats["dividend_candidates"]:
                 con.execute(
                     "INSERT INTO dividends (ticker, ex_date, cash_amount) "
-                    "SELECT s.ticker, s.ex_date, s.cash_amount FROM ("
-                    "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
-                    "FROM merge_src.dividends "
-                    "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0 "
-                    "GROUP BY ticker, ex_date) s "
-                    "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
+                    "SELECT s.ticker, s.ex_date, s.cash_amount FROM _merge_div_stage s "
+                    "WHERE NOT EXISTS ("
                     "SELECT 1 FROM dividends d "
-                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
-                    [tickers],
+                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)"
                 )
+            con.execute("DROP TABLE IF EXISTS _merge_div_stage")
             con.execute("ROLLBACK" if dry_run else "COMMIT")
         except Exception:
             con.execute("ROLLBACK")
@@ -1836,25 +2191,54 @@ def unmerged_keys(temp_db: Path, canonical_db: Path, eligible: list[str]) -> int
         attach_path = str(resolve_read_path(temp_db)).replace("'", "''")
         con.execute(f"ATTACH '{attach_path}' AS verify_src (READ_ONLY)")
         try:
-            missing = con.execute(
-                "SELECT COUNT(*) FROM verify_src.price_generation_state ss "
-                "JOIN verify_src.price_generation_values sv ON sv.ticker=ss.ticker "
-                "AND sv.generation=ss.served_generation "
-                "WHERE ss.comparability=? AND ss.ticker IN (SELECT UNNEST(?)) "
-                "AND NOT EXISTS (SELECT 1 FROM price_generation_state s "
-                "JOIN price_generation_values v ON v.ticker=s.ticker "
-                "AND v.generation=s.served_generation "
-                "WHERE s.ticker=sv.ticker AND v.date=sv.date)",
-                [Comparability.COMPARABLE.value, tickers],
-            ).fetchone()[0]
-            missing += con.execute(
-                "SELECT COUNT(*) FROM (SELECT DISTINCT ticker, ex_date "
-                "FROM verify_src.dividends) s "
-                "WHERE s.ticker IN (SELECT UNNEST(?)) AND NOT EXISTS ("
-                "SELECT 1 FROM dividends d "
-                "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)",
+            missing = 0
+            if (
+                _table_exists(con, "price_generation_state", catalog="verify_src")
+                and _table_exists(con, "price_generation_values", catalog="verify_src")
+                and PriceRepository(con).has_generation_store()
+            ):
+                missing = con.execute(
+                    "SELECT COUNT(*) FROM verify_src.price_generation_state ss "
+                    "JOIN verify_src.price_generation_values sv ON sv.ticker=ss.ticker "
+                    "AND sv.generation=ss.served_generation "
+                    "WHERE ss.comparability=? AND ss.ticker IN (SELECT UNNEST(?)) "
+                    "AND NOT EXISTS (SELECT 1 FROM price_generation_state s "
+                    "JOIN price_generation_values v ON v.ticker=s.ticker "
+                    "AND v.generation=s.served_generation "
+                    "WHERE s.ticker=sv.ticker AND v.date=sv.date)",
+                    [Comparability.COMPARABLE.value, tickers],
+                ).fetchone()[0]
+            if not _table_exists(con, "dividends", catalog="verify_src"):
+                return int(missing)
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE _verify_div_stage AS "
+                "SELECT ticker, ex_date, MAX(cash_amount) AS cash_amount "
+                "FROM verify_src.dividends "
+                "WHERE cash_amount IS NOT NULL AND isfinite(cash_amount) AND cash_amount > 0 "
+                "  AND ticker IN (SELECT UNNEST(?)) "
+                "GROUP BY ticker, ex_date",
                 [tickers],
-            ).fetchone()[0]
+            )
+            try:
+                bad = _impossible_dividend_rows(
+                    con,
+                    "SELECT ticker, ex_date, cash_amount FROM _verify_div_stage",
+                )
+                if bad:
+                    con.execute(
+                        "DELETE FROM _verify_div_stage d "
+                        "USING (SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS ex_date) b "
+                        "WHERE d.ticker = b.ticker AND d.ex_date = b.ex_date",
+                        [[str(r[0]) for r in bad], [r[1] for r in bad]],
+                    )
+                missing += con.execute(
+                    "SELECT COUNT(*) FROM _verify_div_stage s "
+                    "WHERE NOT EXISTS ("
+                    "SELECT 1 FROM dividends d "
+                    "WHERE d.ticker=s.ticker AND d.ex_date=s.ex_date)"
+                ).fetchone()[0]
+            finally:
+                con.execute("DROP TABLE IF EXISTS _verify_div_stage")
             return int(missing)
         finally:
             con.execute("DETACH verify_src")
@@ -2097,48 +2481,7 @@ def upsert_dividends(db: Database, events: pd.DataFrame) -> int:
         return int(db.conn.execute("SELECT COUNT(*) FROM dividends").fetchone()[0])
     db.conn.execute("CREATE TEMP TABLE _div_stage AS SELECT * FROM clean")
     try:
-        if PriceRepository(db.conn).has_generation_store():
-            bad_rows = db.conn.execute(
-                """
-                WITH prior AS (
-                    SELECT d.ticker, d.ex_date, d.cash_amount,
-                           arg_max(v.close / v.adjustment_factor, v.date) AS prev_raw_close
-                    FROM _div_stage d
-                    JOIN price_generation_state s ON s.ticker = d.ticker
-                    JOIN price_generation_values v
-                      ON v.ticker = s.ticker AND v.generation = s.served_generation
-                    WHERE v.date < d.ex_date
-                      AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0
-                      AND v.adjustment_factor IS NOT NULL
-                      AND isfinite(v.adjustment_factor)
-                      AND v.adjustment_factor > 0
-                    GROUP BY d.ticker, d.ex_date, d.cash_amount
-                )
-                SELECT ticker, ex_date, cash_amount, prev_raw_close
-                FROM prior
-                WHERE prev_raw_close > 0 AND cash_amount > ? * prev_raw_close
-                ORDER BY ticker, ex_date
-                """,
-                [_MAX_DIVIDEND_RATIO],
-            ).fetchall()
-            if bad_rows:
-                sample = ", ".join(
-                    f"{t}({d}: {amt:g} > 50% of {raw:.4g})"
-                    for t, d, amt, raw in bad_rows[:5]
-                )
-                logger.warning(
-                    "Quarantined %d impossible dividend(s) (>50%% of prior raw close): %s",
-                    len(bad_rows),
-                    sample,
-                )
-                bad_tickers = [str(r[0]) for r in bad_rows]
-                bad_dates = [r[1] for r in bad_rows]
-                db.conn.execute(
-                    "DELETE FROM _div_stage d "
-                    "USING (SELECT UNNEST(?::VARCHAR[]) AS ticker, UNNEST(?::DATE[]) AS ex_date) b "
-                    "WHERE d.ticker = b.ticker AND d.ex_date = b.ex_date",
-                    [bad_tickers, bad_dates],
-                )
+        _quarantine_impossible_dividends(db.conn, "_div_stage")
         db.conn.execute("""
             INSERT INTO dividends (ticker, ex_date, cash_amount)
             SELECT ticker, ex_date, cash_amount FROM _div_stage
@@ -2237,7 +2580,7 @@ def certify_price_generations(
                     else {}
                 )
                 cert = certify_adjusted_price_generations(
-                    generations, dividends_by_ticker.get(ticker, empty_divs)
+                    generations, dividends_by_ticker.get(ticker, empty_divs), min_rows=2
                 )
                 old_state = states.get(
                     ticker,

@@ -56,9 +56,11 @@ from analyzer.price_source import (
     ensure_price_generation_schema,
     fetch_dividend_events,
     merge_generation,
+    merge_price_database,
     publish_price_generation_certification,
     set_generation_states,
     store_generations,
+    unmerged_keys,
     upsert_dividends,
 )
 from analyzer.settings import DataSettings, Settings
@@ -759,3 +761,405 @@ def test_fetch_dividend_events_parallelizes_multiple_providers():
 
     assert sorted(seen) == ["AAPL", "GOOG", "MSFT", "NVDA"]
     assert sorted(events["ticker"].tolist()) == ["AAPL", "GOOG", "MSFT", "NVDA"]
+
+
+# ── 7. Incremental dividend-crossing guard, 1-day demotion & dividend quarantine ──
+
+
+def test_merge_generation_rejects_incremental_slice_spanning_dividend():
+    # Served history starts 2024-01-02 through 2024-01-08.
+    served_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 8))
+    served = ServedGeneration(
+        "g-served",
+        PRICE_BASIS,
+        Comparability.COMPARABLE,
+        pd.DataFrame(
+            {"close": [100.0 + i for i in range(len(served_dates))], "adjustment_factor": 1.0},
+            index=served_dates,
+        ),
+    )
+    # Incremental slice starts AFTER served_min (2024-01-04 > 2024-01-02) and spans
+    # a dividend ex-date on 2024-01-10 (> served_max 2024-01-08).
+    inc_dates = nyse_sessions(date(2024, 1, 4), date(2024, 1, 12))
+    incoming = pd.DataFrame(
+        {"close": [102.0 + i for i in range(len(inc_dates))], "adjustment_factor": 1.0},
+        index=inc_dates,
+    )
+    divs = pd.DataFrame({"ex_date": [date(2024, 1, 10)], "cash_amount": [1.0]})
+
+    merge = merge_generation("AAPL", served, "g-inc", incoming, dividends=divs)
+
+    assert merge.action is MergeAction.REJECTED
+    assert merge.requires_full_refetch is True
+    assert merge.added.empty
+    assert "requires a full-history re-fetch" in merge.reason
+
+
+def test_merge_generation_rejects_full_history_with_unadjusted_spanned_dividend():
+    served_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 8))
+    served = ServedGeneration(
+        "g-served",
+        PRICE_BASIS,
+        Comparability.COMPARABLE,
+        pd.DataFrame(
+            {"close": [100.0] * len(served_dates), "adjustment_factor": 1.0},
+            index=served_dates,
+        ),
+    )
+    # Full history fetch where Yahoo has NOT yet retroactively adjusted Adj Close on 2024-01-10.
+    full_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 10))
+    closes = [100.0] * (len(full_dates) - 1) + [99.0]
+    incoming = pd.DataFrame(
+        {"close": closes, "adjustment_factor": [1.0] * len(full_dates)},
+        index=full_dates,
+    )
+    divs = pd.DataFrame({"ex_date": [date(2024, 1, 10)], "cash_amount": [1.0]})
+
+    merge = merge_generation("AAPL", served, "g-unadj", incoming, dividends=divs)
+
+    assert merge.action is MergeAction.REJECTED
+    assert merge.requires_full_refetch is False
+    assert merge.added.empty
+    assert "unadjusted dividend step" in merge.reason
+
+
+def test_yfinance_price_source_escalates_incremental_dividend_crossing(tmp_path):
+    base_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 8))
+    full_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 12))
+    ex_day = pd.Timestamp("2024-01-10")
+    db_path = tmp_path / "src_escalate.duckdb"
+
+    with Database(db_path) as db:
+        store_generations(
+            db,
+            [
+                (
+                    "AAPL",
+                    "g-base",
+                    pd.Series([100.0] * len(base_dates), index=base_dates),
+                    pd.Series([1.0] * len(base_dates), index=base_dates),
+                    PRICE_BASIS,
+                ),
+                (
+                    "SPY",
+                    "g-spy",
+                    pd.Series([400.0] * len(full_dates), index=full_dates),
+                    pd.Series([1.0] * len(full_dates), index=full_dates),
+                    PRICE_BASIS,
+                ),
+            ],
+        )
+        set_generation_states(
+            db,
+            [
+                ("AAPL", "g-base", Comparability.COMPARABLE, None, None),
+                ("SPY", "g-spy", Comparability.COMPARABLE, None, None),
+            ],
+        )
+        upsert_dividends(
+            db, pd.DataFrame([{"ticker": "AAPL", "ex_date": ex_day.date(), "cash_amount": 1.0}])
+        )
+
+        calls = []
+
+        def fake_download(self_, fetch_resolved, s, e):
+            calls.append((list(fetch_resolved), pd.Timestamp(s).date(), pd.Timestamp(e).date()))
+            dates = nyse_sessions(s, e)
+            raw = np.full(len(dates), 100.0)
+            factors = np.where(dates < ex_day, 0.99, 1.0)
+            adj = raw * factors
+            return pd.DataFrame(
+                {("Close", "AAPL"): raw, ("Adj Close", "AAPL"): adj},
+                index=dates,
+            )
+
+        ps = YFinancePriceSource(
+            Settings(data=DataSettings(data_dir=str(tmp_path))), read_only=False, db=db
+        )
+        with patch.object(YFinancePriceSource, "_download_yfinance", fake_download):
+            out = ps.get_prices(["AAPL"], date(2024, 1, 4), date(2024, 1, 12))
+
+        assert len(calls) == 2
+        assert calls[0] == (["AAPL"], date(2024, 1, 4), date(2024, 1, 12))
+        assert calls[1] == (["AAPL"], date(2024, 1, 2), date(2024, 1, 12))
+        assert out.index.max().date() == date(2024, 1, 12)
+        state = db.conn.execute(
+            "SELECT comparability, alternate_generation FROM price_generation_state WHERE ticker='AAPL'"
+        ).fetchone()
+        assert state == ("comparable", None)
+        max_served = db.conn.execute(
+            "SELECT MAX(v.date) FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker AND s.served_generation=v.generation "
+            "WHERE s.ticker='AAPL'"
+        ).fetchone()[0]
+        assert max_served == date(2024, 1, 12)
+
+
+def test_refresh_prices_escalates_incremental_dividend_tickers_to_full_history(tmp_path):
+    source_db = tmp_path / "source.duckdb"
+    canon_db = tmp_path / "canon.duckdb"
+    temp_db = tmp_path / "temp.duckdb"
+
+    base_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 8))
+    full_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 12))
+    ex_day = date(2024, 1, 10)
+
+    with Database(source_db) as sdb:
+        for t in ("AAPL", "MSFT", "NVDA"):
+            sdb.conn.execute(
+                "INSERT INTO transactions (ticker, disclosure_date) VALUES (?, ?)",
+                [t, date(2024, 1, 3)],
+            )
+
+    with Database(canon_db) as cdb:
+        store_generations(
+            cdb,
+            [
+                (
+                    t,
+                    f"g-{t}",
+                    pd.Series([100.0] * len(base_dates), index=base_dates),
+                    pd.Series([1.0] * len(base_dates), index=base_dates),
+                    PRICE_BASIS,
+                )
+                for t in ("AAPL", "MSFT", "NVDA", "SPY")
+            ],
+        )
+        set_generation_states(
+            cdb,
+            [
+                (t, f"g-{t}", Comparability.COMPARABLE, None, None)
+                for t in ("AAPL", "MSFT", "NVDA", "SPY")
+            ],
+        )
+        # AAPL already has a known dividend after served_max in canon; MSFT's is discovered on refresh.
+        upsert_dividends(
+            cdb, pd.DataFrame([{"ticker": "AAPL", "ex_date": ex_day, "cash_amount": 1.0}])
+        )
+
+    download_calls = []
+
+    def fake_download(self_, fetch_resolved, s, e):
+        download_calls.append((list(fetch_resolved), pd.Timestamp(s).date(), pd.Timestamp(e).date()))
+        dates = nyse_sessions(s, e)
+        cols = {}
+        for t in fetch_resolved:
+            raw = np.full(len(dates), 100.0)
+            if t in ("AAPL", "MSFT"):
+                factors = np.where(dates < pd.Timestamp(ex_day), 0.99, 1.0)
+            else:
+                factors = np.ones(len(dates))
+            cols[("Close", t)] = raw
+            cols[("Adj Close", t)] = raw * factors
+        return pd.DataFrame(cols, index=dates)
+
+    def fake_dividends(tickers, **_kwargs):
+        rows = []
+        for t in tickers:
+            if t == "MSFT":
+                rows.append({"ticker": "MSFT", "ex_date": ex_day, "cash_amount": 1.0})
+        return pd.DataFrame(rows, columns=["ticker", "ex_date", "cash_amount"])
+
+    with (
+        patch.object(YFinancePriceSource, "_download_yfinance", fake_download),
+        patch.object(refresh_prices, "fetch_dividend_events", side_effect=fake_dividends),
+    ):
+        rc = refresh_prices.main(
+            [
+                "--source-db", str(source_db),
+                "--db", str(temp_db),
+                "--start", "2024-01-04",
+                "--end", "2024-01-12",
+                "--merge-into", str(canon_db),
+            ]
+        )
+
+    assert rc == 0
+    # AAPL was pre-escalated to 2024-01-02; MSFT was post-escalated to 2024-01-02.
+    aapl_full = [c for c in download_calls if "AAPL" in c[0] and c[1] == date(2024, 1, 2)]
+    msft_full = [c for c in download_calls if "MSFT" in c[0] and c[1] == date(2024, 1, 2)]
+    nvda_full = [c for c in download_calls if "NVDA" in c[0] and c[1] == date(2024, 1, 2)]
+    assert aapl_full and msft_full
+    assert not nvda_full
+
+    with Database(canon_db, read_only=True) as cdb:
+        for t in ("AAPL", "MSFT", "NVDA", "SPY"):
+            row = cdb.conn.execute(
+                "SELECT comparability, alternate_generation FROM price_generation_state WHERE ticker=?",
+                [t],
+            ).fetchone()
+            assert row == ("comparable", None), (t, row)
+            max_d = cdb.conn.execute(
+                "SELECT MAX(v.date) FROM price_generation_values v "
+                "JOIN price_generation_state s ON s.ticker=v.ticker AND s.served_generation=v.generation "
+                "WHERE s.ticker=?",
+                [t],
+            ).fetchone()[0]
+            assert max_d == date(2024, 1, 12)
+    assert unmerged_keys(temp_db, canon_db, ["AAPL", "MSFT", "NVDA", "SPY"]) == 0
+
+
+def test_certify_price_generations_demotes_single_day_served_and_promotes_valid_alt(tmp_path):
+    days = pd.date_range("2024-01-02", periods=3, freq="B")
+    with Database(tmp_path / "single_day.duckdb") as db:
+        store_generations(
+            db,
+            [
+                ("ONEDAY", "g-1d", pd.Series([20.0], index=days[:1]), pd.Series(1.0, index=days[:1]), PRICE_BASIS),
+                ("HEAL1D", "g-1d", pd.Series([30.0], index=days[:1]), pd.Series(1.0, index=days[:1]), PRICE_BASIS),
+                ("HEAL1D", "g-full", pd.Series([30.0, 31.0, 32.0], index=days), pd.Series(1.0, index=days), PRICE_BASIS),
+            ],
+        )
+        set_generation_states(
+            db,
+            [
+                ("ONEDAY", "g-1d", Comparability.COMPARABLE, None, None),
+                ("HEAL1D", "g-1d", Comparability.COMPARABLE, "g-full", None),
+            ],
+        )
+        counts = certify_price_generations(db)
+        assert counts["demoted"] == 1
+        assert counts["certified"] == 1
+        oneday_state = db.conn.execute(
+            "SELECT served_generation, comparability FROM price_generation_state WHERE ticker='ONEDAY'"
+        ).fetchone()
+        heal_state = db.conn.execute(
+            "SELECT served_generation, comparability FROM price_generation_state WHERE ticker='HEAL1D'"
+        ).fetchone()
+        assert oneday_state == ("g-1d", "unknown")
+        assert heal_state == ("g-full", "comparable")
+        warnings = {c.name: c for c in data_health_warnings(db.conn)}
+        assert "0 comparable" in warnings["prices.single_day_served"].detail
+
+
+def test_impossible_dividends_quarantined_from_any_generation_values_and_merge(tmp_path):
+    days = pd.date_range("2024-01-02", periods=4, freq="B")
+    with Database(tmp_path / "any_gen.duckdb") as db:
+        # Store AEXAY in price_generation_values WITHOUT a price_generation_state row.
+        store_generations(
+            db,
+            [
+                (
+                    "AEXAY",
+                    "g-hist",
+                    pd.Series([10.0, 10.0, 10.0, 10.0], index=days),
+                    pd.Series([1.0, 1.0, 1.0, 1.0], index=days),
+                    PRICE_BASIS,
+                )
+            ],
+        )
+        events = pd.DataFrame(
+            [
+                {"ticker": "AEXAY", "ex_date": days[1].date(), "cash_amount": 6.0},
+                {"ticker": "AEXAY", "ex_date": days[2].date(), "cash_amount": 7.5},
+                {"ticker": "AEXAY", "ex_date": days[3].date(), "cash_amount": 9.0},
+                {"ticker": "AEXAY", "ex_date": days[1].date() + timedelta(days=5), "cash_amount": 0.25},
+            ]
+        )
+        count = upsert_dividends(db, events)
+        assert count == 1
+        kept = db.conn.execute("SELECT ex_date, cash_amount FROM dividends").fetchall()
+        assert kept == [(days[1].date() + timedelta(days=5), 0.25)]
+
+    # Verify merge_price_generations also quarantines impossible dividends when temp_db lacked prior prices.
+    canon_db = tmp_path / "canon_div.duckdb"
+    temp_db = tmp_path / "temp_div.duckdb"
+    with Database(canon_db) as cdb:
+        store_generations(
+            cdb,
+            [("AEXAY", "g1", pd.Series([10.0, 10.0], index=days[:2]), pd.Series([1.0, 1.0], index=days[:2]), PRICE_BASIS)],
+        )
+        set_generation_states(cdb, [("AEXAY", "g1", Comparability.COMPARABLE, None, None)])
+    with Database(temp_db) as tdb:
+        # Temp DB has no prices for AEXAY before days[1], so upsert_dividends on temp_db passes.
+        upsert_dividends(
+            tdb, pd.DataFrame([{"ticker": "AEXAY", "ex_date": days[1].date(), "cash_amount": 8.0}])
+        )
+    stats = merge_price_database(temp_db, canon_db, ["AEXAY"])
+    assert stats["dividends_added"] == 0
+    assert unmerged_keys(temp_db, canon_db, ["AEXAY"]) == 0
+    with Database(canon_db, read_only=True) as cdb:
+        assert cdb.conn.execute("SELECT COUNT(*) FROM dividends").fetchone()[0] == 0
+
+
+def test_refresh_main_post_merge_fallback_escalates_full_refetch_tickers(tmp_path):
+    source_db = tmp_path / "source.duckdb"
+    canon_db = tmp_path / "canon.duckdb"
+    temp_db = tmp_path / "temp.duckdb"
+    base_dates = nyse_sessions(date(2024, 1, 2), date(2024, 1, 8))
+    ex_day = date(2024, 1, 10)
+
+    with Database(source_db) as sdb:
+        sdb.conn.execute(
+            "INSERT INTO transactions (ticker, disclosure_date) VALUES ('AAPL', ?)",
+            [date(2024, 1, 3)],
+        )
+    with Database(canon_db) as cdb:
+        store_generations(
+            cdb,
+            [
+                (
+                    t,
+                    f"g-{t}",
+                    pd.Series([100.0] * len(base_dates), index=base_dates),
+                    pd.Series([1.0] * len(base_dates), index=base_dates),
+                    PRICE_BASIS,
+                )
+                for t in ("AAPL", "SPY")
+            ],
+        )
+        set_generation_states(
+            cdb,
+            [(t, f"g-{t}", Comparability.COMPARABLE, None, None) for t in ("AAPL", "SPY")],
+        )
+        upsert_dividends(
+            cdb, pd.DataFrame([{"ticker": "AAPL", "ex_date": ex_day, "cash_amount": 1.0}])
+        )
+
+    calls = []
+
+    def fake_download(self_, fetch_resolved, s, e):
+        calls.append((list(fetch_resolved), pd.Timestamp(s).date(), pd.Timestamp(e).date()))
+        dates = nyse_sessions(s, e)
+        cols = {}
+        for t in fetch_resolved:
+            raw = np.full(len(dates), 100.0)
+            factors = np.where(dates < pd.Timestamp(ex_day), 0.99, 1.0) if t == "AAPL" else np.ones(len(dates))
+            cols[("Close", t)] = raw
+            cols[("Adj Close", t)] = raw * factors
+        return pd.DataFrame(cols, index=dates)
+
+    original_ctx = refresh_prices._load_ref_price_context
+    ctx_calls = [0]
+
+    def first_skip_ctx(*args, **kwargs):
+        ctx_calls[0] += 1
+        if ctx_calls[0] == 1:
+            return {}, set()
+        return original_ctx(*args, **kwargs)
+
+    with (
+        patch.object(YFinancePriceSource, "_download_yfinance", fake_download),
+        patch.object(refresh_prices, "_load_ref_price_context", side_effect=first_skip_ctx),
+    ):
+        rc = refresh_prices.main(
+            [
+                "--source-db", str(source_db),
+                "--db", str(temp_db),
+                "--start", "2024-01-04",
+                "--end", "2024-01-12",
+                "--skip-dividends",
+                "--merge-into", str(canon_db),
+            ]
+        )
+
+    assert rc == 0
+    assert any("AAPL" in c[0] and c[1] == date(2024, 1, 2) for c in calls)
+    with Database(canon_db, read_only=True) as cdb:
+        max_d = cdb.conn.execute(
+            "SELECT MAX(v.date) FROM price_generation_values v "
+            "JOIN price_generation_state s ON s.ticker=v.ticker AND s.served_generation=v.generation "
+            "WHERE s.ticker='AAPL'"
+        ).fetchone()[0]
+        assert max_d == date(2024, 1, 12)
+    assert unmerged_keys(temp_db, canon_db, ["AAPL", "SPY"]) == 0

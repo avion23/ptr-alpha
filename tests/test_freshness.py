@@ -56,6 +56,15 @@ class PriceFreshnessTest(TestCase):
         finally:
             con.close()
 
+    def test_same_day_prices_on_trading_day_fail_as_incomplete_session(self):
+        # 2026-12-17 is a Thursday trading day; expected is 2026-12-16 so same-day
+        # bars (which may lack retroactive ex-dividend Adj Close updates) fail.
+        con = _conn_with_prices(date(2026, 12, 17))
+        try:
+            self.assertFalse(price_freshness(con, date(2026, 12, 17)).ok)
+        finally:
+            con.close()
+
     def test_good_friday_does_not_consume_session_allowance(self):
         con = _conn_with_prices(date(2024, 3, 28))
         try:

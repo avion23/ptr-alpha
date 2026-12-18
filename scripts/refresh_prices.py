@@ -35,7 +35,7 @@ import argparse
 import json
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -199,6 +199,186 @@ def _shifted_or_new_dividend_tickers(
     return selected
 
 
+def _load_ref_price_context(
+    ref_db: Path | None, tickers: list[str], start: date, end: date
+) -> tuple[dict[str, tuple[date, date]], set[str]]:
+    """Return ``(served_bounds, spanned_dividend_tickers)`` from ``ref_db``.
+
+    ``served_bounds`` maps each ticker with a stored served generation to
+    ``(served_min, served_max)``. ``spanned_dividend_tickers`` lists tickers whose
+    ``served_min < start`` and whose ``ref_db.dividends`` already has an
+    ``ex_date`` in ``(served_max, end]``.
+    """
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not clean or ref_db is None or not ref_db.exists():
+        return {}, set()
+    ref_path = resolve_read_path(ref_db)
+    if not ref_path.exists():
+        return {}, set()
+    ref = Database(ref_path, read_only=True)
+    try:
+        if not PriceRepository(ref.conn).has_generation_store():
+            return {}, set()
+        rows = ref.conn.execute(
+            """
+            SELECT s.ticker, MIN(v.date), MAX(v.date)
+            FROM price_generation_state s
+            JOIN price_generation_values v
+              ON v.ticker = s.ticker AND v.generation = s.served_generation
+            WHERE s.ticker IN (SELECT UNNEST(?))
+              AND TRY_CAST(v.close AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.close AS DOUBLE))
+              AND TRY_CAST(v.close AS DOUBLE) > 0
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.adjustment_factor AS DOUBLE))
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) > 0
+            GROUP BY s.ticker
+            """,
+            [clean],
+        ).fetchall()
+        served_bounds = {
+            str(t): (pd.Timestamp(min_d).date(), pd.Timestamp(max_d).date())
+            for t, min_d, max_d in rows
+            if min_d is not None and max_d is not None
+        }
+        incremental_tickers = [
+            t for t, (smin, _) in served_bounds.items() if smin < start
+        ]
+        if not incremental_tickers:
+            return served_bounds, set()
+        has_dividends = bool(
+            ref.conn.execute(
+                "SELECT COUNT(*) FROM duckdb_tables() "
+                "WHERE database_name = current_database() AND table_name = 'dividends'"
+            ).fetchone()[0]
+        )
+        if not has_dividends:
+            return served_bounds, set()
+        div_rows = ref.conn.execute(
+            "SELECT ticker, MAX(ex_date) FROM dividends "
+            "WHERE ticker IN (SELECT UNNEST(?)) AND ex_date <= ? "
+            "GROUP BY ticker",
+            [incremental_tickers, end],
+        ).fetchall()
+        spanned = {
+            str(t)
+            for t, max_ex in div_rows
+            if max_ex is not None
+            and pd.Timestamp(max_ex).date() > served_bounds[str(t)][1]
+        }
+        return served_bounds, spanned
+    finally:
+        ref.close()
+
+
+def _reset_tickers_in_temp_db(db: Database, tickers: list[str]) -> None:
+    """Remove partial generations for ``tickers`` in ``db`` before full re-fetch."""
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not clean or not PriceRepository(db.conn).has_generation_store():
+        return
+    for table in ("price_generation_state", "price_generations", "price_generation_values"):
+        db.conn.execute(
+            f"DELETE FROM {table} WHERE ticker IN (SELECT UNNEST(?))",
+            [clean],
+        )
+
+
+def _fetch_tickers_into_temp_db(
+    price_source: YFinancePriceSource,
+    repository: PriceRepository,
+    db: Database,
+    tickers: list[str],
+    fetch_start: date,
+    end: date,
+    *,
+    batch_size: int,
+    max_staleness_days: int,
+    fetch_errors: dict[str, str],
+) -> str | None:
+    """Chunk-download ``tickers`` over ``[fetch_start, end]`` and retry <2/stale individually."""
+    if not tickers:
+        return None
+    batch_error = None
+    step = max(1, int(batch_size))
+    for offset in range(0, len(tickers), step):
+        chunk = tickers[offset : offset + step]
+        try:
+            price_source.get_prices(chunk, fetch_start, end)
+        except DataSourceError as exc:
+            batch_error = str(exc)
+
+    row_counts: dict[str, int] = {}
+    last_dates: dict[str, date] = {}
+    if repository.has_generation_store():
+        stats_rows = db.conn.execute(
+            "SELECT s.ticker, COUNT(v.date), MAX(v.date) "
+            "FROM price_generation_state s "
+            "JOIN price_generation_values v "
+            "  ON v.ticker = s.ticker AND v.generation = s.served_generation "
+            "WHERE s.ticker IN (SELECT UNNEST(?)) "
+            "  AND v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
+            "  AND v.date BETWEEN ? AND ? "
+            "GROUP BY s.ticker",
+            [tickers, fetch_start, end],
+        ).fetchall()
+        for t, cnt, max_d in stats_rows:
+            row_counts[str(t)] = int(cnt)
+            if max_d is not None:
+                last_dates[str(t)] = pd.Timestamp(max_d).date()
+
+    retry_tickers = sorted(
+        ticker
+        for ticker in tickers
+        if row_counts.get(ticker, 0) < 2
+        or (
+            ticker in last_dates
+            and (end - last_dates[ticker]).days > max_staleness_days
+        )
+    )
+    for ticker in retry_tickers:
+        try:
+            price_source.get_prices([ticker], fetch_start, end)
+        except DataSourceError as exc:
+            fetch_errors[ticker] = str(exc)
+    return batch_error
+
+
+def _fetch_grouped_full_history(
+    price_source: YFinancePriceSource,
+    repository: PriceRepository,
+    db: Database,
+    tickers: list[str],
+    served_bounds: dict[str, tuple[date, date]],
+    fallback_start: date,
+    end: date,
+    *,
+    batch_size: int,
+    max_staleness_days: int,
+    fetch_errors: dict[str, str],
+) -> str | None:
+    """Fetch ``tickers`` grouped by their ``served_min`` in ``served_bounds``."""
+    by_start: dict[date, list[str]] = {}
+    for ticker in sorted(set(tickers)):
+        full_start = served_bounds[ticker][0] if ticker in served_bounds else fallback_start
+        by_start.setdefault(full_start, []).append(ticker)
+    batch_error = None
+    for full_start, group in sorted(by_start.items()):
+        err = _fetch_tickers_into_temp_db(
+            price_source,
+            repository,
+            db,
+            group,
+            full_start,
+            end,
+            batch_size=batch_size,
+            max_staleness_days=max_staleness_days,
+            fetch_errors=fetch_errors,
+        )
+        if err:
+            batch_error = err
+    return batch_error
+
+
 @dataclass(frozen=True, slots=True)
 class RefreshReport:
     generation: str
@@ -220,6 +400,7 @@ class RefreshReport:
     temp_db: str
     dividend_events: int = 0
     dividend_tickers_checked: int = 0
+    escalated_full_refetch_tickers: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -241,6 +422,7 @@ class RefreshReport:
             "temp_db": self.temp_db,
             "dividend_events": self.dividend_events,
             "dividend_tickers_checked": self.dividend_tickers_checked,
+            "escalated_full_refetch_tickers": self.escalated_full_refetch_tickers,
         }
 
 
@@ -385,6 +567,10 @@ def refresh_prices(
         temp_db.unlink(missing_ok=True)
         Path(str(temp_db) + ".wal").unlink(missing_ok=True)
 
+    ref_db = merge_into if merge_into is not None else source_db
+    served_bounds, pre_escalated = _load_ref_price_context(ref_db, eligible, start, end)
+    escalated_tickers: set[str] = set(pre_escalated)
+
     settings = Settings(data=DataSettings(data_dir=str(temp_db.parent)))
     db = Database(temp_db, read_only=False)
     try:
@@ -396,55 +582,52 @@ def refresh_prices(
 
         # Chunk downloads into bounded batches to avoid massive multi-thousand
         # ticker batch failures, then retry tickers with <2 rows or truncated
-        # stale end dates individually.
+        # stale end dates individually. Any ticker whose served history starts
+        # before ``start`` and spans a known dividend ex-date is escalated to a
+        # full-history fetch directly.
         fetch_errors: dict[str, str] = {}
-        batch_error = None
-        step = max(1, int(batch_size))
-        for offset in range(0, len(eligible), step):
-            chunk = eligible[offset : offset + step]
-            try:
-                price_source.get_prices(chunk, start, end)
-            except DataSourceError as exc:
-                batch_error = str(exc)
-
-        row_counts: dict[str, int] = {}
-        last_dates: dict[str, date] = {}
-        if repository.has_generation_store():
-            stats_rows = db.conn.execute(
-                "SELECT s.ticker, COUNT(v.date), MAX(v.date) "
-                "FROM price_generation_state s "
-                "JOIN price_generation_values v "
-                "  ON v.ticker = s.ticker AND v.generation = s.served_generation "
-                "WHERE v.close IS NOT NULL AND isfinite(v.close) AND v.close > 0 "
-                "  AND v.date BETWEEN ? AND ? "
-                "GROUP BY s.ticker",
-                [start, end],
-            ).fetchall()
-            for t, cnt, max_d in stats_rows:
-                row_counts[str(t)] = int(cnt)
-                if max_d is not None:
-                    last_dates[str(t)] = pd.Timestamp(max_d).date()
-
-        retry_tickers = sorted(
-            ticker
-            for ticker in eligible
-            if row_counts.get(ticker, 0) < 2
-            or (
-                ticker in last_dates
-                and (end - last_dates[ticker]).days > max_staleness_days
-            )
+        regular_tickers = [t for t in eligible if t not in escalated_tickers]
+        batch_error = _fetch_tickers_into_temp_db(
+            price_source,
+            repository,
+            db,
+            regular_tickers,
+            start,
+            end,
+            batch_size=batch_size,
+            max_staleness_days=max_staleness_days,
+            fetch_errors=fetch_errors,
         )
-        for ticker in retry_tickers:
-            try:
-                price_source.get_prices([ticker], start, end)
-            except DataSourceError as exc:
-                fetch_errors[ticker] = str(exc)
-        matrix = stored()
+        if escalated_tickers:
+            logger.info(
+                "Escalating %d ticker(s) with spanned dividends to full-history fetch",
+                len(escalated_tickers),
+            )
+            esc_err = _fetch_grouped_full_history(
+                price_source,
+                repository,
+                db,
+                sorted(escalated_tickers),
+                served_bounds,
+                DEFAULT_PRICE_START,
+                end,
+                batch_size=batch_size,
+                max_staleness_days=max_staleness_days,
+                fetch_errors=fetch_errors,
+            )
+            if esc_err and not batch_error:
+                batch_error = esc_err
+
         dividend_events = 0
         dividend_tickers: list[str] = []
         if not skip_dividends:
-            candidates = _recent_active_tickers(source_db, start, end)
-            ref_db = merge_into if merge_into is not None else source_db
+            incremental_candidates = [
+                t for t, (smin, _) in served_bounds.items() if smin < start
+            ]
+            candidates = sorted(
+                set(_recent_active_tickers(source_db, start, end))
+                | set(incremental_candidates)
+            )
             dividend_tickers = _shifted_or_new_dividend_tickers(
                 db.conn, ref_db, candidates
             )
@@ -462,6 +645,48 @@ def refresh_prices(
                     len(dividend_tickers),
                     len(candidates),
                 )
+                # Escalate any incremental ticker whose newly fetched dividend
+                # ex-date falls after its canonical served_max.
+                pending_incremental = [
+                    t
+                    for t in incremental_candidates
+                    if t not in escalated_tickers
+                ]
+                if pending_incremental:
+                    div_rows = db.conn.execute(
+                        "SELECT ticker, MAX(ex_date) FROM dividends "
+                        "WHERE ticker IN (SELECT UNNEST(?)) AND ex_date <= ? "
+                        "GROUP BY ticker",
+                        [pending_incremental, end],
+                    ).fetchall()
+                    post_escalated = sorted(
+                        str(t)
+                        for t, max_ex in div_rows
+                        if max_ex is not None
+                        and pd.Timestamp(max_ex).date() > served_bounds[str(t)][1]
+                    )
+                    if post_escalated:
+                        logger.info(
+                            "Escalating %d ticker(s) to full-history fetch after dividend refresh",
+                            len(post_escalated),
+                        )
+                        _reset_tickers_in_temp_db(db, post_escalated)
+                        esc_err = _fetch_grouped_full_history(
+                            price_source,
+                            repository,
+                            db,
+                            post_escalated,
+                            served_bounds,
+                            DEFAULT_PRICE_START,
+                            end,
+                            batch_size=batch_size,
+                            max_staleness_days=max_staleness_days,
+                            fetch_errors=fetch_errors,
+                        )
+                        if esc_err and not batch_error:
+                            batch_error = esc_err
+                        escalated_tickers.update(post_escalated)
+        matrix = stored()
     finally:
         db.close()
 
@@ -496,6 +721,7 @@ def refresh_prices(
         temp_db=str(temp_db),
         dividend_events=dividend_events,
         dividend_tickers_checked=len(dividend_tickers),
+        escalated_full_refetch_tickers=sorted(escalated_tickers),
     )
 
 
@@ -570,6 +796,52 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.merge_dry_run,
                 wait_seconds=60.0,
             )
+            if not args.merge_dry_run and merge_stats.get("full_refetch_tickers"):
+                escalated = sorted(set(merge_stats["full_refetch_tickers"]))
+                window_end = date.fromisoformat(report.window_end)
+                esc_bounds, _ = _load_ref_price_context(
+                    args.merge_into, escalated, args.start, window_end
+                )
+                settings = Settings(data=DataSettings(data_dir=str(args.db.parent)))
+                esc_db = Database(args.db, read_only=False)
+                try:
+                    _reset_tickers_in_temp_db(esc_db, escalated)
+                    _fetch_grouped_full_history(
+                        YFinancePriceSource(settings, read_only=False, db=esc_db),
+                        PriceRepository(esc_db.conn),
+                        esc_db,
+                        escalated,
+                        esc_bounds,
+                        DEFAULT_PRICE_START,
+                        window_end,
+                        batch_size=DEFAULT_DOWNLOAD_BATCH_SIZE,
+                        max_staleness_days=args.max_staleness_days,
+                        fetch_errors={},
+                    )
+                finally:
+                    esc_db.close()
+                esc_merge = merge_price_database(
+                    args.db,
+                    args.merge_into,
+                    sorted(set(escalated) | {BENCHMARK_TICKER}),
+                    dry_run=False,
+                    wait_seconds=60.0,
+                )
+                for key in ("price_candidates", "prices_added", "dividend_candidates", "dividends_added"):
+                    merge_stats[key] = int(merge_stats.get(key, 0)) + int(esc_merge.get(key, 0))
+                conflict_reasons = dict(merge_stats.get("price_conflict_reasons", {}))
+                for t in escalated:
+                    conflict_reasons.pop(t, None)
+                conflict_reasons.update(esc_merge.get("price_conflict_reasons", {}))
+                merge_stats["price_conflict_reasons"] = conflict_reasons
+                merge_stats["price_conflict_tickers"] = len(conflict_reasons)
+                if not conflict_reasons:
+                    merge_stats["price_conflict_rows"] = 0
+                    merge_stats["max_relative_divergence"] = 0.0
+                merge_stats["full_refetch_tickers"] = esc_merge.get("full_refetch_tickers", [])
+                report.escalated_full_refetch_tickers[:] = sorted(
+                    set(report.escalated_full_refetch_tickers) | set(escalated)
+                )
             if not args.merge_dry_run:
                 canon = Database(args.merge_into, read_only=False, wait_seconds=60.0)
                 try:

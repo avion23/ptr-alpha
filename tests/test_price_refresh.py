@@ -155,6 +155,58 @@ class EndDateTests(unittest.TestCase):
         explicit = date(2026, 8, 7)
         self.assertEqual(snapshot_prices._snapshot_end_date(explicit), explicit)
 
+    def test_refresh_main_defaults_end_to_latest_completed_session_and_honors_override(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            source_db = tmp / "source.duckdb"
+            with Database(source_db) as sdb:
+                sdb.conn.execute("INSERT INTO transactions (ticker) VALUES ('AAPL')")
+
+            seen_ends = []
+
+            def fake_refresh(source, db_path, *, start, end, **kwargs):
+                seen_ends.append(end)
+                return refresh_prices.RefreshReport(
+                    generation="",
+                    created_at="2026-12-17T00:00:00",
+                    window_start=str(start),
+                    window_end=str(end),
+                    max_staleness_days=30,
+                    requested_assets=1,
+                    eligible_assets=["AAPL", "SPY"],
+                    excluded_assets={},
+                    resolved_tickers=2,
+                    unavailable_tickers=[],
+                    unavailable_reasons={},
+                    price_rows=2,
+                    first_date=str(start),
+                    last_date=str(end),
+                    stale_tickers=[],
+                    source_db=str(source),
+                    temp_db=str(db_path),
+                )
+
+            fake_date = SimpleNamespace(
+                today=lambda: date(2026, 12, 17),
+                fromisoformat=date.fromisoformat,
+            )
+            with patch.object(refresh_prices, "date", fake_date), patch.object(
+                refresh_prices, "refresh_prices", side_effect=fake_refresh
+            ):
+                rc_default = refresh_prices.main(
+                    ["--source-db", str(source_db), "--db", str(tmp / "t1.duckdb")]
+                )
+                rc_override = refresh_prices.main(
+                    [
+                        "--source-db", str(source_db),
+                        "--db", str(tmp / "t2.duckdb"),
+                        "--end", "2026-12-15",
+                    ]
+                )
+            self.assertEqual(rc_default, 0)
+            self.assertEqual(rc_override, 0)
+            self.assertEqual(seen_ends, [date(2026, 12, 16), date(2026, 12, 15)])
+
 
 class RefreshPipelineTests(unittest.TestCase):
     def setUp(self):

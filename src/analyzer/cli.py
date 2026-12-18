@@ -410,15 +410,16 @@ def pipeline(
     ),
     status: bool = typer.Option(False, "--status", help="Read published work/status without starting workers"),
     local_workers: int = typer.Option(3, min=0),
-    gemini_workers: int = typer.Option(0, min=0, help="Billable slots of the older Gemini lane; zero disables it. The vision lane in use is --glm-workers"),
-    glm_workers: int = typer.Option(0, min=0, help="Billable Z.AI vision lane slots (glm-5.3-flash, named glm in code); zero disables it"),
+    gemini_workers: int = typer.Option(0, min=0, help="Gemini vision lane slots (default gemini-4-hydrogen via GEMINI_AI_ULTRA_API_KEY or GEMINI_API_KEY); zero disables it"),
+    glm_workers: int = typer.Option(0, min=0, help="Z.AI vision lane slots (glm in code, via VISION_B_API_KEY); zero disables it"),
     refresh_recipe: bool = typer.Option(False, "--refresh-recipe", help="After unresolved work, include resolved scope under the current recipe"),
     replay_stored: bool = typer.Option(False, "--replay-stored", help="Re-ingest stored API/manual results of documents without canonical rows; no workers, no dispatch, one snapshot"),
 ):
     """Run the durable document coordinator, or inspect its published status.
 
-    Scanned filings are read by the Z.AI vision lane (--glm-workers). With
-    --status and --year, every count covers the named years.
+    Scanned filings are read by the Gemini (--gemini-workers) or Z.AI
+    (--glm-workers) vision lane. With --status and --year, every count covers
+    the named years.
     """
     import json
     from analyzer.ocr.coordinator import pipeline_status, run_pipeline

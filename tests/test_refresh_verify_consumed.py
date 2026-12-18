@@ -2,7 +2,9 @@
 verifiably contains what was refreshed (the 2026-10-18 gap was a merge step
 that silently did not exist)."""
 
+import io
 import tempfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import TestCase
 
@@ -14,6 +16,7 @@ from analyzer.price_source import (
     merge_price_database,
     unmerged_keys,
 )
+from scripts.refresh_prices import _verify_consumed_keys
 
 from .conftest import put_prices
 
@@ -27,6 +30,30 @@ def _make_temp(path: Path) -> None:
 
 
 class VerifyConsumptionTest(TestCase):
+    def test_recorded_unknown_rejection_warns_without_failure(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = _verify_consumed_keys(
+                self.temp_db,
+                self.canonical_db,
+                ["AAPL"],
+                {"price_conflict_reasons": {}, "price_unknown_reasons": {"AAPL": "insufficient overlap"}},
+            )
+        self.assertEqual(0, result)
+        self.assertIn("rejected unknown tickers (1): AAPL", stderr.getvalue())
+
+    def test_unexplained_missing_keys_still_fail(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = _verify_consumed_keys(
+                self.temp_db,
+                self.canonical_db,
+                ["AAPL"],
+                {"price_conflict_reasons": {}, "price_unknown_reasons": {}},
+            )
+        self.assertEqual(1, result)
+        self.assertIn("without a recorded merge rejection", stderr.getvalue())
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="verify-consumed-"))
         self.temp_db = self.tmp / "prices.duckdb"

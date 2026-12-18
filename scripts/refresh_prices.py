@@ -740,6 +740,48 @@ def refresh_prices(
     )
 
 
+def _verify_consumed_keys(
+    temp_db: Path,
+    canonical_db: Path,
+    eligible: list[str],
+    merge_stats: dict,
+) -> int:
+    """Fail on unexplained missing keys; recorded rejects are a warning."""
+    missing = unmerged_keys(temp_db, canonical_db, eligible)
+    if not missing:
+        print(f"verified: 0 missing keys in {canonical_db}")
+        return 0
+
+    conflict_tickers = sorted(merge_stats.get("price_conflict_reasons", {}))
+    unknown_tickers = sorted(merge_stats.get("price_unknown_reasons", {}))
+    rejected_tickers = set(conflict_tickers) | set(unknown_tickers)
+    unexplained_tickers = [ticker for ticker in eligible if ticker not in rejected_tickers]
+    unexpected_missing = unmerged_keys(temp_db, canonical_db, unexplained_tickers)
+    if unexpected_missing:
+        print(
+            f"consumption verification FAILED: {unexpected_missing} refreshed "
+            f"keys are absent from served generations in {canonical_db} "
+            "without a recorded merge rejection",
+            file=sys.stderr,
+        )
+        return 1
+
+    conflict_sample = ", ".join(conflict_tickers[:20]) + (
+        "..." if len(conflict_tickers) > 20 else ""
+    )
+    unknown_sample = ", ".join(unknown_tickers[:20]) + (
+        "..." if len(unknown_tickers) > 20 else ""
+    )
+    print(
+        f"WARNING: {missing} refreshed keys not served in {canonical_db}; "
+        f"rejected conflict tickers ({len(conflict_tickers)}): "
+        f"{conflict_sample or 'none'}; rejected unknown tickers "
+        f"({len(unknown_tickers)}): {unknown_sample or 'none'}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Refresh eligible asset prices into a throwaway temp database"
@@ -845,11 +887,16 @@ def main(argv: list[str] | None = None) -> int:
                 for key in ("price_candidates", "prices_added", "dividend_candidates", "dividends_added"):
                     merge_stats[key] = int(merge_stats.get(key, 0)) + int(esc_merge.get(key, 0))
                 conflict_reasons = dict(merge_stats.get("price_conflict_reasons", {}))
+                unknown_reasons = dict(merge_stats.get("price_unknown_reasons", {}))
                 for t in escalated:
                     conflict_reasons.pop(t, None)
+                    unknown_reasons.pop(t, None)
                 conflict_reasons.update(esc_merge.get("price_conflict_reasons", {}))
+                unknown_reasons.update(esc_merge.get("price_unknown_reasons", {}))
                 merge_stats["price_conflict_reasons"] = conflict_reasons
                 merge_stats["price_conflict_tickers"] = len(conflict_reasons)
+                merge_stats["price_unknown_reasons"] = unknown_reasons
+                merge_stats["price_unknown_tickers"] = len(unknown_reasons)
                 if not conflict_reasons:
                     merge_stats["price_conflict_rows"] = 0
                     merge_stats["max_relative_divergence"] = 0.0
@@ -866,38 +913,11 @@ def main(argv: list[str] | None = None) -> int:
                     canon.publish_snapshot()
                 finally:
                     canon.close()
-                missing = unmerged_keys(
-                    args.db, args.merge_into, report.eligible_assets
+                verification_rc = _verify_consumed_keys(
+                    args.db, args.merge_into, report.eligible_assets, merge_stats
                 )
-                conflict_tickers = sorted(
-                    merge_stats.get("price_conflict_reasons", {})
-                )
-                if missing:
-                    non_conflict = [
-                        ticker
-                        for ticker in report.eligible_assets
-                        if ticker not in conflict_tickers
-                    ]
-                    unexpected_missing = (
-                        unmerged_keys(args.db, args.merge_into, non_conflict)
-                        if conflict_tickers
-                        else missing
-                    )
-                    if unexpected_missing:
-                        print(
-                            f"consumption verification FAILED: {unexpected_missing} refreshed "
-                            f"keys are absent from served generations in {args.merge_into}",
-                            file=sys.stderr,
-                        )
-                        return 1
-                    sample = ", ".join(conflict_tickers[:20]) + (
-                        "..." if len(conflict_tickers) > 20 else ""
-                    )
-                    print(
-                        f"WARNING: {missing} refreshed keys not served in {args.merge_into} "
-                        f"due to {len(conflict_tickers)} rejected alternate ticker(s): {sample}",
-                        file=sys.stderr,
-                    )
+                if verification_rc:
+                    return verification_rc
                 else:
                     print(f"verified: 0 missing keys in {args.merge_into}")
     except (ValueError, FileNotFoundError, FileExistsError) as exc:

@@ -1136,6 +1136,45 @@ def publish_price_generation_certification(
     alternate = None
     if certification.get("certified"):
         generation = served if keep_served else certification["generation_id"]
+        if keep_served:
+            # Keep the newest valid fetch whose history extends beyond the
+            # served generation.  Certification can select a newer fetch (or
+            # report it as disagreeing with another fetch); dropping this
+            # pointer here makes pruning erase the evidence needed to detect a
+            # frozen served ticker.
+            candidates = set(certification.get("disagreeing_generations") or ())
+            selected_gen = certification.get("generation_id")
+            if selected_gen:
+                candidates.add(selected_gen)
+            previous_alternate = old_state.get("alternate_generation")
+            if previous_alternate and previous_alternate not in invalid_gens:
+                candidates.add(previous_alternate)
+            candidates.discard(served)
+            candidates.difference_update(invalid_gens)
+            if candidates:
+                rows = db.conn.execute(
+                    "SELECT generation, MAX(date) FROM price_generation_values "
+                    "WHERE ticker = ? AND basis = ? "
+                    "AND generation IN (SELECT UNNEST(?)) "
+                    "GROUP BY generation",
+                    [ticker, PRICE_BASIS, sorted(candidates)],
+                ).fetchall()
+                max_dates = {str(gen): max_date for gen, max_date in rows}
+                served_row = db.conn.execute(
+                    "SELECT MAX(date) FROM price_generation_values "
+                    "WHERE ticker = ? AND generation = ? AND basis = ?",
+                    [ticker, served, PRICE_BASIS],
+                ).fetchone()
+                served_max = served_row[0] if served_row else None
+                fresher = [
+                    (max_date, candidate)
+                    for candidate, max_date in max_dates.items()
+                    if max_date is not None
+                    and served_max is not None
+                    and max_date > served_max
+                ]
+                if fresher:
+                    alternate = max(fresher)[1]
         status = Comparability.COMPARABLE
         reason = certification["reason"]
         if was_comparable and not keep_served and served and served != generation:

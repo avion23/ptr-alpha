@@ -1837,51 +1837,103 @@ def _impossible_dividend_rows(conn, source_sql: str) -> list[tuple]:
 
     Prefers ``served_generation`` when it holds a valid session before
     ``ex_date`` and falls back to any generation in ``price_generation_values``.
+    Uses DuckDB ``ASOF LEFT JOIN`` for O((D + P) log P) execution instead of a
+    quadratic range join.
     """
     if not _table_exists(conn, "price_generation_values"):
         return []
     has_state = _table_exists(conn, "price_generation_state")
-    state_join = (
-        "LEFT JOIN price_generation_state s ON s.ticker = d.ticker "
-        if has_state
-        else ""
-    )
-    order_pref = (
-        "CASE WHEN s.served_generation IS NOT NULL AND v.generation = s.served_generation "
-        "THEN 0 ELSE 1 END, "
-        if has_state
-        else ""
-    )
-    return conn.execute(
-        f"""
-        WITH div_src AS ({source_sql}),
-        ranked AS (
-            SELECT d.ticker,
-                   d.ex_date,
-                   d.cash_amount,
-                   TRY_CAST(v.close AS DOUBLE) / TRY_CAST(v.adjustment_factor AS DOUBLE) AS prev_raw_close,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY d.ticker, d.ex_date
-                       ORDER BY {order_pref}v.date DESC, v.generation DESC
-                   ) AS rn
-            FROM div_src d
-            JOIN price_generation_values v ON v.ticker = d.ticker
-            {state_join}
-            WHERE v.date < d.ex_date
+    if has_state:
+        query = f"""
+        WITH div_src AS (
+            SELECT ticker, CAST(ex_date AS DATE) AS ex_date, cash_amount
+            FROM ({source_sql})
+        ),
+        valid_prices AS (
+            SELECT v.ticker,
+                   v.generation,
+                   CAST(v.date AS DATE) AS date,
+                   TRY_CAST(v.close AS DOUBLE) / TRY_CAST(v.adjustment_factor AS DOUBLE) AS raw_close
+            FROM price_generation_values v
+            WHERE v.ticker IN (SELECT DISTINCT ticker FROM div_src)
               AND TRY_CAST(v.close AS DOUBLE) IS NOT NULL
               AND isfinite(TRY_CAST(v.close AS DOUBLE))
               AND TRY_CAST(v.close AS DOUBLE) > 0
               AND TRY_CAST(v.adjustment_factor AS DOUBLE) IS NOT NULL
               AND isfinite(TRY_CAST(v.adjustment_factor AS DOUBLE))
               AND TRY_CAST(v.adjustment_factor AS DOUBLE) > 0
+        ),
+        served_prices AS (
+            SELECT p.ticker, p.date, p.raw_close
+            FROM valid_prices p
+            JOIN price_generation_state s
+              ON s.ticker = p.ticker AND s.served_generation = p.generation
+        ),
+        fallback_prices AS (
+            SELECT ticker, date, arg_max(raw_close, generation) AS raw_close
+            FROM valid_prices
+            GROUP BY ticker, date
+        ),
+        matched AS (
+            SELECT d.ticker,
+                   d.ex_date,
+                   d.cash_amount,
+                   COALESCE(sp.raw_close, fp.raw_close) AS prev_raw_close
+            FROM div_src d
+            ASOF LEFT JOIN served_prices sp
+              ON sp.ticker = d.ticker AND d.ex_date > sp.date
+            ASOF LEFT JOIN fallback_prices fp
+              ON fp.ticker = d.ticker AND d.ex_date > fp.date
         )
         SELECT ticker, ex_date, cash_amount, prev_raw_close
-        FROM ranked
-        WHERE rn = 1 AND prev_raw_close > 0 AND cash_amount > ? * prev_raw_close
+        FROM matched
+        WHERE prev_raw_close IS NOT NULL
+          AND prev_raw_close > 0
+          AND cash_amount > ? * prev_raw_close
         ORDER BY ticker, ex_date
-        """,
-        [_MAX_DIVIDEND_RATIO],
-    ).fetchall()
+        """
+    else:
+        query = f"""
+        WITH div_src AS (
+            SELECT ticker, CAST(ex_date AS DATE) AS ex_date, cash_amount
+            FROM ({source_sql})
+        ),
+        valid_prices AS (
+            SELECT v.ticker,
+                   v.generation,
+                   CAST(v.date AS DATE) AS date,
+                   TRY_CAST(v.close AS DOUBLE) / TRY_CAST(v.adjustment_factor AS DOUBLE) AS raw_close
+            FROM price_generation_values v
+            WHERE v.ticker IN (SELECT DISTINCT ticker FROM div_src)
+              AND TRY_CAST(v.close AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.close AS DOUBLE))
+              AND TRY_CAST(v.close AS DOUBLE) > 0
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) IS NOT NULL
+              AND isfinite(TRY_CAST(v.adjustment_factor AS DOUBLE))
+              AND TRY_CAST(v.adjustment_factor AS DOUBLE) > 0
+        ),
+        fallback_prices AS (
+            SELECT ticker, date, arg_max(raw_close, generation) AS raw_close
+            FROM valid_prices
+            GROUP BY ticker, date
+        ),
+        matched AS (
+            SELECT d.ticker,
+                   d.ex_date,
+                   d.cash_amount,
+                   fp.raw_close AS prev_raw_close
+            FROM div_src d
+            ASOF LEFT JOIN fallback_prices fp
+              ON fp.ticker = d.ticker AND d.ex_date > fp.date
+        )
+        SELECT ticker, ex_date, cash_amount, prev_raw_close
+        FROM matched
+        WHERE prev_raw_close IS NOT NULL
+          AND prev_raw_close > 0
+          AND cash_amount > ? * prev_raw_close
+        ORDER BY ticker, ex_date
+        """
+    return conn.execute(query, [_MAX_DIVIDEND_RATIO]).fetchall()
 
 
 def _quarantine_impossible_dividends(conn, stage_table: str) -> list[tuple]:

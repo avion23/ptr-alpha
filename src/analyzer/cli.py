@@ -684,11 +684,16 @@ def _print_diagnostic_warnings(
 
 
 def _print_model(hyper: dict, horizon_days: int, benchmark_text: str) -> None:
+    overlap_part = (
+        f"  overlap_corr {hyper['overlap_corr']:.3f} (lag {hyper['overlap_lag']}m)"
+        if "overlap_corr" in hyper and "overlap_lag" in hyper
+        else ""
+    )
     print(
         f"outcome: {horizon_days}-day excess return vs {benchmark_text} from the transaction date; "
         f"mu {hyper['mu']:.3f} pp  tau {hyper['tau2'] ** 0.5:.3f} pp  "
         f"member-month shock {hyper['month_var'] ** 0.5:.3f} pp  "
-        f"single purchase {hyper['episode_var'] ** 0.5:.3f} pp  "
+        f"single purchase {hyper['episode_var'] ** 0.5:.3f} pp{overlap_part}  "
         f"winsor [{hyper['winsor_low']:.2f}, {hyper['winsor_high']:.2f}]"
     )
 
@@ -722,7 +727,9 @@ def member_score(
     db.close()
     episodes = select_sources(episodes, source_set)
     try:
-        table, hyper, counts = score_as_of(episodes, pd.Timestamp(decision))
+        table, hyper, counts = score_as_of(
+            episodes, pd.Timestamp(decision), horizon_days=horizon_days
+        )
     except ValueError as error:
         _cli_exit(1, f"Error: cannot score as of {decision}: {error}")
     table = table.rename_axis("person_id").reset_index()
@@ -792,7 +799,7 @@ def recommend(
     try:
         try:
             table, hyper, _ = score_as_of(
-                episodes, decision, log_extreme_warnings=False
+                episodes, decision, horizon_days=horizon_days, log_extreme_warnings=False
             )
         except ValueError as error:
             # The ranked list is never withheld: without a score every edge
@@ -982,7 +989,9 @@ def member_score_eval(
     sales = select_sources(sale_episodes, source_set)
     print(f"sources: {source_set.value} ({len(episodes)} episodes)")
     _print_diagnostic_warnings(episodes, active_price_status)
-    frames = walk_forward(episodes, sales=sales, log_extreme_warnings=False)
+    frames = walk_forward(
+        episodes, sales=sales, horizon_days=horizon_days, log_extreme_warnings=False
+    )
     stocks = frames["stocks"]
     report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
            fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
@@ -999,7 +1008,7 @@ def member_score_eval(
     report("3 stock adding-up, stocks with >= 2 distinct buyers",
            pooled_slope, stocks.loc[stocks["n_buyers"] >= 2] if len(stocks) else stocks, "x")
     try:
-        h = split_half(episodes, log_extreme_warnings=False)
+        h = split_half(episodes, horizon_days=horizon_days, log_extreme_warnings=False)
     except ValueError as error:
         print(f"  4 split-half persistence: not estimable ({error})")
         return

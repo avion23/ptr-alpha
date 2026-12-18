@@ -751,10 +751,11 @@ def test_a_series_that_ends_inside_the_window_is_closed_at_its_last_close():
     )
     episodes = _one_episode(day)
     terminal = terminal_exits(episodes, prices, HORIZON_DAYS, StartRule.ON_OR_AFTER)
-    assert terminal == {0: {"terminal_exit": last}}
+    assert terminal == {0: {"terminal_exit": last, "exit_date": exit_day}}
     closes = endpoint_closes(prices, {(t, d) for t in ("AAA", "SPY") for d in (entry, last, exit_day)})
     dropped = add_returns(episodes, closes)
     assert dropped["q1_status"].tolist() == [ReturnStatus.MISSING_PRICE.value]
+    # the store has gone 30+ days past `last` (exit_day - last >= 30d), so the exit is confirmed
     priced = add_returns(episodes, closes, terminal)
     # stock +30%, benchmark +5% over the same two sessions; maturity stays the scheduled exit
     assert priced["q1"].tolist() == pytest.approx([25.0])
@@ -765,6 +766,71 @@ def test_a_series_that_ends_inside_the_window_is_closed_at_its_last_close():
     assert terminal_exits(episodes, alive, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
     young = prices.loc[prices["date"] < exit_day]
     assert terminal_exits(episodes, young, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+    assert terminal_exits(
+        episodes, prices, HORIZON_DAYS, StartRule.ON_OR_AFTER, fresher_alternates={"AAA"}
+    ) == {}
+    assert terminal_exits(episodes, prices, HORIZON_DAYS, StartRule.ON_OR_AFTER, {"SPY"}) == terminal
+
+
+def test_terminal_exit_needs_thirty_days_of_silence_and_matures_causally():
+    from analyzer.member_score_data import MIN_TERMINAL_SILENCE_DAYS, terminal_exits
+
+    assert MIN_TERMINAL_SILENCE_DAYS == 30
+    day = pd.Timestamp("2024-01-03")
+    entry, exit_day = return_window(day, StartRule.ON_OR_AFTER)
+    last = exit_day - pd.Timedelta(days=20)
+    # (a) the store ends less than 30 days after the ticker's last close: a fetch lag, not a delisting
+    stale = _prices(
+        [("AAA", entry, 100.0), ("AAA", last, 130.0), ("SPY", entry, 400.0), ("SPY", last, 420.0),
+         ("SPY", exit_day, 480.0)]
+    )
+    assert terminal_exits(_one_episode(day), stale, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+    # a series ending early in the window with a store only a few days behind it is not terminal either
+    early = pd.Timestamp("2024-02-01")
+    lagging = _prices(
+        [("AAA", entry, 100.0), ("AAA", early, 130.0), ("SPY", entry, 400.0), ("SPY", early, 420.0),
+         ("SPY", early + pd.Timedelta(days=10), 480.0)]
+    )
+    assert terminal_exits(_one_episode(day), lagging, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+    # (c) the store reaches 30 days of silence: confirmed, maturing last_close + 30d at the earliest
+    # the store (SPY) must still reach the scheduled exit for the window to be priced at all
+    confirmed = _prices(
+        [("AAA", entry, 100.0), ("AAA", early, 130.0), ("SPY", entry, 400.0), ("SPY", early, 420.0),
+         ("SPY", exit_day, 480.0)]
+    )
+    selection = terminal_exits(_one_episode(day), confirmed, HORIZON_DAYS, StartRule.ON_OR_AFTER)
+    causal = early + pd.Timedelta(days=MIN_TERMINAL_SILENCE_DAYS)
+    assert selection == {0: {"terminal_exit": early, "exit_date": max(exit_day, causal)}}
+    assert selection[0]["exit_date"] == exit_day  # last_close + 30d is already inside the window
+    closes = endpoint_closes(
+        confirmed, {(t, d) for t in ("AAA", "SPY") for d in (entry, early)}
+    )
+    priced = add_returns(_one_episode(day), closes, selection)
+    assert priced["q1"].tolist() == pytest.approx([25.0])
+    assert priced["q1_exit"].tolist() == [exit_day] and priced["q1_terminal_exit"].tolist() == [early]
+    # a last close within 30 days of the scheduled exit: confirmed only once the store
+    # passes 30 days of silence, and it matures at last_close + 30d, after the scheduled exit
+    late = exit_day - pd.Timedelta(days=10)
+    delayed = _prices(
+        [("AAA", entry, 100.0), ("AAA", late, 130.0), ("SPY", entry, 400.0), ("SPY", late, 420.0),
+         ("SPY", exit_day, 480.0)]
+    )
+    # store only reaches the scheduled exit: 10 days of silence, not yet confirmed
+    assert terminal_exits(_one_episode(day), delayed, HORIZON_DAYS, StartRule.ON_OR_AFTER) == {}
+    silent = delayed.loc[lambda f: ~(f["ticker"].eq("SPY") & f["date"].eq(exit_day))]
+    delayed = pd.concat([silent, _prices([("SPY", late + pd.Timedelta(days=MIN_TERMINAL_SILENCE_DAYS), 480.0)])])
+    selection = terminal_exits(_one_episode(day), delayed, HORIZON_DAYS, StartRule.ON_OR_AFTER)
+    causal = late + pd.Timedelta(days=MIN_TERMINAL_SILENCE_DAYS)
+    assert selection == {0: {"terminal_exit": late, "exit_date": causal}}
+    assert causal > exit_day
+    closes = endpoint_closes(delayed, {(t, d) for t in ("AAA", "SPY") for d in (entry, late)})
+    priced = add_returns(_one_episode(day), closes, selection)
+    assert priced["q1"].tolist() == pytest.approx([25.0])
+    assert priced["q1_exit"].tolist() == [causal] and priced["q1_terminal_exit"].tolist() == [late]
+    # a decision taken before the silence elapsed cannot observe the exit
+    observed = priced.assign(disclosure_date=day)
+    assert matured_episodes(observed, causal).empty
+    assert len(matured_episodes(observed, causal + pd.Timedelta(days=1))) == 1
 
 
 def test_row_quality_counts_rows_with_person_ticker_and_price_series():

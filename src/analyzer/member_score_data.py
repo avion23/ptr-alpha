@@ -6,9 +6,10 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping
-from datetime import date
 from importlib import resources
+from datetime import date
 from pathlib import Path
+from typing import AbstractSet
 
 import numpy as np
 import pandas as pd
@@ -103,15 +104,45 @@ def _session_bounds(db) -> dict[str, tuple[int, int]]:
     return PriceRepository(db.conn).session_bounds()
 
 
+MIN_TERMINAL_SILENCE_DAYS = 30
+_TERMINAL_SILENCE = pd.Timedelta(days=MIN_TERMINAL_SILENCE_DAYS)
+
+
+def _fresher_alternates(db, tickers: list[str]) -> set[str]:
+    """Tickers whose ``alternate_generation`` reaches a later session than the served one.
+
+    A served series that stopped while a fresher alternate exists is a pending
+    merge, not a delisting. Read from ``price_generation_state`` when the store
+    has it; a store without the tables or columns yields nothing.
+    """
+    tickers = sorted({str(ticker).strip().upper() for ticker in tickers if ticker})
+    if not tickers or not _has_price_store(db):
+        return set()
+    try:
+        rows = db.conn.execute(
+            "SELECT s.ticker FROM price_generation_state s "
+            "JOIN price_generation_values v ON v.ticker = s.ticker AND v.generation = s.served_generation "
+            "JOIN price_generation_values a ON a.ticker = s.ticker AND a.generation = s.alternate_generation "
+            "WHERE s.ticker IN (SELECT UNNEST(?)) "
+            "GROUP BY s.ticker HAVING MAX(a.date) > MAX(v.date)",
+            [tickers],
+        ).fetchall()
+    except Exception:  # partial store: no values table or no alternate_generation column
+        return set()
+    return {str(ticker) for (ticker,) in rows}
+
+
 def _terminal_exits_from_last_dates(
     episodes: pd.DataFrame,
     last: Mapping[str, pd.Timestamp],
     horizon_days: int,
     rule: StartRule,
+    fresher_alternates: AbstractSet[str] | None = None,
 ) -> dict:
     store_end = last.get(BENCHMARK)
     if store_end is None or episodes.empty:
         return {}
+    fresher = fresher_alternates or frozenset()
     tx_idx = pd.DatetimeIndex(episodes["transaction_date"])
     if tx_idx.tz is not None:
         tx_idx = tx_idx.tz_localize(None)
@@ -127,11 +158,21 @@ def _terminal_exits_from_last_dates(
         tx_ns.tolist(),
     ):
         last_close = last.get(ticker)
-        if last_close is None:
+        if last_close is None or ticker in fresher:
             continue
         entry, scheduled_exit = windows[day_ns]
-        if entry < last_close < scheduled_exit <= store_end:
-            selections[index] = {"terminal_exit": last_close}
+        if not (entry < last_close < scheduled_exit <= store_end):
+            continue
+        # A series that stopped fetching a few days ago is not a delisting:
+        # the store must have gone at least MIN_TERMINAL_SILENCE_DAYS past it.
+        if (store_end - last_close).days < MIN_TERMINAL_SILENCE_DAYS:
+            continue
+        # Walk-forward causality: before that silence elapsed nobody could know
+        # the series had ended, so the outcome matures no earlier than then.
+        selections[index] = {
+            "terminal_exit": last_close,
+            "exit_date": max(scheduled_exit, last_close + _TERMINAL_SILENCE),
+        }
     return selections
 
 
@@ -140,27 +181,38 @@ def terminal_exits(
     prices: pd.DataFrame | Mapping[str, pd.Timestamp],
     horizon_days: int,
     rule: StartRule,
+    fresher_alternates: AbstractSet[str] | None = None,
 ) -> dict:
-    """Selections ``{episode index: {"terminal_exit": session}}`` for series that end in the window.
+    """Selections ``{episode index: {"terminal_exit", "exit_date"}}`` for series ending in the window.
 
     Terminal-exit rule: when the ticker's served series has its last close after
     the entry session and before the scheduled exit, and the store (SPY) reaches
     the scheduled exit, the position is closed at that last close and the
     benchmark is measured over the same two sessions. Dropping these episodes
     instead removes acquisition targets and failures from every member's record
-    (survivor bias). Approximations: the last exchange close stands in for the
+    (survivor bias). A series is only confirmed terminal once the store has
+    gone ``MIN_TERMINAL_SILENCE_DAYS`` past its last close (a shorter gap can be
+    a fetch lag), a ticker with a fresher alternate generation never qualifies,
+    and the outcome matures no earlier than ``last_close +
+    MIN_TERMINAL_SILENCE_DAYS`` so a walk-forward decision cannot observe the
+    exit before the silence elapsed.
+    Approximations: the last exchange close stands in for the
     cash received (for a cash acquisition it is within the deal spread of the
     price paid; for a bankruptcy it overstates what holders recovered), and a
     series that merely stopped being fetched is closed at its last close too,
     which is a true return over a shorter window.
     """
     if isinstance(prices, Mapping):
-        return _terminal_exits_from_last_dates(episodes, prices, horizon_days, rule)
+        return _terminal_exits_from_last_dates(
+            episodes, prices, horizon_days, rule, fresher_alternates
+        )
     close = pd.to_numeric(prices["close"], errors="coerce")
     valid = np.isfinite(close.to_numpy(dtype="float64")) & (close > 0).to_numpy()
     days = pd.to_datetime(prices.loc[valid, "date"], errors="coerce").dt.normalize()
     last = days.groupby(prices.loc[valid, "ticker"].to_numpy()).max().to_dict()
-    return _terminal_exits_from_last_dates(episodes, last, horizon_days, rule)
+    return _terminal_exits_from_last_dates(
+        episodes, last, horizon_days, rule, fresher_alternates
+    )
 
 
 def _price_selections(
@@ -284,7 +336,10 @@ def price_episodes(
     min_date = pd.Timestamp(episodes["transaction_date"].min()).date()
     if _has_price_store(db):
         last_dates = _served_last_dates(db, tickers, min_date, _END_OF_DATA, comparable_only=False)
-        terminal = _terminal_exits_from_last_dates(episodes, last_dates, horizon_days, rule)
+        alternates = _fresher_alternates(db, list(episodes["ticker"].unique()))
+        terminal = _terminal_exits_from_last_dates(
+            episodes, last_dates, horizon_days, rule, alternates
+        )
         keys = return_keys(episodes, horizon_days, rule)
         for index, selection in terminal.items():
             keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))
@@ -298,7 +353,9 @@ def price_episodes(
         selections = _price_selections(db, episodes, latest_spy, initial, horizon_days, rule, terminal)
     else:
         prices = comparable_price_rows(db, tickers, min_date, _END_OF_DATA)
-        terminal = terminal_exits(episodes, prices, horizon_days, rule)
+        terminal = terminal_exits(
+            episodes, prices, horizon_days, rule, _fresher_alternates(db, tickers)
+        )
         keys = return_keys(episodes, horizon_days, rule)
         for index, selection in terminal.items():
             keys.add((episodes.at[index, "ticker"], selection["terminal_exit"]))

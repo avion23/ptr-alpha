@@ -18,6 +18,7 @@ from datetime import date
 from functools import lru_cache
 from importlib import resources
 
+from analyzer.excess_return import BENCHMARK
 from analyzer.issuer_resolution import RENAMES
 from analyzer.ticker_resolver import TickerResolver
 
@@ -94,7 +95,9 @@ _SIC_SECTORS: tuple[tuple[int, int, str], ...] = (
     (7800, 7849, "XLC"),    # motion pictures
     (7900, 7999, "XLY"),    # amusement and recreation
     (8000, 8099, "XLV"),    # health services
+    (8111, 8111, "XLI"),    # legal services
     (8200, 8299, "XLY"),    # education
+    (8351, 8351, "XLY"),    # child day care services
     (8731, 8734, "XLV"),    # research and testing laboratories
     (8700, 8799, "XLI"),    # engineering and management services
 )
@@ -132,9 +135,12 @@ def sector_benchmark(ticker: str, day: date) -> str | None:
 
     One of ``SECTOR_ETFS``, or None when the ticker has no SIC code on file or
     the code maps to no sector (funds, blank-cheque shells). A sector ETF is its
-    own benchmark. The caller chooses what an unmapped ticker is measured against.
+    own benchmark, SPY included (it is never a fallback). The caller
+    chooses what an unmapped ticker is measured against.
     """
     symbol = str(ticker).strip().upper().replace(".", "-")
+    if symbol == BENCHMARK:
+        return BENCHMARK
     if symbol in SECTOR_ETFS:
         return symbol
     table = ticker_sic()

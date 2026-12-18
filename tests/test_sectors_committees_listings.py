@@ -1,5 +1,7 @@
 from datetime import date
 
+import pandas as pd
+
 from analyzer.committees import committee_assignments, quarter_start
 from analyzer.listings import issuer_part, listed_securities, security_kind, share_class
 from analyzer.sectors import SECTOR_ETFS, sector_benchmark, sic_sector
@@ -23,6 +25,23 @@ def test_sector_benchmark_reads_the_packaged_table():
     assert sector_benchmark("XLE", date(2020, 1, 2)) == "XLE"
     assert sector_benchmark("NOSUCHTICKER", date(2020, 1, 2)) is None
     assert set(SECTOR_ETFS) >= {"XLK", "XLRE", "XLC"}
+
+
+def test_narrow_sic_exceptions_and_spy_are_not_fallbacks():
+    from analyzer.member_score import assign_benchmarks
+    from analyzer.excess_return import Benchmark
+
+    assert sic_sector(8111, date(2020, 1, 2)) == "XLI"  # legal services (CRAI)
+    assert sic_sector(8351, date(2020, 1, 2)) == "XLY"  # child day care (BFAM)
+    assert sector_benchmark("CRAI", date(2020, 1, 2)) == "XLI"
+    assert sector_benchmark("BFAM", date(2020, 1, 2)) == "XLY"
+    episodes = pd.DataFrame(
+        {"person_id": ["a", "b"], "ticker": ["SPY", "NOSUCHTICKER"],
+         "transaction_date": [pd.Timestamp("2024-01-03")] * 2, "side": [1, 1]}
+    )
+    assigned = assign_benchmarks(episodes, Benchmark.SECTOR)
+    assert assigned["benchmark"].tolist() == ["SPY", "SPY"]
+    assert assigned["benchmark_fallback"].tolist() == [False, True]
 
 
 def test_committee_assignments_by_quarter():

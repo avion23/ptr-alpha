@@ -296,6 +296,38 @@ def test_impossible_dividends_quarantined_in_upsert_and_certification(tmp_path, 
     assert "impossible dividend" in cert["reason"]
 
 
+def test_certification_preserves_fresher_disagreeing_alternate_and_prunes_stale_orphan(tmp_path):
+    dates = pd.date_range("2026-11-09", periods=5, freq="B")
+    with Database(tmp_path / "certify-alternate.duckdb") as db:
+        store_generations(
+            db,
+            [
+                ("SFTBF", "served", pd.Series([100.0, 102.0, 104.0, 106.0], index=dates[:4]), pd.Series(1.0, index=dates[:4]), PRICE_BASIS),
+                ("SFTBF", "fresher", pd.Series([100.0, 102.0, 104.0, 110.0, 112.0], index=dates), pd.Series(1.0, index=dates), PRICE_BASIS),
+                ("SFTBF", "stale-orphan", pd.Series([100.0, 102.0], index=dates[:2]), pd.Series(1.0, index=dates[:2]), PRICE_BASIS),
+            ],
+        )
+        set_generation_states(
+            db, [("SFTBF", "served", Comparability.COMPARABLE, "stale-orphan", None)]
+        )
+
+        counts = certify_price_generations(db, tickers=["SFTBF"])
+
+        assert counts["certified"] == 1
+        state = db.conn.execute(
+            "SELECT served_generation, alternate_generation FROM price_generation_state "
+            "WHERE ticker='SFTBF'"
+        ).fetchone()
+        assert state == ("served", "fresher")
+        generations = {
+            row[0]
+            for row in db.conn.execute(
+                "SELECT DISTINCT generation FROM price_generation_values WHERE ticker='SFTBF'"
+            ).fetchall()
+        }
+        assert generations == {"served", "fresher"}
+
+
 def test_publish_certification_demotes_corrupt_comparable_and_promotes_valid_alt(tmp_path):
     days = pd.date_range("2024-01-02", periods=3, freq="B")
     with Database(tmp_path / "demote.duckdb") as db:

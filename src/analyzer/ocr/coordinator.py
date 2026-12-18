@@ -711,17 +711,23 @@ def run_pipeline(
             # Import durable responses before recovering leases or dispatching
             # replacements. A completed response must not trigger another bill.
             # Only results this run can act on are loaded (a bundle costs ~2 ms to decode; there are
-            # ~20k): deliveries not yet registered (a crash between worker and receipt), and the
-            # needs_review results of documents still unresolved in scope, which current admission
-            # may now accept. Every other registered result is finished and cannot change a row.
+            # ~20k): deliveries not yet registered (a crash between worker and receipt), and, for
+            # documents still unresolved in scope, needs_review/recipe-refusal results current
+            # admission may now accept plus accepted/verified_empty tasks that still failed to
+            # resolve their official binding. Every other registered result cannot change a row.
             known = {result_id for (result_id,) in db.conn.execute("SELECT result_id FROM extraction_results").fetchall()}
             deliveries = [path for path in sorted((spool / "results").glob("*.json")) if path.stem not in known]
             open_docs = sorted(set().union(*unresolved.values()))
             deliveries += [Path(path) for (path,) in db.conn.execute("""
                 SELECT DISTINCT r.path FROM extraction_results r
                 JOIN extraction_attempts a ON a.attempt_id = r.attempt_id
+                LEFT JOIN extraction_work w
+                  ON w.task_id = r.task_id AND w.attempt_id = r.attempt_id AND w.result_id = r.result_id
                 WHERE r.finished_at IS NOT NULL
-                  AND (r.state = 'needs_review' OR (r.state = 'blocked' AND r.detail = 'extraction recipe changed'))
+                  AND (r.state = 'needs_review'
+                       OR (r.state = 'blocked' AND r.detail = 'extraction recipe changed')
+                       OR (r.state IN ('accepted', 'verified_empty')
+                           AND w.status IN ('accepted', 'verified_empty')))
                   AND json_extract_string(a.envelope, '$.doc_id') IN (SELECT UNNEST(?))
                 ORDER BY r.path""", [open_docs]).fetchall()]
             # Empty admission must see every durable row report, including a

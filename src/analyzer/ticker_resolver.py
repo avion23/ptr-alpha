@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from analyzer.listings import listed_securities
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,15 @@ class TickerResolver:
         "CNHI": ("CNH", "2024-05-20"),
         # https://www.cencora.com/newsroom/amerisourcebergen-becomes-cencora
         "ABC": ("COR", "2023-08-30"),
+        # GE HealthCare Technologies Inc. Nasdaq when-issued symbol (last close
+        # 2023-01-03) transitioned to regular-way GEHC on 2023-01-04; some
+        # brokerages continued reporting GEHCV on post-spinoff filings.
+        "GEHCV": ("GEHC", "2023-01-04"),
+        # Paramount Skydance Corporation renamed to Skydance Corporation and
+        # moved Nasdaq PSKY -> NYSE SKYD effective 2026-10-06; Yahoo SKYD
+        # retains the continuous adjusted history while PSKY collapsed to a
+        # 1-day delisted stub.
+        "PSKY": ("SKYD", "2026-10-06"),
     }
 
     ACQUISITION_MAP: dict[str, tuple[str, str]] = {
@@ -90,6 +101,12 @@ class TickerResolver:
         "GOOG": "GOOG",
         "GOOGL": "GOOGL",
     }
+    # US equity share-class dot suffixes (.A/.B/.C) map to Yahoo/DoltHub hyphen
+    # notation (-A/-B/-C) only when backed by an actual listed common/ADR symbol,
+    # keeping foreign exchange suffixes (.PA, .MU, .MX, .F) and warrants (.W)
+    # untouched.
+    _DOT_CLASS_RE = re.compile(r"^([A-Z]{1,4})\.([ABC])$")
+    _CLASS_SHARE_LISTED_KINDS: frozenset[str] = frozenset({"common", "adr"})
 
     # Pseudo-tickers are allowed only when a real filing canary establishes the
     # intended public equity. Ambiguous tokens must never borrow another asset's
@@ -258,6 +275,18 @@ class TickerResolver:
                 confidence=1.0,
                 notes=f"Class-share variant: {normalized} -> {mapped}",
             )
+        dot_match = self._DOT_CLASS_RE.fullmatch(normalized)
+        if dot_match is not None:
+            dash_symbol = f"{dot_match.group(1)}-{dot_match.group(2)}"
+            listed = listed_securities().get(dash_symbol)
+            if listed is not None and listed.kind in self._CLASS_SHARE_LISTED_KINDS:
+                return TickerResolution(
+                    raw_ticker=raw_ticker,
+                    price_symbol=dash_symbol,
+                    status="class_share",
+                    confidence=1.0,
+                    notes=f"Class-share variant: {normalized} -> {dash_symbol}",
+                )
 
         # 3. True rename mapping
         if normalized in self.RENAME_MAP:

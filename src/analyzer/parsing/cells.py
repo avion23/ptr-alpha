@@ -12,8 +12,11 @@ from analyzer.models import TransactionType
 
 _TICKER_TOKEN = r"[A-Za-z]{1,5}(?:[.-][ABab])?"
 _PARENTHETICAL_TICKER = rf"\(({_TICKER_TOKEN})\)"
-_DOLLAR_TICKER = rf"\$({_TICKER_TOKEN})(?![A-Za-z0-9.\-])"
+# Require a non-alphanumeric boundary before '$' so NYSE/House preferred-share
+# series notation like "(USB$N)", "(WFC$D)", "(JPM$J)" never extracts "$N"/"$D".
+_DOLLAR_TICKER = rf"(?<![A-Za-z0-9])\$({_TICKER_TOKEN})(?![A-Za-z0-9.\-])"
 _COLON_TICKER = rf"\b({_TICKER_TOKEN}):(?!//)"
+_PREFERRED_DOLLAR_PAREN = re.compile(r"\(\s*[A-Za-z]{1,5}\$[A-Za-z0-9]{1,3}\s*\)")
 
 # Filing metadata labels that leak into asset cells (row folding, camelot
 # one-cell collapses, cached tables). Their trailing word must never be
@@ -131,7 +134,16 @@ def extract_ticker(asset_cell: str | None) -> str | None:
     # Search on a copy with metadata labels removed so a label's trailing
     # word ("STATUS:", "OF:") can never satisfy the ticker patterns below.
     searchable = _FILING_METADATA_LABEL.sub(" ", identity)
-    for pattern in (_PARENTHETICAL_TICKER, _DOLLAR_TICKER, _COLON_TICKER):
+    for match in re.finditer(_PARENTHETICAL_TICKER, searchable):
+        candidate = match.group(1).upper()
+        if candidate not in _TICKER_BLACKLIST:
+            return candidate
+    # Parenthetical "$"-series preferred/depositary shares (e.g. "(USB$N)",
+    # "(WFC$D)", "(DUK$A)") are not common equity: do not extract the series
+    # suffix or fall back to the issuer's common-stock ticker by company name.
+    if _PREFERRED_DOLLAR_PAREN.search(searchable):
+        return None
+    for pattern in (_DOLLAR_TICKER, _COLON_TICKER):
         for match in re.finditer(pattern, searchable):
             candidate = match.group(1).upper()
             if candidate not in _TICKER_BLACKLIST:

@@ -123,6 +123,10 @@ _ST_CRYPTO_VEHICLE_RE = re.compile(
     r"\b(?:ibit|fbtc|ethe|gbtc)\b)",
     re.IGNORECASE,
 )
+# NYSE/House preferred-share series notation like "(USB$N)", "(WFC$D)", "(DUK$A)".
+# These are fixed-income preferred/depositary shares whose "$X" suffix was also
+# historically misparsed as 1-letter common equity tickers ("N", "D", "J", "A").
+_PREFERRED_DOLLAR_PAREN_RE = re.compile(r"\(\s*[A-Za-z]{1,5}\$[A-Za-z0-9]{1,3}\s*\)")
 # Option classification markers live in the grammar block below; [ST] is
 # authoritative stock and wins there.
 
@@ -776,6 +780,8 @@ def _equity_rejection_reason(
     # crypto trust/ETF is a commodity vehicle, not an operating-equity claim.
     if has_st and _ST_CRYPTO_VEHICLE_RE.search(description):
         return "crypto_vehicle"
+    if not options_ok and _PREFERRED_DOLLAR_PAREN_RE.search(description):
+        return "unsupported_asset"
     # A call- or put-classified option row is not excluded for the ``stock
     # option``/``option type`` asset-class tokens; non-option bond/fund assets
     # keep today's exclusion unchanged.

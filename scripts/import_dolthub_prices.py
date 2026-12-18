@@ -37,7 +37,11 @@ if __name__ == "__main__":
 from analyzer.dolthub_prices import adjusted_history, dolt_query, dolt_symbol_rows
 from analyzer.persistence.database import Database
 from analyzer.persistence.ownership import resolve_read_path
-from analyzer.persistence.price_repository import PRICE_BASIS, Comparability
+from analyzer.persistence.price_repository import (
+    PRICE_BASIS,
+    Comparability,
+    PriceRepository,
+)
 from analyzer.price_source import (
     certify_adjusted_price_generations,
     ensure_price_generation_schema,
@@ -52,19 +56,29 @@ _SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 
 
 def missing_tickers(conn) -> list[str]:
-    """Canonical Congress tickers with no served price generation."""
-    ensure = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'price_generation_state'"
-    ).fetchone()[0]
+    """Canonical Congress tickers with no usable served price generation.
+
+    Includes tickers absent from ``price_generation_state`` as well as
+    ``unknown`` tickers whose served generation is structurally uncertifiable
+    (1-day delisted stubs or NULL/invalid ``adjustment_factor`` on
+    ``PRICE_BASIS``), so DoltHub can backfill delisted histories over broken
+    Yahoo stubs.
+    """
+    repo = PriceRepository(conn)
+    ensure = repo.has_generation_store()
     served = (
         {row[0] for row in conn.execute("SELECT ticker FROM price_generation_state").fetchall()}
         if ensure else set()
     )
+    broken_unknown = set(repo.invalid_unknown_tickers()) if ensure else set()
     named = conn.execute(
         "SELECT DISTINCT upper(trim(ticker)) FROM canonical_transactions "
         "WHERE ticker IS NOT NULL AND source IN (?, ?, ?)", list(_SOURCES)
     ).fetchall()
-    return sorted({t.replace(".", "-") for (t,) in named if _TICKER.fullmatch(t)} - served)
+    return sorted(
+        {t.replace(".", "-") for (t,) in named if _TICKER.fullmatch(t)}
+        - (served - broken_unknown)
+    )
 
 
 def delisted(dolt_bin: str, repo: str, tickers: list[str]) -> list[str]:
@@ -172,6 +186,9 @@ def import_prices(db_path: Path, dolt_bin: str, repo: str, *, apply: bool, publi
                     f"dividends rebuilt as adjusted closes; {r['certification']['reason']}",
                 ) for r in records
             ])
+            PriceRepository(db.conn).prune_unserved_price_generations(
+                [r["ticker"] for r in records], _in_transaction=True
+            )
             db.conn.execute("COMMIT")
         except Exception:
             db.conn.execute("ROLLBACK")

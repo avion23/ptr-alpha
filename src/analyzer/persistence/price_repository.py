@@ -27,6 +27,19 @@ from pandas.tseries.offsets import CustomBusinessDay
 from analyzer.ticker_resolver import TickerResolver
 from analyzer.price_index import historical_price_exclusion
 
+_ACTION_TICKER_RESOLVER = TickerResolver()
+
+
+def _dividend_action_ticker(symbol: str) -> str:
+    """Resolve provider symbol owning dividend history for renames and class shares."""
+    rename = TickerResolver.RENAME_MAP.get(symbol)
+    if rename is not None:
+        return rename[0]
+    resolution = _ACTION_TICKER_RESOLVER.resolve(symbol)
+    if resolution.status == "class_share":
+        return resolution.price_symbol
+    return symbol
+
 def _nyse_new_year_observance(day: pd.Timestamp) -> pd.Timestamp | None:
     """NYSE does not observe a Saturday New Year on the preceding Friday."""
     if day.weekday() == 5:
@@ -351,11 +364,7 @@ class PriceRepository:
 
         symbols_list = list(symbols)
         action_tickers = sorted(
-            set(symbols_list)
-            | {
-                TickerResolver.RENAME_MAP.get(symbol, (symbol, ""))[0]
-                for symbol in symbols
-            }
+            set(symbols_list) | {_dividend_action_ticker(symbol) for symbol in symbols}
         )
         has_alternate = "alternate_generation" in state_columns
         alt_select = "s.alternate_generation" if has_alternate else "CAST(NULL AS VARCHAR)"
@@ -634,9 +643,10 @@ class PriceRepository:
                 },
             )
 
-        # Dividend evidence follows the provider symbol for true renames only;
-        # acquisitions remain the disclosed security and never borrow acquirer actions.
-        action_ticker = TickerResolver.RENAME_MAP.get(symbol, (symbol, ""))[0]
+        # Dividend evidence follows the provider symbol for true renames and
+        # class-share variants only; acquisitions remain the disclosed security
+        # and never borrow acquirer actions.
+        action_ticker = _dividend_action_ticker(symbol)
         action_bounds = evidence._dividend_slices.get(action_ticker)
         action_rows = (
             evidence._dividends.iloc[slice(*action_bounds)]
@@ -1064,6 +1074,101 @@ class PriceRepository:
                 self.conn.execute("ROLLBACK")
             raise
         return (generations_removed, value_rows_removed)
+
+    def invalid_unknown_tickers(self, tickers: list[str] | None = None) -> list[str]:
+        """Return ``UNKNOWN`` tickers whose served generation is structurally uncertifiable.
+
+        A served generation is structurally uncertifiable when ``comparability``
+        is ``unknown``, ``alternate_generation`` is absent, and its served rows
+        either have fewer than 2 sessions (1-day delisted stubs) or contain
+        NULL/non-finite/non-positive ``close`` or ``adjustment_factor`` on
+        ``PRICE_BASIS``. Multi-day valid-factor ``unknown`` generations are
+        preserved so window-local certification can still evaluate clean spans.
+        """
+        if not self.has_generation_store():
+            return []
+        if tickers is not None and not tickers:
+            return []
+        state_cols = {
+            row[1]
+            for row in self.conn.execute(
+                "PRAGMA table_info('price_generation_state')"
+            ).fetchall()
+        }
+        alt_filter = (
+            "AND s.alternate_generation IS NULL "
+            if "alternate_generation" in state_cols
+            else ""
+        )
+        scope_sql = (
+            "AND s.ticker IN (SELECT UNNEST(?)) " if tickers is not None else ""
+        )
+        params: list = [Comparability.UNKNOWN.value]
+        if tickers is not None:
+            params.append(list(tickers))
+        params.append(PRICE_BASIS)
+        rows = self.conn.execute(
+            "SELECT s.ticker "
+            "FROM price_generation_state s "
+            "LEFT JOIN price_generation_values v "
+            "  ON v.ticker = s.ticker AND v.generation = s.served_generation "
+            "WHERE s.comparability = ? "
+            f"{alt_filter}"
+            f"{scope_sql}"
+            "GROUP BY s.ticker "
+            "HAVING COUNT(v.date) < 2 "
+            "   OR SUM(CASE WHEN v.basis = ? AND ("
+            "          v.close IS NULL OR NOT isfinite(v.close) OR v.close <= 0 "
+            "          OR v.adjustment_factor IS NULL "
+            "          OR NOT isfinite(v.adjustment_factor) "
+            "          OR v.adjustment_factor <= 0"
+            "      ) THEN 1 ELSE 0 END) > 0 "
+            "ORDER BY s.ticker",
+            params,
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def purge_invalid_unknown_generations(
+        self,
+        tickers: list[str] | None = None,
+        *,
+        _in_transaction: bool = False,
+    ) -> tuple[int, int]:
+        """Remove state, headers, and values for structurally uncertifiable ``UNKNOWN`` tickers.
+
+        Deletes only tickers returned by :meth:`invalid_unknown_tickers`
+        (1-day stubs and NULL/invalid-factor ``PRICE_BASIS`` rows marked
+        ``unknown``). Returns ``(tickers_removed, value_rows_removed)``.
+        """
+        targets = self.invalid_unknown_tickers(tickers)
+        if not targets:
+            return (0, 0)
+        if not _in_transaction:
+            self.conn.execute("BEGIN TRANSACTION")
+        try:
+            value_rows_removed = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM price_generation_values "
+                    "WHERE ticker IN (SELECT UNNEST(?))",
+                    [targets],
+                ).fetchone()[0]
+            )
+            for table in (
+                "price_generation_values",
+                "price_generations",
+                "price_generation_state",
+            ):
+                self.conn.execute(
+                    f"DELETE FROM {table} WHERE ticker IN (SELECT UNNEST(?))",
+                    [targets],
+                )
+            if not _in_transaction:
+                self.conn.execute("COMMIT")
+        except Exception:
+            if not _in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return (len(targets), value_rows_removed)
 
 
 def drop_legacy_prices_table(conn: duckdb.DuckDBPyConnection) -> int | None:

@@ -32,14 +32,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--no-publish", action="store_true",
                         help="leave publication to the caller (rehearsal on a copy)")
+    parser.add_argument(
+        "--purge-invalid-unknown",
+        action="store_true",
+        help=(
+            "also delete UNKNOWN served generations that are structurally "
+            "uncertifiable (<2 sessions or NULL/invalid adjustment_factor)"
+        ),
+    )
     args = parser.parse_args(argv)
     db = Database(args.database, read_only=False)
     try:
         legacy_rows = drop_legacy_prices_table(db.conn)
         generations, value_rows = db.prices.prune_unserved_price_generations()
+        purged_tickers, purged_rows = (
+            db.prices.purge_invalid_unknown_generations()
+            if args.purge_invalid_unknown
+            else (0, 0)
+        )
         print(f"legacy prices table: {'absent' if legacy_rows is None else f'dropped ({legacy_rows} rows)'}")
         print(f"unserved price generations: {generations} removed ({value_rows} value rows)")
-        if legacy_rows is None and not generations and not value_rows:
+        if args.purge_invalid_unknown:
+            print(
+                f"invalid unknown generations: {purged_tickers} ticker(s) purged "
+                f"({purged_rows} value rows)"
+            )
+        if (
+            legacy_rows is None
+            and not generations
+            and not value_rows
+            and not purged_tickers
+            and not purged_rows
+        ):
             return 0
         db.conn.execute("CHECKPOINT")
         if not args.no_publish:

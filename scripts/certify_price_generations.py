@@ -92,6 +92,7 @@ def _read_certifications(connection):
                     dividends_by_ticker.get(
                         ticker, pd.DataFrame(columns=["ex_date", "cash_amount"])
                     ),
+                    min_rows=2,
                 ),
                 "old_state": states.get(ticker, {
                     "generation_id": None,

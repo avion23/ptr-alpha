@@ -791,7 +791,9 @@ def recommend(
     active_price_status: dict | None = None
     try:
         try:
-            table, hyper, _ = score_as_of(episodes, decision)
+            table, hyper, _ = score_as_of(
+                episodes, decision, log_extreme_warnings=False
+            )
         except ValueError as error:
             # The ranked list is never withheld: without a score every edge
             # is 0 and stocks are ordered by their number of buyers.
@@ -961,7 +963,7 @@ def member_score_eval(
     sales = select_sources(sale_episodes, source_set)
     print(f"sources: {source_set.value} ({len(episodes)} episodes)")
     _print_diagnostic_warnings(episodes, active_price_status)
-    frames = walk_forward(episodes, sales=sales)
+    frames = walk_forward(episodes, sales=sales, log_extreme_warnings=False)
     stocks = frames["stocks"]
     report("1 member persistence: member-month Q1 on z-score of posterior mean, pp per SD",
            fama_macbeth, frames["members"], "x_score", standardise=True, lag=lag)
@@ -978,7 +980,7 @@ def member_score_eval(
     report("3 stock adding-up, stocks with >= 2 distinct buyers",
            pooled_slope, stocks.loc[stocks["n_buyers"] >= 2] if len(stocks) else stocks, "x")
     try:
-        h = split_half(episodes)
+        h = split_half(episodes, log_extreme_warnings=False)
     except ValueError as error:
         print(f"  4 split-half persistence: not estimable ({error})")
         return

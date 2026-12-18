@@ -742,13 +742,29 @@ def extend_generations(
         for (day, close), o_val, h_val, l_val, v_val in zip(
             ordered.items(), o_vals, h_vals, l_vals, v_vals
         ):
+            close_val = float(close)
+            if not math.isfinite(close_val) or close_val <= 0:
+                raise ValueError(
+                    f"{ticker} ({generation}) on {pd.Timestamp(day).date()}: "
+                    f"{PRICE_BASIS} requires finite positive close"
+                )
             factor = factors.get(day, np.nan)
+            factor_val = float(factor) if pd.notna(factor) else None
+            if (
+                factor_val is None
+                or not math.isfinite(factor_val)
+                or factor_val <= 0
+            ):
+                raise ValueError(
+                    f"{ticker} ({generation}) on {pd.Timestamp(day).date()}: "
+                    f"{PRICE_BASIS} requires finite positive adjustment_factor"
+                )
             values[(str(ticker), str(generation), pd.Timestamp(day).date())] = (
                 ticker,
                 generation,
                 pd.Timestamp(day).date(),
-                float(close),
-                float(factor) if pd.notna(factor) else None,
+                close_val,
+                factor_val,
                 PRICE_BASIS,
                 o_val,
                 h_val,
@@ -2364,7 +2380,12 @@ def _price_provider_alias(ticker: str, resolver: TickerResolver) -> str | None:
     if normalized in _PRICE_PROVIDER_ALIAS_MAP:
         return _PRICE_PROVIDER_ALIAS_MAP[normalized]
     rename = resolver.RENAME_MAP.get(normalized)
-    return rename[0] if rename else None
+    if rename:
+        return rename[0]
+    resolution = resolver.resolve(normalized)
+    if resolution.status == "class_share" and resolution.price_symbol != normalized:
+        return resolution.price_symbol
+    return None
 
 
 def _resolve_tickers(all_tickers: list[str]) -> tuple[dict, dict]:
@@ -2655,6 +2676,9 @@ def certify_price_generations(
                     counts["unknown"] += 1
                     if old_status is Comparability.COMPARABLE:
                         counts["demoted"] += 1
+        PriceRepository(conn).prune_unserved_price_generations(
+            target_tickers, _in_transaction=True
+        )
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")

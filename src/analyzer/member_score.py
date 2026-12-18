@@ -453,7 +453,6 @@ def add_returns(
     out["q1_terminal_exit"] = pd.to_datetime(pd.Series(terminal_exits, index=out.index))
     out["q1_window_status"] = window_statuses
     out["q1_exclusion_reason"] = exclusion_reasons
-    extreme_return_diagnostics(out, log_warning=True)
     return out
 
 
@@ -800,7 +799,9 @@ def member_posteriors(units: pd.DataFrame, hyper: dict) -> pd.DataFrame:
     return table
 
 
-def fit_model(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
+def fit_model(
+    episodes: pd.DataFrame, t, *, log_extreme_warnings: bool = True
+) -> tuple[pd.DataFrame, dict]:
     """(member-month units, hyperparameters incl. winsor limits) known at decision time ``t``.
 
     Everything comes from episodes disclosed and matured strictly before ``t``.
@@ -810,7 +811,9 @@ def fit_model(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict]:
     if matured.empty:
         raise ValueError(f"no matured episodes before {pd.Timestamp(t).date()}")
     limits = winsor_limits(matured["q1"])
-    extreme_return_diagnostics(matured, limits=limits, log_warning=True)
+    extreme_return_diagnostics(
+        matured, limits=limits, log_warning=log_extreme_warnings
+    )
     units = member_months(matured, limits)
     hyper = estimate_hyperparameters(units) | {"winsor_low": limits[0], "winsor_high": limits[1]}
     return units, hyper
@@ -839,7 +842,9 @@ def episode_counts(episodes: pd.DataFrame, t) -> dict[str, int]:
 INACTIVE_AFTER = pd.DateOffset(months=24)
 
 
-def score_as_of(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict, dict]:
+def score_as_of(
+    episodes: pd.DataFrame, t, *, log_extreme_warnings: bool = True
+) -> tuple[pd.DataFrame, dict, dict]:
     """Posterior table, hyperparameters and diagnostics at decision time ``t``.
 
     The table is ranked by posterior mean, best first, and carries
@@ -847,7 +852,9 @@ def score_as_of(episodes: pd.DataFrame, t) -> tuple[pd.DataFrame, dict, dict]:
     before ``t``). Raises ValueError when no hyperparameters can be estimated.
     """
     t = pd.Timestamp(t)
-    units, hyper = fit_model(episodes, t)
+    units, hyper = fit_model(
+        episodes, t, log_extreme_warnings=log_extreme_warnings
+    )
     table = member_posteriors(units, hyper)
     last = episodes.loc[episodes["disclosure_date"] < t].groupby("person_id")["disclosure_date"].max()
     table["last_disclosure"] = last.reindex(table.index)

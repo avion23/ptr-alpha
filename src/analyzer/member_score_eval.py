@@ -173,7 +173,10 @@ def _bucket_indices_by_month(month_ints: np.ndarray) -> dict[int, np.ndarray]:
 
 
 def walk_forward(
-    episodes: pd.DataFrame, sales: pd.DataFrame | None = None
+    episodes: pd.DataFrame,
+    sales: pd.DataFrame | None = None,
+    *,
+    log_extreme_warnings: bool = True,
 ) -> dict[str, pd.DataFrame]:
     """Monthly cross-sections for checks 1-3, each scored with the model known at the month start.
 
@@ -188,7 +191,7 @@ def walk_forward(
     """
     ok_mask = (episodes["q1_status"] == ReturnStatus.OK.value).to_numpy()
     priced = episodes.loc[ok_mask]
-    extreme_return_diagnostics(priced, log_warning=True)
+    extreme_return_diagnostics(priced, log_warning=log_extreme_warnings)
     ok_tx_months = _month_ordinals(priced["transaction_date"])
     ok_disc_idx = pd.DatetimeIndex(priced["disclosure_date"])
     if ok_disc_idx.tz is not None:
@@ -377,7 +380,9 @@ def walk_forward(
     return {"members": stack(members), "followers": stack(followers), "stocks": stack(stocks)}
 
 
-def split_half(episodes: pd.DataFrame) -> dict:
+def split_half(
+    episodes: pd.DataFrame, *, log_extreme_warnings: bool = True
+) -> dict:
     """Do a member's earlier months predict the same member's later months?
 
     Units are the member-months of all priced episodes, winsorised at the limits
@@ -392,7 +397,9 @@ def split_half(episodes: pd.DataFrame) -> dict:
     if priced.empty:
         raise ValueError("no priced episodes")
     limits = winsor_limits(priced["q1"])
-    extreme_return_diagnostics(priced, limits=limits, log_warning=True)
+    extreme_return_diagnostics(
+        priced, limits=limits, log_warning=log_extreme_warnings
+    )
     units = member_months(priced, limits)
     hyper = estimate_hyperparameters(units)
     units = units.assign(

@@ -465,19 +465,34 @@ def select_eligible_assets(
         if token in RESERVED_NON_EQUITY_TOKENS:
             excluded.setdefault("reserved_non_equity", []).append(token)
             continue
-        if resolver.resolve(token).status == "quarantined":
+        resolution = resolver.resolve(token)
+        if resolution.status == "quarantined":
             excluded.setdefault("quarantined_or_suspicious", []).append(token)
             continue
         if token in TickerResolver.RENAME_MAP:
             # Report-only: the token stays eligible under its filed spelling.
             # The price source maps it to the successor provider symbol and
             # materializes BOTH columns, so pre-rename history remains
-            # evaluable under the contemporaneous symbol. Substituting the
-            # successor here would defeat that and freeze the old column.
+            # evaluable under the contemporaneous symbol. Also ensure the
+            # successor symbol is in eligible so --merge-into merges and
+            # certifies BOTH columns into canonical.
             successor = TickerResolver.RENAME_MAP[token][0]
             excluded.setdefault("renamed_resolves_via_successor", []).append(
                 f"{token}->{successor}"
             )
+            if successor not in seen:
+                seen.add(successor)
+                eligible.append(successor)
+        elif (
+            resolution.status == "class_share"
+            and resolution.price_symbol != token
+            and resolution.price_symbol not in seen
+        ):
+            # Include the hyphenated Yahoo/DoltHub class-share symbol alongside
+            # the raw dot spelling so --merge-into promotes and certifies the
+            # canonical resolved symbol read by prepare_trades/member_score.
+            seen.add(resolution.price_symbol)
+            eligible.append(resolution.price_symbol)
         eligible.append(token)
     if include_benchmark and BENCHMARK_TICKER not in eligible:
         eligible.append(BENCHMARK_TICKER)

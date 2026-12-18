@@ -56,26 +56,33 @@ The difference between horizons is not statistically established (see "Results")
 
 A fixed horizon is used instead of the member's realised round trip (buy to next sale) because the exit date depends on the return: members who sell winners early and keep losers show "persistent" round-trip returns without any information (split-half correlation 0.60 when only sold positions are counted, 0.22 when unsold ones are marked at 365 days).
 
-## Member score (two-level empirical Bayes)
+## Member score (two-level empirical Bayes, Scaled-Bartlett GLS)
 
-For member i and month m with k_im tickers bought:
+For member i with n_i member-months at integer calendar month ordinals m_1 < ... < m_{n_i} and k_{i,a} distinct tickers bought in month m_a:
 
-- x_im | theta_i ~ N(theta_i, s_u^2 + s_e^2 / k_im)
+- x_i | theta_i ~ N(theta_i 1, R_i)
 - theta_i ~ N(mu, tau^2)
+- sd_{i,a} = sqrt(s_u^2 + s_e^2 / k_{i,a})
+- (R_i)_{ab} = sd_{i,a} sd_{i,b} ((1 - c_1) I_{ab} + c_1 (K_H)_{ab})
+- (K_H)_{ab} = max(0, 1 - |m_a - m_b| / H),   H = overlap_lag(horizon_days) = max(1, ceil(horizon_days / 30))
 
 s_e^2 is the variance of one purchase around its member-month mean; s_u^2 is the variance of a shock shared by everything the member bought that month. The shared shock is measured: at 90 days the variance of a month's mean is 14.7 pp^2 for months with 100 or more purchases, where independent purchases would give 1.1. Treating rows as independent made a member's weight grow with the number of rows; that is what put members with hundreds of purchases at the top of the list.
 
-Posterior, with w_im = 1 / (s_u^2 + s_e^2 / k_im) and W_i = sum over months of w_im:
+Overlap adjustment (`c_1` in `[0, 0.999]`): member-months of one member whose `H`-month return windows overlap (`H = 6` at 180 days) are correlated even given `theta_i` (on snapshot `49569500`, residual lag correlations decay linearly to zero at lag 6: `+0.174, +0.148, +0.099, +0.079, +0.046, -0.008`). By Bochner's theorem `K_H` is positive semidefinite for any irregular integer month spacing, and bounding `c_1 <= 0.999` keeps `R_i` strictly positive definite (`lambda_min >= 0.001` on the correlation matrix, including duplicate months). When `H = 1` or `c_1 = 0`, `R_i` reduces identically to `diag(s_u^2 + s_e^2 / k_{i,a})` (the earlier IID model).
 
-- m_i = mu + tau^2 * sum_m w_im (x_im - mu) / (1 + tau^2 W_i)
+Posterior via Sherman-Morrison + Cholesky on the scale-invariant correlation matrix `C_i = (1 - c_1) I + c_1 K_H`, with `z_i = R_i^{-1} 1`, `W_i = 1^T z_i`, `r_i = x_i - mu 1`, `b_i = 1^T R_i^{-1} r_i`:
+
+- log|Sigma_i| = log|R_i| + log(1 + tau^2 W_i)
+- r_i^T Sigma_i^{-1} r_i = r_i^T R_i^{-1} r_i - tau^2 b_i^2 / (1 + tau^2 W_i)
+- m_i = mu + tau^2 b_i / (1 + tau^2 W_i)
 - v_i = tau^2 / (1 + tau^2 W_i)
-- shrink_i = tau^2 W_i / (1 + tau^2 W_i), the share of (ybar_i - mu) the posterior keeps
+- shrink_i = tau^2 W_i / (1 + tau^2 W_i), the share of `(ybar_i - mu)` the posterior keeps, with GLS mean `ybar_i = mu + b_i / W_i`
 
-One month's weight is capped at 1/s_u^2 however many rows it holds, so evidence grows with months traded.
+One month's weight is capped at `1 / s_u^2` however many rows it holds, and overlapping months add diminishing independent evidence, so evidence grows with non-overlapping windows traded.
 
-Hyperparameters, from the units matured before t: s_e^2 is the pooled within-member-month variance; mu, tau^2 and s_u^2 maximise the marginal likelihood of the member-month means (theta integrated out; bounded L-BFGS from a fixed start, deterministic). When the maximum is at tau^2 = 0 the data shows no difference between members: every posterior equals mu, every edge is 0, and `recommend` orders stocks by number of buyers and says so. The same happens when nothing can be estimated.
+Hyperparameters, from the units matured before t: `s_e^2` is the pooled within-member-month variance; `mu`, `tau^2`, `s_u^2`, and `c_1` maximise the Scaled-Bartlett GLS marginal likelihood of the member-month means (theta integrated out; dimensionless rescaling, exact analytical gradients, bounded L-BFGS-B from two deterministic starts `c_1 = 0.0` and `c_1 = 0.3`). When the maximum is at `tau^2 = 0` (below `1e-6 * var(x)`) the data shows no difference between members: every posterior equals `mu`, every edge is 0, and `recommend` orders stocks by number of buyers and says so. The same happens when nothing can be estimated.
 
-Approximations: member-months of one member whose 180-day windows overlap are treated as independent given theta_i, which overstates tau (the split-half check shows by how much); the winsor limits cap large wins.
+Approximations: `c_1` assumes a single shared Bartlett correlation parameter across members and ticker counts (cross-member market correlation within the same calendar month is not modelled); the winsor limits cap large wins. Note: `cli.py` currently invokes `score_as_of`, `walk_forward`, and `split_half` with their default `horizon_days = 180` (`H = 6`).
 
 ## Options
 
@@ -85,14 +92,14 @@ Delta-one: no premium, strike or expiry enters the score (leverage inflated the 
 
 Stock k has unknown excess return alpha_k with prior N(a0, s0^2); member i's propensity to buy k is log-linear in alpha_k, so alpha_k | {i buys} ~ N(a0 + (theta_i - a0), s0^2), and for buyers who act independently given alpha_k the shifts add. a0 = mu, s0^2 = s_u^2 + s_e^2.
 
-With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long purchases, active put purchases (a member whose net side on the stock is negative) and sales:
+With A_buy, A_put and A_sell the stocks-by-members 0/1 matrices of active long purchases, active put purchases (a member whose net side on the stock is negative) and sales, and net linear coefficient `c_{ki} = (A_buy)_{ki} - (A_put)_{ki} - (A_sell)_{ki} * I(m_i > mu)`:
 
 - edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0)
 - expected_excess = mu + edge
-- edge variance = (A_buy + A_put) v + A_sell (v where m > mu)
+- edge variance = sum_i c_{ki}^2 v_i
 - P(alpha_k > mu | trades) = Phi(edge / sqrt(s0^2 + edge variance))
 
-A member counts once per stock: long/put purchases aggregate via `net_side` (so equal call/stock and put purchases cancel), while active sales (`disclosure date <= as_of <= disclosure date + 90 days`, `ACTIVE_DAYS`) run in a separate loop (`sell_pairs_set`). An above-average seller adds `-(m - mu)` (canceling a positive buyer's mean in `edge`, while adding `var` to `edge_var` and keeping `n_buyers` incremented), whereas a below-average seller contributes `0` (so `edge = m - mu < 0` stays negative). Members without a posterior add `0`. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
+A member counts once per stock: long/put purchases aggregate via `net_side` (so equal call/stock and put purchases cancel), while active sales (`disclosure date <= as_of <= disclosure date + 90 days`, `ACTIVE_DAYS`) run in a separate loop (`sell_pairs_set`). An above-average seller adds `-(m - mu)` (so if the same above-average member both buys and sells the stock, `c_{ki} = 0`: both `edge` and `edge_var` cancel to `0`, while `n_buyers` stays incremented; if a put buyer also sells, `c_{ki} = -2` and `edge_var` gets `4 v_i`), whereas a below-average seller contributes `0` (so `edge = m - mu < 0` stays negative). Members without a posterior add `0`. `recommend` is strictly read-only, lists stocks with at least one active buyer ordered by edge then by number of buyers, and prints `expected_excess` (`mu + edge`) alongside `edge`.
 
 Each line shows `entry_ref` (mean across members with positive-side episodes of their mean entry close), `current` (last adjusted close on or before `as_of`), and `below_entry` (`current <= entry_ref`). This flags stocks trading at or below members' entry prices; ranking stays ordered by `edge`.
 
@@ -105,11 +112,22 @@ Assumptions: buyers are independent given the stock (herding overcounts; check 3
 1. Member persistence. Each member's mean winsorised Q1 over the month's purchases, regressed across members on the z-score of the posterior mean. Fama-MacBeth mean of monthly slopes, Newey-West lag 6 (months of window overlap). Reported with each member counting once per month, and with each member-month weighted by its model precision 1 / (s_u^2 + s_e^2 / k). Months with fewer than 10 members or with tau^2 = 0 are skipped and counted.
 2. Follower capture. The same with Q2 and the disclosure month.
 3. Calibration and adding-up in pp per pp (1 under the model): pooled regression with month fixed effects, month-clustered standard errors. Calibration uses the member cross-sections; adding-up uses, per month and stock, `stock_signal` including sales bucketed by `transaction_date` calendar month (`member_score_eval.walk_forward`), regressed against the mean over distinct buyers of each buyer's mean winsorised underlying excess return, for all stocks and for stocks with at least two buyers.
-4. Split-half. Members with at least 5 traded months in each half: correlation of the mean of the first half of their months with the mean of the rest, next to the model-implied value.
+4. Split-half (purged). For each member with sorted month ordinals `m_0 < ... < m_{n-1}` and `cut = n // 2`, half 1 is `m[:cut]` and half 2 is the months satisfying `m >= m[cut - 1] + H` where `H = overlap_lag(horizon_days)` (`H = 6` at 180 days), dropping any member with fewer than `5` traded months on either side of the purge gap (so zero return windows overlap across the cut). Reports cross-member Pearson and Spearman correlations of the two half means next to the exact GLS model-implied correlation `(tau^2 + w_1^T R_i w_2) / sqrt((tau^2 + w_1^T R_i w_1)(tau^2 + w_2^T R_i w_2))` (where `w_1^T R_i w_2 = 0` once purged).
 
-## Current live run (2026-11-28, snapshot `04477649`)
+## Current live run (2026-12-18, snapshot `49569500`, Scaled-Bartlett GLS + purged split-half)
 
-- **Data quality (purchase rows with person id, resolved ticker, and price series):** `55,185` of `79,138` (`69.7%`); electronic House + Senate `26,744` of `35,449` (`75.4%`), scanned House `28,441` of `43,689` (`65.1%`). Eligible purchases `57,196` -> `49,748` episodes (`24,991` electronic, `24,757` scanned-only).
+- **Data quality (purchase rows with person id, resolved ticker, and price series):** `54,636` of `79,463` (`68.8%`); electronic House + Senate `26,032` of `35,557` (`73.2%`), scanned House `28,604` of `43,906` (`65.1%`); rows without: person id `0`, resolved ticker `22,697`, price series `24,827`. Eligible purchases `56,580` -> `49,242` episodes (`24,349` electronic, `24,893` scanned-only).
+- **SPY fallback (`--benchmark sector`):** `3,258` of `49,242` episodes (`6.6%`; electronic `2,160` of `24,349`, `8.9%`). Remaining fallback limits: foreign OTC equities without EDGAR SIC codes, delisted tickers with EDGAR gaps, BDCs/CEFs/funds, ETF options, and non-point-in-time current EDGAR SIC assignments.
+- **Default (`--sources all`, `--benchmark sector`, 180d, `--as-of 2026-12-18`):** `mu = -0.618 pp`, `tau = 0.000 pp` (down from IID `1.488 pp`), member-month shock `3.258 pp`, single purchase `20.237 pp`, `c_1 = 0.257` (`H = 6`, `Delta NLL = -102.25` nats vs IID), winsor `[-55.68, 71.06]`, `267` persons / `4,613` member-months, `between_member_variance_detected = False`; `692` active purchases (`4` call, `0` put), `937` active sales, `525` stocks (`345` listed, `180` seller/put-only hidden). Walk-forward validity: `117` of `132` months collapse to `tau = 0` (`no score spread`); on the `15` early residual months persistence is `-2.171 pp/SD` (SE `0.315`, `t -6.90`), precision-weighted `-1.470` (SE `0.319`), follower `-0.990` (SE `0.252`), follower PW `-0.941` (SE `0.388`), calibration `-1.423` (SE `0.393`), stock adding-up `-0.978` (SE `0.361`), `>= 2` buyers `-0.044` (SE `0.239`). Purged split-half (`105` members, `23` dropped by `H = 6` purge): Pearson `0.120` (`[-0.073, 0.305]`), Spearman `0.068` (`[-0.126, 0.256]`), implied `0.000` (vs unpurged IID `0.201 [0.028, 0.362]`, implied `0.154` across `128` members, `119` overlapping).
+- **All sources vs SPY (`--sources all`, `--benchmark spy`, 180d):** `mu = -0.813 pp`, `tau = 0.000 pp` (down from IID `2.593 pp`), member-month shock `4.870 pp`, single purchase `21.046 pp`, `c_1 = 0.304` (`Delta NLL = -127.51` nats vs IID), winsor `[-54.58, 75.70]`, `detected = False`. Walk-forward: `120` of `132` months collapse to `tau = 0`; on the `12` remaining months persistence is `-1.713 pp/SD` (SE `1.635`), PW `-1.457` (SE `0.982`), follower `-0.986` (SE `0.765`), follower PW `-0.876` (SE `0.667`), calibration `-0.804` (SE `0.165`, `13` mo), adding-up `-0.615` (SE `0.154`), `>= 2` buyers `-0.172` (SE `0.097`). Purged split-half (`105` members, `23` dropped): Pearson `0.143` (`[-0.050, 0.326]`), Spearman `0.124` (`[-0.069, 0.309]`), implied `0.000` (vs unpurged IID `0.264 [0.095, 0.419]`, implied `0.294`).
+- **Electronic only (`--sources electronic`, `--benchmark sector`, 180d):** `mu = -0.595 pp`, `tau = 0.000 pp` (down from IID `1.523 pp`), member-month shock `3.691 pp`, single purchase `21.215 pp`, `c_1 = 0.251`, winsor `[-56.80, 76.47]`, `226` persons / `3,618` member-months, `detected = False`. Walk-forward: only `5` usable months (checks 1 and 2 not estimable); calibration `1.887` (SE `0.199`, `5` mo), adding-up `0.983` (SE `0.251`, `5` mo), `>= 2` buyers `-2.603` (SE `0.228`, `4` mo). Purged split-half (`83` members, `21` dropped): Pearson `0.092` (`[-0.126, 0.302]`), Spearman `0.077` (`[-0.141, 0.288]`), implied `0.000` (vs unpurged IID `0.184 [-0.009, 0.363]`, implied `0.136`).
+
+Baseline comparison on the same snapshot `49569500` (IID, unpurged `split_half`, before Scaled-Bartlett GLS):
+- `all`, `sector`: `tau 1.488 pp`, persistence `+0.231` (SE `0.310`, `119` mo), PW `-0.182` (SE `0.202`), follower `+0.016` (SE `0.230`), calibration `-0.396` (SE `0.365`), adding-up `-0.390` (SE `0.191`), `>= 2` `-0.203` (SE `0.329`), split-half `0.201` (`[0.028, 0.362]`, implied `0.154`, `128` members).
+- `all`, `spy`: `tau 2.593 pp`, persistence `+0.874` (SE `0.451`, `125` mo), PW `+0.483` (SE `0.353`), follower `+0.658` (SE `0.298`), calibration `+0.446` (SE `0.340`), adding-up `+0.018` (SE `0.153`), `>= 2` `-0.165` (SE `0.237`), split-half `0.264` (`[0.095, 0.419]`, implied `0.294`, `128` members).
+- `electronic`, `sector`: `tau 1.523 pp`, persistence `+0.531` (SE `0.361`, `101` mo), PW `+0.060` (SE `0.229`), follower `+0.228` (SE `0.286`), calibration `+0.300` (SE `0.463`), adding-up `-0.177` (SE `0.324`), `>= 2` `+0.561` (SE `0.544`), split-half `0.184` (`[-0.009, 0.363]`, implied `0.136`, `104` members).
+
+Previous live run (2026-11-28, snapshot `04477649`, IID, unpurged `split_half`):
 - **Default (`--sources all`, `--benchmark sector`, 180d, `--as-of 2026-11-28`):** `mu = -0.751 pp`, `tau = 1.620 pp`, member-month shock `3.194 pp`, single purchase `20.112 pp`, winsor `[-55.38, 70.67]`; `675` active purchases (`7` call options), `991` active sales, `549` stocks (`341` listed, `208` seller/put-only hidden). Walk-forward validity: persistence `+0.417 pp/SD` (SE `0.317`, `121` months), precision-weighted `-0.054` (SE `0.208`); follower capture `+0.177` (SE `0.254`); calibration `-0.145` (SE `0.340`); stock adding-up `-0.292` (SE `0.177`); split-half `0.057` (`[-0.114, 0.224]`, implied `0.172`).
 - **Electronic only (`--sources electronic`, `--benchmark sector`, 180d):** `mu = -0.733 pp`, `tau = 1.675 pp`; persistence `+0.517 pp/SD` (SE `0.367`), precision-weighted `+0.041` (SE `0.245`), calibration `0.050` (SE `0.325`), split-half `0.035` (implied `0.153`). Health (`scripts/doctor.py`): `3/3 PASS` (`1.8%` frozen price series vs `10%` limit; `4,583` comparable).
 

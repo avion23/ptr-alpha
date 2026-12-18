@@ -17,20 +17,26 @@ starting 8 or 9). ``SourceSet`` selects which episodes a run uses; the default
 leaves scanned episodes out (measured reason in docs/core-algorithm.md, "Data
 source").
 
-Member model (two-level normal, empirical Bayes). The unit is a member-month:
-x_im = mean winsorised Q1 of the k_im distinct tickers member i bought in
-calendar month m (several buys of one ticker in the month are averaged first).
+Member model (two-level normal, empirical Bayes, Scaled-Bartlett GLS). The unit
+is a member-month: x_im = mean winsorised Q1 of the k_im distinct tickers member
+i bought in calendar month m (several buys of one ticker in the month are
+averaged first).
 
-    x_im | theta_i ~ N(theta_i, s_u^2 + s_e^2 / k_im),   theta_i ~ N(mu, tau^2)
+    x_i | theta_i ~ N(theta_i 1, R_i),   theta_i ~ N(mu, tau^2)
+    (R_i)_{ab} = sd_{i,a} sd_{i,b} ((1 - c_1) I_{ab} + c_1 K_H(|m_a - m_b|))
+    sd_{i,a} = sqrt(s_u^2 + s_e^2 / k_{i,a}),
+    K_H(d) = max(0, 1 - d / H),   H = max(1, ceil(horizon_days / 30))
 
 s_e^2 is the variance of one purchase around its member-month mean, s_u^2 the
-variance of a shock shared by all purchases a member makes in one month. The
-shared shock is measured, not assumed: a month with 100+ purchases has a mean
-whose variance is 13 times what independent purchases would give. Without it a
-member's evidence grows with the number of rows; with it, it grows with the
-number of months traded. Posterior: W_i = sum_m 1/(s_u^2 + s_e^2/k_im),
-m_i = mu + tau^2 sum_m (x_im - mu)/(s_u^2 + s_e^2/k_im) / (1 + tau^2 W_i),
-v_i = tau^2 / (1 + tau^2 W_i).
+variance of a shock shared by all purchases a member makes in one month, and
+c_1 in [0, 0.999] captures within-member correlation across overlapping H-month
+return windows (c_1 = 0 or H = 1 reduces identically to IID). The shared shock
+is measured, not assumed: a month with 100+ purchases has a mean whose variance
+is 13 times what independent purchases would give. Without it a member's
+evidence grows with the number of rows; with it, it grows with the number of
+non-overlapping windows traded. Posterior via Sherman-Morrison + Cholesky:
+z_i = R_i^{-1} 1, W_i = 1^T z_i, b_i = 1^T R_i^{-1} (x_i - mu 1),
+m_i = mu + tau^2 b_i / (1 + tau^2 W_i), v_i = tau^2 / (1 + tau^2 W_i).
 
 Stock model. Stock k has an unknown excess return alpha_k with prior
 N(a0, s0^2). Member i's propensity to buy k is log-linear in alpha_k, so
@@ -39,8 +45,9 @@ independent given alpha_k the shifts add. a0 := mu, s0^2 := s_u^2 + s_e^2.
 With A_buy, A_put and A_sell the stocks x members 0/1 matrices of active long
 purchases, active put purchases (members whose net side on the stock is
 negative) and sales (one entry per member and stock, however many rows the
-member filed): edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0),
-edge_var = (A_buy + A_put) v + A_sell (v where m > mu). A purchase or sale is
+member filed), and c_{ki} = (A_buy)_{ki} - (A_put)_{ki} - (A_sell)_{ki} I(m_i > mu):
+edge = A_buy (m - mu) - A_put (m - mu) - A_sell max(m - mu, 0),
+edge_var = sum_i c_{ki}^2 v_i. A purchase or sale is
 active while disclosure date <= as_of <= disclosure date + ACTIVE_DAYS. Members
 without a posterior contribute 0.
 """
@@ -76,7 +83,16 @@ logger = logging.getLogger(__name__)
 MEMBER_SOURCES = ("house_pdf", "gemini_ocr", "senate_efd")
 WINSOR_QUANTILES = (0.01, 0.99)
 ACTIVE_DAYS = 90
+OVERLAP_CORR_MAX = 0.999
 _EPISODE_KEY = ["person_id", "ticker", "transaction_date", "side"]
+_GLS_BUCKET_EDGES = (4, 8, 12, 16, 24, 36, 48, 64, 96, 128, 192, 256)
+
+
+def overlap_lag(horizon_days: int = HORIZON_DAYS) -> int:
+    """Months over which outcome windows of ``horizon_days`` overlap."""
+    if horizon_days < 1:
+        raise ValueError(f"horizon_days must be >= 1, got {horizon_days}")
+    return max(1, math.ceil(horizon_days / 30))
 
 
 class SourceSet(StrEnum):
@@ -588,6 +604,271 @@ def _month_ordinals(dates: pd.Series) -> np.ndarray:
     return idx.to_numpy(dtype="datetime64[M]").astype(np.int32)
 
 
+def _unit_month_ordinals(units: pd.DataFrame) -> np.ndarray:
+    """Extract integer month ordinals (months since 1970-01) from member-month units."""
+    col = units["month"]
+    if isinstance(col.dtype, pd.PeriodDtype):
+        return col.dt.asfreq("M").array.asi8.astype(np.int32)
+    return _month_ordinals(col)
+
+
+def _bartlett_offdiag(months: np.ndarray, lag: int) -> np.ndarray:
+    """Zero-diagonal Bartlett kernel B_{ab} = max(0, 1 - |m_a - m_b| / lag) for a != b."""
+    diff = np.abs(months[:, None].astype(np.int64) - months[None, :].astype(np.int64))
+    kernel = np.maximum(0.0, 1.0 - diff / float(lag))
+    np.fill_diagonal(kernel, 0.0)
+    return kernel
+
+
+def _build_gls_batches(
+    x: np.ndarray,
+    k: np.ndarray,
+    month_ord: np.ndarray,
+    member: np.ndarray,
+    n_persons: int,
+    lag: int,
+) -> dict:
+    """Partition members into isolated (O(1) IID) and batched overlapping (Cholesky) groups."""
+    order = np.lexsort((month_ord, member))
+    m_s = member[order]
+    mo_s = month_ord[order]
+    x_s = x[order]
+    k_s = k[order]
+
+    changed = np.empty(len(order), dtype=bool)
+    changed[0] = True
+    changed[1:] = m_s[1:] != m_s[:-1]
+    starts = np.flatnonzero(changed)
+    ends = np.empty(len(starts), dtype=np.int64)
+    ends[:-1] = starts[1:]
+    ends[-1] = len(order)
+    person_ids = m_s[starts]
+
+    iso_slices: list[slice] = []
+    iso_persons: list[int] = []
+    ov_groups: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]] = {}
+
+    for p_id, start, end in zip(person_ids.tolist(), starts.tolist(), ends.tolist()):
+        length = end - start
+        mo = mo_s[start:end]
+        if lag <= 1 or length < 2 or not bool((mo[1:] - mo[:-1] < lag).any()):
+            iso_slices.append(slice(start, end))
+            iso_persons.append(p_id)
+            continue
+        bucket = next((edge for edge in _GLS_BUCKET_EDGES if length <= edge), length)
+        ov_groups.setdefault(bucket, []).append((p_id, x_s[start:end], k_s[start:end], mo))
+
+    if iso_slices:
+        iso_idx = np.concatenate([np.arange(sl.start, sl.stop, dtype=np.int64) for sl in iso_slices])
+        iso_x = x_s[iso_idx]
+        iso_k = k_s[iso_idx]
+        iso_mem_raw = m_s[iso_idx]
+        iso_person_arr = np.asarray(iso_persons, dtype=np.int64)
+        # Compact local member indices 0..len(iso_person_arr)-1 for bincount.
+        lookup = np.full(n_persons, -1, dtype=np.int64)
+        lookup[iso_person_arr] = np.arange(len(iso_person_arr), dtype=np.int64)
+        iso_local_mem = lookup[iso_mem_raw]
+    else:
+        iso_x = np.empty(0, dtype=np.float64)
+        iso_k = np.empty(0, dtype=np.float64)
+        iso_local_mem = np.empty(0, dtype=np.int64)
+        iso_person_arr = np.empty(0, dtype=np.int64)
+
+    batches = []
+    for bucket in sorted(ov_groups):
+        entries = ov_groups[bucket]
+        size = max(len(e[1]) for e in entries)
+        m_cnt = len(entries)
+        x_pad = np.zeros((m_cnt, size), dtype=np.float64)
+        k_pad = np.ones((m_cnt, size), dtype=np.float64)
+        mask = np.zeros((m_cnt, size), dtype=bool)
+        b_mat = np.zeros((m_cnt, size, size), dtype=np.float64)
+        p_arr = np.empty(m_cnt, dtype=np.int64)
+        for row, (p_id, xi, ki, mi) in enumerate(entries):
+            n_i = len(xi)
+            p_arr[row] = p_id
+            x_pad[row, :n_i] = xi
+            k_pad[row, :n_i] = ki
+            mask[row, :n_i] = True
+            b_mat[row, :n_i, :n_i] = _bartlett_offdiag(mi, lag)
+        eye = np.broadcast_to(np.eye(size, dtype=np.float64), (m_cnt, size, size)).copy()
+        batches.append(
+            {
+                "persons": p_arr,
+                "x": x_pad,
+                "k": k_pad,
+                "mask": mask,
+                "b_mat": b_mat,
+                "eye": eye,
+            }
+        )
+
+    return {
+        "n_persons": n_persons,
+        "lag": lag,
+        "iso_x": iso_x,
+        "iso_k": iso_k,
+        "iso_local_mem": iso_local_mem,
+        "iso_persons": iso_person_arr,
+        "batches": batches,
+    }
+
+
+def _gls_evaluate(
+    parameters, gls_data: dict, episode_var: float, *, need_grad: bool = True
+) -> tuple[float, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Evaluate Scaled-Bartlett GLS NLL, analytical gradient, and optional (W, b) per person."""
+    mu, tau2, month_var, c1 = parameters
+    nll = 0.0
+    d_mu = 0.0
+    d_tau2 = 0.0
+    d_month_var = 0.0
+    d_c1 = 0.0
+
+    n_persons = gls_data["n_persons"]
+    w_all = np.empty(n_persons, dtype=np.float64) if not need_grad else None
+    b_all = np.empty(n_persons, dtype=np.float64) if not need_grad else None
+
+    iso_x = gls_data["iso_x"]
+    if len(iso_x):
+        iso_k = gls_data["iso_k"]
+        iso_mem = gls_data["iso_local_mem"]
+        n_iso = len(gls_data["iso_persons"])
+        variance = month_var + episode_var / iso_k
+        weight = 1.0 / variance
+        residual = iso_x - mu
+        total_weight = np.bincount(iso_mem, weights=weight, minlength=n_iso)
+        weighted_sum = np.bincount(iso_mem, weights=weight * residual, minlength=n_iso)
+        inv_g = 1.0 / (1.0 + tau2 * total_weight)
+        nll += 0.5 * float(
+            np.log(variance).sum()
+            + np.log1p(tau2 * total_weight).sum()
+            + (weight * residual * residual).sum()
+            - (tau2 * weighted_sum * weighted_sum * inv_g).sum()
+        )
+        if w_all is not None and b_all is not None:
+            w_all[gls_data["iso_persons"]] = total_weight
+            b_all[gls_data["iso_persons"]] = weighted_sum
+        if need_grad:
+            d_mu -= float((weighted_sum * inv_g).sum())
+            d_tau2 += 0.5 * float(((total_weight - weighted_sum * weighted_sum * inv_g) * inv_g).sum())
+            w2 = weight * weight
+            m_tilde = tau2 * weighted_sum * inv_g
+            centred = residual - m_tilde[iso_mem]
+            d_month_var += 0.5 * float(
+                weight.sum()
+                - (tau2 * inv_g * np.bincount(iso_mem, weights=w2, minlength=n_iso)).sum()
+                - (w2 * centred * centred).sum()
+            )
+
+    for batch in gls_data["batches"]:
+        mask = batch["mask"]
+        var = month_var + episode_var / batch["k"]
+        inv_v = np.where(mask, 1.0 / var, 0.0)
+        d = np.sqrt(inv_v)
+        r = np.where(mask, batch["x"] - mu, 0.0)
+        q = r * d
+        b_mat = batch["b_mat"]
+        c_mat = batch["eye"] + c1 * b_mat
+        chol = np.linalg.cholesky(c_mat)
+        logdet_c = 2.0 * np.log(np.diagonal(chol, axis1=-2, axis2=-1)).sum(axis=-1)
+        logdet_v = np.where(mask, np.log(var), 0.0).sum(axis=-1)
+        chol_inv = np.linalg.solve(chol, batch["eye"])
+        w_d = (chol_inv @ d[..., None])[..., 0]
+        w_q = (chol_inv @ q[..., None])[..., 0]
+        total_weight = (w_d * w_d).sum(axis=-1)
+        weighted_sum = (w_d * w_q).sum(axis=-1)
+        quad_r = (w_q * w_q).sum(axis=-1)
+        inv_g = 1.0 / (1.0 + tau2 * total_weight)
+
+        nll += 0.5 * float(
+            (logdet_v + logdet_c + np.log1p(tau2 * total_weight) + quad_r - tau2 * weighted_sum * weighted_sum * inv_g).sum()
+        )
+        if w_all is not None and b_all is not None:
+            w_all[batch["persons"]] = total_weight
+            b_all[batch["persons"]] = weighted_sum
+        if need_grad:
+            chol_inv_t = chol_inv.transpose(0, 2, 1)
+            d_tilde = (chol_inv_t @ w_d[..., None])[..., 0]
+            q_tilde = (chol_inv_t @ w_q[..., None])[..., 0]
+            z = d * d_tilde
+            u = d * q_tilde
+            m_tilde = tau2 * weighted_sum * inv_g
+            alpha = u - m_tilde[:, None] * z
+            centred = np.where(mask, r - m_tilde[:, None], 0.0)
+            d_mu -= float((weighted_sum * inv_g).sum())
+            d_tau2 += 0.5 * float(((total_weight - weighted_sum * weighted_sum * inv_g) * inv_g).sum())
+            d_month_var += 0.5 * float(
+                (inv_v * (1.0 - tau2 * inv_g[:, None] * z) - inv_v * alpha * centred).sum()
+            )
+            c_inv = chol_inv_t @ chol_inv
+            tr_cinv_b = (c_inv * b_mat).sum(axis=(-2, -1))
+            d_alpha = q_tilde - m_tilde[:, None] * d_tilde
+            b_dt = (b_mat @ d_tilde[..., None])[..., 0]
+            b_da = (b_mat @ d_alpha[..., None])[..., 0]
+            d_c1 += 0.5 * float(
+                (
+                    tr_cinv_b
+                    - tau2 * inv_g * (d_tilde * b_dt).sum(axis=-1)
+                    - (d_alpha * b_da).sum(axis=-1)
+                ).sum()
+            )
+
+    grad = np.array([d_mu, d_tau2, d_month_var, d_c1], dtype=np.float64)
+    return nll, grad, w_all, b_all
+
+
+def _gls_negative_log_likelihood_and_grad(
+    parameters, gls_data: dict, episode_var: float
+) -> tuple[float, np.ndarray]:
+    """Marginal likelihood and analytical gradient for Scaled-Bartlett GLS."""
+    nll, grad, _, _ = _gls_evaluate(parameters, gls_data, episode_var, need_grad=True)
+    return nll, grad
+
+
+def _gls_posteriors_arrays(
+    x: np.ndarray,
+    k: np.ndarray,
+    month_ord: np.ndarray,
+    member: np.ndarray,
+    n_persons: int,
+    hyper: dict,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact GLS posterior summaries indexed by local member code 0..n_persons-1.
+
+    Returns (ybar, shrink, posterior_mean, posterior_sd, p_informed, total_weight).
+    """
+    mu = float(hyper["mu"])
+    tau2 = float(hyper["tau2"])
+    month_var = float(hyper["month_var"])
+    episode_var = float(hyper["episode_var"])
+    c1 = float(hyper["overlap_corr"])
+    lag = int(hyper["overlap_lag"])
+
+    if lag <= 1 or c1 == 0.0:
+        variance = month_var + episode_var / k
+        weight = 1.0 / variance
+        total_weight = np.bincount(member, weights=weight, minlength=n_persons)
+        weighted_sum = np.bincount(member, weights=weight * (x - mu), minlength=n_persons)
+    else:
+        gls_data = _build_gls_batches(x, k, month_ord, member, n_persons, lag)
+        _, _, total_weight, weighted_sum = _gls_evaluate(
+            (mu, tau2, month_var, c1), gls_data, episode_var, need_grad=False
+        )
+        assert total_weight is not None and weighted_sum is not None
+
+    ybar = mu + weighted_sum / total_weight
+    shrink = tau2 * total_weight / (1.0 + tau2 * total_weight)
+    post_mean = mu + shrink * (ybar - mu)
+    if not hyper["between_member_variance_detected"]:
+        post_sd = np.full(n_persons, math.nan, dtype=np.float64)
+        p_informed = np.full(n_persons, math.nan, dtype=np.float64)
+    else:
+        post_sd = np.sqrt(tau2 / (1.0 + tau2 * total_weight))
+        p_informed = norm.cdf(post_mean / post_sd)
+    return ybar, shrink, post_mean, post_sd, p_informed, total_weight
+
+
 def _member_months_arrays(
     person_codes: np.ndarray,
     month_ints: np.ndarray,
@@ -705,11 +986,14 @@ def _estimate_hyperparameters_arrays(
     member: np.ndarray,
     n_persons: int,
     within_ss_sum: float,
+    month_ord: np.ndarray | None = None,
+    horizon_days: int = HORIZON_DAYS,
 ) -> dict:
     if not len(x) or not np.isfinite(x).all():
         raise ValueError("no finite member-month units")
     if n_persons < 2 or len(x) - n_persons < 1:
         raise ValueError(f"cannot estimate: {n_persons} persons, {len(x)} member-months")
+    lag = overlap_lag(horizon_days)
     within_df = float((k - 1).sum())
     episode_var = within_ss_sum / within_df if within_df > 0 else 0.0
     total_var = float(x.var(ddof=1))
@@ -717,90 +1001,151 @@ def _estimate_hyperparameters_arrays(
         raise ValueError("cannot estimate: member-month means do not vary")
     # month_var stays strictly positive so every unit variance is, even for k -> infinity.
     floor = 1e-6 * total_var
-    start = np.array(
-        [x.mean(), 0.1 * total_var, max(total_var - episode_var * float((1.0 / k).mean()), 0.1 * total_var)]
+    mean_x = float(x.mean())
+    month_start = max(total_var - episode_var * float((1.0 / k).mean()), 0.1 * total_var)
+
+    if lag > 1 and month_ord is None:
+        raise ValueError("month_ord is required when overlap_lag > 1")
+    gls_data = (
+        _build_gls_batches(x, k, month_ord, member, n_persons, lag)
+        if (lag > 1 and month_ord is not None)
+        else None
     )
-    fit = minimize(
-        _negative_log_likelihood_and_grad,
-        start,
-        args=(x, k, member, episode_var),
-        method="L-BFGS-B",
-        jac=True,
-        bounds=[(None, None), (0.0, None), (floor, None)],
-    )
-    mu, tau2, month_var = (float(value) for value in fit.x)
-    if not np.isfinite(fit.fun):
+    has_overlap = gls_data is not None and bool(gls_data["batches"])
+
+    if not has_overlap:
+        start = np.array([mean_x, 0.1 * total_var, month_start], dtype=np.float64)
+        fit = minimize(
+            _negative_log_likelihood_and_grad,
+            start,
+            args=(x, k, member, episode_var),
+            method="L-BFGS-B",
+            jac=True,
+            bounds=[(None, None), (0.0, None), (floor, None)],
+        )
+        mu, tau2, month_var = (float(value) for value in fit.x)
+        c1 = 0.0
+        best_fun = float(fit.fun)
+    else:
+        assert gls_data is not None
+        scale_sd = math.sqrt(total_var)
+        scales = np.array([scale_sd, total_var, total_var, 1.0], dtype=np.float64)
+
+        def scaled_nll_and_grad(u: np.ndarray) -> tuple[float, np.ndarray]:
+            nll, grad = _gls_negative_log_likelihood_and_grad(u * scales, gls_data, episode_var)
+            return nll, grad * scales
+
+        bounds = [(None, None), (0.0, None), (1e-6, None), (0.0, OVERLAP_CORR_MAX)]
+        starts = (
+            np.array([mean_x / scale_sd, 0.1, month_start / total_var, 0.0], dtype=np.float64),
+            np.array([mean_x / scale_sd, 0.05, month_start / total_var, 0.3], dtype=np.float64),
+        )
+        best_fit = None
+        for start in starts:
+            candidate = minimize(
+                scaled_nll_and_grad,
+                start,
+                method="L-BFGS-B",
+                jac=True,
+                bounds=bounds,
+            )
+            if np.isfinite(candidate.fun) and (best_fit is None or candidate.fun < best_fit.fun):
+                best_fit = candidate
+        if best_fit is None:
+            raise ValueError("cannot estimate: likelihood is not finite")
+        mu, tau2, month_var, c1 = (float(value) for value in (best_fit.x * scales))
+        best_fun = float(best_fit.fun)
+
+    if not np.isfinite(best_fun):
         raise ValueError("cannot estimate: likelihood is not finite")
     # A between-member variance below a millionth of the unit variance is zero.
     if tau2 < floor:
         tau2 = 0.0
+    if c1 < 1e-9:
+        c1 = 0.0
     return {
         "mu": mu,
         "tau2": tau2,
         "month_var": month_var,
         "episode_var": episode_var,
         "outcome_var": month_var + episode_var,
+        "overlap_corr": c1,
+        "overlap_lag": lag,
         "n_persons": n_persons,
         "n_units": len(x),
         "between_member_variance_detected": tau2 > 0,
     }
 
 
-def estimate_hyperparameters(units: pd.DataFrame) -> dict:
-    """mu, tau^2, s_u^2 (month_var) and s_e^2 (episode_var) from member-month units.
+def estimate_hyperparameters(units: pd.DataFrame, horizon_days: int = HORIZON_DAYS) -> dict:
+    """mu, tau^2, s_u^2 (month_var), s_e^2 (episode_var) and c_1 (overlap_corr).
 
     episode_var is the pooled variance of a ticker's outcome around its
-    member-month mean. mu, tau^2 and month_var maximise the marginal likelihood
-    of the member-month means with episode_var held fixed (bounded L-BFGS,
-    deterministic start). ``between_member_variance_detected`` is False when the
-    maximum is at tau^2 = 0: members cannot be told apart and no spread is
-    fabricated. Raises ValueError when the data cannot identify the variances.
+    member-month mean. mu, tau^2, month_var and overlap_corr maximise the
+    Scaled-Bartlett GLS marginal likelihood of the member-month means with
+    episode_var held fixed (bounded L-BFGS, deterministic starts, exact
+    analytical gradients). When ``overlap_lag(horizon_days) == 1`` or no member
+    has overlapping months, reduces identically to IID (``overlap_corr == 0``).
+    ``between_member_variance_detected`` is False when the maximum is at
+    tau^2 = 0: members cannot be told apart and no spread is fabricated. Raises
+    ValueError when the data cannot identify the variances.
     """
     x = units["y"].to_numpy(dtype=float)
     k = units["k"].to_numpy(dtype=float)
     if not len(x) or not np.isfinite(x).all():
         raise ValueError("no finite member-month units")
     member, people = pd.factorize(units["person_id"])
+    month_ord = _unit_month_ordinals(units)
     return _estimate_hyperparameters_arrays(
-        x, k, member, len(people), float(units["within_ss"].sum())
+        x,
+        k,
+        member,
+        len(people),
+        float(units["within_ss"].sum()),
+        month_ord=month_ord,
+        horizon_days=horizon_days,
     )
 
 
 def member_posteriors(units: pd.DataFrame, hyper: dict) -> pd.DataFrame:
     """Posterior of theta_i for every person with a unit, indexed by person_id.
 
-    Columns: n_months, n_episodes, ybar (precision-weighted mean of the
-    member's months), shrink (share of ybar - mu the posterior keeps),
-    posterior_mean (pp per horizon), posterior_sd, p_informed = P(theta_i > 0).
-    With tau^2 == 0 every posterior mean is mu and sd / p_informed are NaN.
+    Columns: n_months, n_episodes, ybar (GLS-weighted mean of the member's
+    months), shrink (share of ybar - mu the posterior keeps), posterior_mean
+    (pp per horizon), posterior_sd, p_informed = P(theta_i > 0). With
+    tau^2 == 0 every posterior mean is mu and sd / p_informed are NaN.
     """
-    mu, tau2 = hyper["mu"], hyper["tau2"]
-    weight = 1.0 / (hyper["month_var"] + hyper["episode_var"] / units["k"].to_numpy(dtype=float))
-    frame = pd.DataFrame(
-        {
-            "person_id": units["person_id"].to_numpy(),
-            "w": weight,
-            "wr": weight * (units["y"].to_numpy(dtype=float) - mu),
-            "n_episodes": units["n_episodes"].to_numpy(),
-        }
+    x = units["y"].to_numpy(dtype=float)
+    k = units["k"].to_numpy(dtype=float)
+    person_codes, people = pd.factorize(units["person_id"], sort=True)
+    month_ord = _unit_month_ordinals(units)
+    ybar, shrink, post_mean, post_sd, p_informed, _ = _gls_posteriors_arrays(
+        x, k, month_ord, person_codes, len(people), hyper
     )
-    grouped = frame.groupby("person_id")
-    table = grouped.agg(n_months=("w", "size"), n_episodes=("n_episodes", "sum"))
-    total_weight, weighted_sum = grouped["w"].sum(), grouped["wr"].sum()
-    table["ybar"] = mu + weighted_sum / total_weight
-    table["shrink"] = tau2 * total_weight / (1.0 + tau2 * total_weight)
-    table["posterior_mean"] = mu + table["shrink"] * (table["ybar"] - mu)
-    if not hyper["between_member_variance_detected"]:
-        table["posterior_sd"] = math.nan
-        table["p_informed"] = math.nan
-        return table
-    table["posterior_sd"] = np.sqrt(tau2 / (1.0 + tau2 * total_weight))
-    table["p_informed"] = norm.cdf(table["posterior_mean"] / table["posterior_sd"])
-    return table
+    n_months = np.bincount(person_codes, minlength=len(people))
+    n_episodes = np.bincount(
+        person_codes, weights=units["n_episodes"].to_numpy(dtype=np.int64), minlength=len(people)
+    ).astype(np.int64)
+    return pd.DataFrame(
+        {
+            "n_months": n_months,
+            "n_episodes": n_episodes,
+            "ybar": ybar,
+            "shrink": shrink,
+            "posterior_mean": post_mean,
+            "posterior_sd": post_sd,
+            "p_informed": p_informed,
+        },
+        index=pd.Index(people, name="person_id"),
+    )
 
 
 def fit_model(
-    episodes: pd.DataFrame, t, *, log_extreme_warnings: bool = True
+    episodes: pd.DataFrame,
+    t,
+    *,
+    horizon_days: int = HORIZON_DAYS,
+    log_extreme_warnings: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
     """(member-month units, hyperparameters incl. winsor limits) known at decision time ``t``.
 
@@ -815,7 +1160,10 @@ def fit_model(
         matured, limits=limits, log_warning=log_extreme_warnings
     )
     units = member_months(matured, limits)
-    hyper = estimate_hyperparameters(units) | {"winsor_low": limits[0], "winsor_high": limits[1]}
+    hyper = estimate_hyperparameters(units, horizon_days=horizon_days) | {
+        "winsor_low": limits[0],
+        "winsor_high": limits[1],
+    }
     return units, hyper
 
 
@@ -843,7 +1191,11 @@ INACTIVE_AFTER = pd.DateOffset(months=24)
 
 
 def score_as_of(
-    episodes: pd.DataFrame, t, *, log_extreme_warnings: bool = True
+    episodes: pd.DataFrame,
+    t,
+    *,
+    horizon_days: int = HORIZON_DAYS,
+    log_extreme_warnings: bool = True,
 ) -> tuple[pd.DataFrame, dict, dict]:
     """Posterior table, hyperparameters and diagnostics at decision time ``t``.
 
@@ -853,7 +1205,10 @@ def score_as_of(
     """
     t = pd.Timestamp(t)
     units, hyper = fit_model(
-        episodes, t, log_extreme_warnings=log_extreme_warnings
+        episodes,
+        t,
+        horizon_days=horizon_days,
+        log_extreme_warnings=log_extreme_warnings,
     )
     table = member_posteriors(units, hyper)
     last = episodes.loc[episodes["disclosure_date"] < t].groupby("person_id")["disclosure_date"].max()
@@ -985,35 +1340,44 @@ def stock_signal(
         put_lists: list[list[tuple[str, float, bool, bool]]] = [[] for _ in range(n_stocks)]
         sellers_lists: list[list[tuple[str, float, bool, bool]]] = [[] for _ in range(n_stocks)]
 
+        net_coef: dict[tuple[str, str], int] = {}
+
         for (p, t) in sorted(net_side):
             s = net_side[(p, t)]
             if s == 0:
                 continue
             i = stock_idx[t]
-            scored, d, var = member_stats.get(p, (False, 0.0, 0.0))
+            scored, d, _ = member_stats.get(p, (False, 0.0, 0.0))
             if scored:
                 n_scored[i] += 1
             else:
                 n_unscored[i] += 1
-            edge_var[i] += var
             if s > 0:
                 edge[i] += d
                 n_buyers[i] += 1
+                net_coef[(p, t)] = 1
                 buyers_lists[i].append((p, d, opt_all[(p, t)], scan_all[(p, t)]))
             else:
                 edge[i] -= d
                 n_put_buyers[i] += 1
+                net_coef[(p, t)] = -1
                 put_lists[i].append((p, d, opt_all[(p, t)], scan_all[(p, t)]))
 
         for p, t in sorted(sell_pairs_set):
             i = stock_idx[t]
-            _, d, var = member_stats.get(p, (False, 0.0, 0.0))
+            _, d, _ = member_stats.get(p, (False, 0.0, 0.0))
             sell_d = d if d > 0.0 else 0.0
             edge[i] -= sell_d
             if sell_d > 0.0:
-                edge_var[i] += var
+                net_coef[(p, t)] = net_coef.get((p, t), 0) - 1
             n_sellers[i] += 1
             sellers_lists[i].append((p, d, False, False))
+
+        # Var(sum_i c_i theta_i) = sum_i c_i^2 v_i so same-member buy+sell cancels to 0.
+        for (p, t), coef in net_coef.items():
+            if coef != 0:
+                _, _, var = member_stats.get(p, (False, 0.0, 0.0))
+                edge_var[stock_idx[t]] += (coef * coef) * var
 
         t_entry_sum = np.zeros(n_stocks, dtype=np.float64)
         t_entry_cnt = np.zeros(n_stocks, dtype=np.int64)

@@ -25,9 +25,11 @@ month, so no history window overlaps them.
    month-clustered standard errors: months in which the scores barely differ
    then carry little weight instead of an exploding monthly slope (the
    Fama-MacBeth form had a standard error of 2.4 to 11.6).
-4. Split-half. Each member with >= 5 traded months in each half: correlation
-   across members of the mean of the first half of their member-months with the
-   mean of the rest, next to the value the fitted model implies.
+4. Split-half. Each member with >= 5 traded months in each half separated by
+   a purge gap of H = overlap_lag(horizon_days) calendar months between the
+   last month of half 1 and the first month of half 2: correlation across
+   members of the mean of the first half of their member-months with the mean
+   of the purged second half, next to the exact GLS model-implied correlation.
 
 Months with fewer than MIN_MONTH_OBS points have no usable slope; they are
 skipped and counted, as are months without score spread (tau^2 == 0).
@@ -45,11 +47,14 @@ from analyzer.excess_return import HORIZON_DAYS, ReturnStatus
 from analyzer.member_score import (
     WINSOR_QUANTILES,
     _estimate_hyperparameters_arrays,
+    _gls_posteriors_arrays,
     _member_months_arrays,
     _month_ordinals,
+    _unit_month_ordinals,
     estimate_hyperparameters,
     extreme_return_diagnostics,
     member_months,
+    overlap_lag,
     stock_signal,
     winsor_limits,
 )
@@ -68,11 +73,6 @@ def newey_west_se(values: np.ndarray, lag: int) -> float:
     for k in range(1, min(lag, n - 1) + 1):
         variance += 2 * (1 - k / (lag + 1)) * float(centred[k:] @ centred[:-k]) / n
     return float(np.sqrt(max(variance, 0.0) / n))
-
-
-def overlap_lag(horizon_days: int = HORIZON_DAYS) -> int:
-    """Months over which outcome windows of ``horizon_days`` overlap."""
-    return max(1, math.ceil(horizon_days / 30))
 
 
 def fama_macbeth(
@@ -176,6 +176,7 @@ def walk_forward(
     episodes: pd.DataFrame,
     sales: pd.DataFrame | None = None,
     *,
+    horizon_days: int = HORIZON_DAYS,
     log_extreme_warnings: bool = True,
 ) -> dict[str, pd.DataFrame]:
     """Monthly cross-sections for checks 1-3, each scored with the model known at the month start.
@@ -247,7 +248,7 @@ def walk_forward(
             continue
         low, high = np.quantile(matured_q1, WINSOR_QUANTILES)
         limits = (float(low), float(high))
-        p_pm, _, y_pm, k_pm, _, within_ss_pm = _member_months_arrays(
+        p_pm, m_pm, y_pm, k_pm, _, within_ss_pm = _member_months_arrays(
             ok_person_codes[matured_mask],
             ok_tx_months[matured_mask],
             ok_ticker_codes[matured_mask],
@@ -256,22 +257,28 @@ def walk_forward(
         unique_persons, member_idx = np.unique(p_pm, return_inverse=True)
         try:
             hyper = _estimate_hyperparameters_arrays(
-                y_pm, k_pm.astype(np.float64), member_idx, len(unique_persons), float(within_ss_pm.sum())
+                y_pm,
+                k_pm.astype(np.float64),
+                member_idx,
+                len(unique_persons),
+                float(within_ss_pm.sum()),
+                month_ord=m_pm,
+                horizon_days=horizon_days,
             )
         except ValueError:
             continue
-        mu = hyper["mu"]
-        tau2 = hyper["tau2"]
         month_var = hyper["month_var"]
         episode_var = hyper["episode_var"]
         detected = hyper["between_member_variance_detected"]
 
-        weight = 1.0 / (month_var + episode_var / k_pm.astype(np.float64))
-        total_weight = np.bincount(member_idx, weights=weight)
-        weighted_sum = np.bincount(member_idx, weights=weight * (y_pm - mu))
-        ybar = mu + weighted_sum / total_weight
-        shrink = tau2 * total_weight / (1.0 + tau2 * total_weight)
-        post_mean_sub = mu + shrink * (ybar - mu)
+        _, _, post_mean_sub, post_sd_sub, _, _ = _gls_posteriors_arrays(
+            y_pm,
+            k_pm.astype(np.float64),
+            m_pm,
+            member_idx,
+            len(unique_persons),
+            hyper,
+        )
 
         # Lookup array indexed by ok_person_code; NaN marks unscored members.
         post_mean_by_code = np.full(n_people_total, math.nan, dtype=np.float64)
@@ -302,10 +309,6 @@ def walk_forward(
                     )
                 )
 
-            if detected:
-                post_sd_sub = np.sqrt(tau2 / (1.0 + tau2 * total_weight))
-            else:
-                post_sd_sub = np.full(len(unique_persons), math.nan, dtype=np.float64)
             table = pd.DataFrame(
                 {"posterior_mean": post_mean_sub, "posterior_sd": post_sd_sub},
                 index=people_arr[unique_persons],
@@ -380,42 +383,74 @@ def walk_forward(
     return {"members": stack(members), "followers": stack(followers), "stocks": stack(stocks)}
 
 
+def _scaled_bartlett_cov(months: np.ndarray, sd: np.ndarray, c1: float, lag: int) -> np.ndarray:
+    """Noise covariance R_{ab} = sd_a sd_b ((1 - c1) I_{ab} + c1 max(0, 1 - |m_a - m_b| / lag))."""
+    diff = np.abs(months[:, None].astype(np.int64) - months[None, :].astype(np.int64))
+    kernel = np.maximum(0.0, 1.0 - diff / float(lag))
+    corr = c1 * kernel
+    np.fill_diagonal(corr, 1.0)
+    return (sd[:, None] * sd[None, :]) * corr
+
+
 def split_half(
-    episodes: pd.DataFrame, *, log_extreme_warnings: bool = True
+    episodes: pd.DataFrame,
+    *,
+    horizon_days: int = HORIZON_DAYS,
+    log_extreme_warnings: bool = True,
 ) -> dict:
-    """Do a member's earlier months predict the same member's later months?
+    """Do a member's earlier months predict the same member's purged later months?
 
     Units are the member-months of all priced episodes, winsorised at the limits
-    of all of them. A member with >= 2 * MIN_HALF_MONTHS months contributes the
-    mean of its first n // 2 months and of the rest. Returns the cross-member
-    Pearson and Spearman correlations of the two means, each with a Fisher-z 95%
-    interval (SE 1 / sqrt(n - 3)), n members, and ``implied``: the correlation
-    the fitted model predicts, the mean over those members of
-    tau^2 / sqrt((tau^2 + V1) (tau^2 + V2)) with V the variance of a half mean.
+    of all of them. For each member with months m_0 < ... < m_{n-1} and
+    ``cut = n // 2``, half 1 is ``m[:cut]`` and half 2 is the months with
+    ``m >= m[cut - 1] + H`` where ``H = overlap_lag(horizon_days)`` so no return
+    window overlaps across the cut. Members need >= ``MIN_HALF_MONTHS`` months
+    on each side of the purge. Returns cross-member Pearson and Spearman
+    correlations with Fisher-z 95% intervals, n members, and ``implied``: the
+    mean over included members of the exact GLS correlation
+    ``(tau^2 + w1^T R w2) / sqrt((tau^2 + w1^T R w1) (tau^2 + w2^T R w2))``.
     """
     priced = episodes.loc[episodes["q1_status"] == ReturnStatus.OK.value]
     if priced.empty:
         raise ValueError("no priced episodes")
+    lag = overlap_lag(horizon_days)
     limits = winsor_limits(priced["q1"])
     extreme_return_diagnostics(
         priced, limits=limits, log_warning=log_extreme_warnings
     )
     units = member_months(priced, limits)
-    hyper = estimate_hyperparameters(units)
+    hyper = estimate_hyperparameters(units, horizon_days=horizon_days)
+    c1 = hyper["overlap_corr"]
+    tau2 = hyper["tau2"]
     units = units.assign(
-        variance=hyper["month_var"] + hyper["episode_var"] / units["k"]
-    ).sort_values(["person_id", "month"], kind="stable")
+        month_ord=_unit_month_ordinals(units),
+        sd=np.sqrt(hyper["month_var"] + hyper["episode_var"] / units["k"]),
+    ).sort_values(["person_id", "month_ord"], kind="stable")
     first, second, implied = [], [], []
+    dropped_by_purge = 0
     for _, member in units.groupby("person_id"):
         n = len(member)
         if n < 2 * MIN_HALF_MONTHS:
             continue
         cut = n // 2
-        first.append(member["y"].iloc[:cut].mean())
-        second.append(member["y"].iloc[cut:].mean())
-        v1 = member["variance"].iloc[:cut].sum() / cut**2
-        v2 = member["variance"].iloc[cut:].sum() / (n - cut) ** 2
-        implied.append(hyper["tau2"] / np.sqrt((hyper["tau2"] + v1) * (hyper["tau2"] + v2)))
+        m_ord = member["month_ord"].to_numpy(dtype=np.int64)
+        m1_end = m_ord[cut - 1]
+        idx1 = np.arange(cut, dtype=np.int64)
+        idx2 = np.flatnonzero(m_ord >= m1_end + lag)
+        idx2 = idx2[idx2 >= cut]
+        if len(idx1) < MIN_HALF_MONTHS or len(idx2) < MIN_HALF_MONTHS:
+            dropped_by_purge += 1
+            continue
+        y_vals = member["y"].to_numpy(dtype=float)
+        sd_vals = member["sd"].to_numpy(dtype=float)
+        first.append(float(y_vals[idx1].mean()))
+        second.append(float(y_vals[idx2].mean()))
+        r_mat = _scaled_bartlett_cov(m_ord, sd_vals, c1, lag)
+        n1, n2 = len(idx1), len(idx2)
+        v1 = float(r_mat[np.ix_(idx1, idx1)].sum()) / (n1 * n1)
+        v2 = float(r_mat[np.ix_(idx2, idx2)].sum()) / (n2 * n2)
+        cov12 = float(r_mat[np.ix_(idx1, idx2)].sum()) / (n1 * n2)
+        implied.append((tau2 + cov12) / np.sqrt((tau2 + v1) * (tau2 + v2)))
     members = len(first)
     if members < 4:
         raise ValueError(f"only {members} members with >= {MIN_HALF_MONTHS} months in each half")
@@ -423,10 +458,14 @@ def split_half(
         raise ValueError("split-half correlation is undefined for constant half means")
     result = {
         "members": members,
+        "members_dropped_by_purge": dropped_by_purge,
+        "purge_gap_months": lag,
         "implied": float(np.mean(implied)),
-        "tau2": hyper["tau2"],
+        "tau2": tau2,
         "month_var": hyper["month_var"],
         "episode_var": hyper["episode_var"],
+        "overlap_corr": c1,
+        "overlap_lag": lag,
     }
     for name, function in (("pearson", pearsonr), ("spearman", spearmanr)):
         r = float(function(first, second)[0])

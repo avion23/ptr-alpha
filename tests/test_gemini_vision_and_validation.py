@@ -70,10 +70,20 @@ def test_gemini_key_and_model_resolution_and_recipe_isolation(monkeypatch):
     monkeypatch.delenv("GEMINI_AI_ULTRA_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MEDIA_RESOLUTION", raising=False)
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
+    monkeypatch.delenv("GEMINI_UPRIGHT_ROTATE", raising=False)
 
-    assert gemini.resolve_gemini_model() == "gemini-3.5-flash-lite"
+    assert gemini.resolve_gemini_model() == "gemini-4-hydrogen"
     assert gemini.resolve_gemini_model({"GEMINI_MODEL": "gemini-3.1-flash-lite"}) == "gemini-3.1-flash-lite"
     assert gemini.resolve_gemini_model({"GEMINI_MODEL": "gemini/gemini-3.5-flash"}) == "gemini-3.5-flash"
+    assert gemini.resolve_gemini_media_resolution() == "MEDIA_RESOLUTION_HIGH"
+    assert gemini.resolve_gemini_media_resolution({"GEMINI_MEDIA_RESOLUTION": "low"}) == "MEDIA_RESOLUTION_LOW"
+    assert gemini.resolve_gemini_media_resolution({"GEMINI_MEDIA_RESOLUTION": "off"}) is None
+    assert gemini.resolve_gemini_thinking_level() == "medium"
+    assert gemini.resolve_gemini_thinking_level({"GEMINI_THINKING_LEVEL": "none"}) is None
+    assert gemini.resolve_gemini_pre_rotate_upright() is True
+    assert gemini.resolve_gemini_pre_rotate_upright({"GEMINI_UPRIGHT_ROTATE": "0"}) is False
 
     with pytest.raises(gemini.GeminiReadError) as exc_info:
         gemini.resolve_gemini_api_key({})
@@ -85,7 +95,7 @@ def test_gemini_key_and_model_resolution_and_recipe_isolation(monkeypatch):
     }) == "ultra-secret"
     assert gemini.resolve_gemini_api_key({"GEMINI_API_KEY": "std-secret"}) == "std-secret"
 
-    # API keys must never affect extraction_recipe, while GEMINI_MODEL must.
+    # API keys must never affect extraction_recipe, while model and vision knobs must.
     monkeypatch.setenv("GEMINI_AI_ULTRA_API_KEY", "secret-key-one")
     recipe_a = workers.extraction_recipe(ExtractionLane.GEMINI)
     monkeypatch.setenv("GEMINI_AI_ULTRA_API_KEY", "secret-key-two")
@@ -96,6 +106,10 @@ def test_gemini_key_and_model_resolution_and_recipe_isolation(monkeypatch):
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash")
     recipe_c = workers.extraction_recipe(ExtractionLane.GEMINI)
     assert recipe_c != recipe_a
+
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "low")
+    recipe_d = workers.extraction_recipe(ExtractionLane.GEMINI)
+    assert recipe_d != recipe_c
 
 
 def test_gemini_https_request_uses_header_not_query_param_and_retries_transient_errors(monkeypatch, tmp_path):
@@ -159,7 +173,11 @@ def test_gemini_https_request_uses_header_not_query_param_and_retries_transient_
     assert req["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
     assert "?" not in req["url"] and secret not in req["url"]
     assert req["headers"]["x-goog-api-key"] == secret
-    assert req["payload"]["generationConfig"] == {"temperature": 0}
+    assert req["payload"]["generationConfig"] == {
+        "temperature": 0,
+        "mediaResolution": "MEDIA_RESOLUTION_HIGH",
+        "thinkingConfig": {"thinkingLevel": "medium"},
+    }
     parts = req["payload"]["contents"][0]["parts"]
     assert parts[0] == {"inline_data": {"mime_type": "image/png", "data": "ZmFrZQ=="}}
     assert "raw_cells" not in parts[1]["text"]
@@ -218,9 +236,9 @@ def test_gemini_chunking_respects_concurrency_bound(monkeypatch):
         return 200, _gemini_http_ok(body).decode("utf-8")
 
     monkeypatch.setattr(gemini, "_post_generate_content", fake_post)
-    cfg = gemini.GeminiConfig(model="gemini-3.5-flash-lite", api_key="k", pages_per_request=2)
+    cfg = gemini.GeminiConfig(model="gemini-3.5-flash-lite", api_key="secret-api-key", pages_per_request=2)
     merged = gemini.read_pages(["data:image/png;base64,QQ=="] * 10, cfg)
-    assert "k" not in repr(cfg)
+    assert "secret-api-key" not in repr(cfg)
     assert [line for line in merged.splitlines() if line.startswith("PAGE: ")] == [f"PAGE: {p}" for p in range(1, 11)]
     assert 1 < peak <= gemini.REQUEST_SLOTS
 
@@ -502,3 +520,110 @@ def test_ticker_overlay_cleanup_on_ocr_replace_and_empty_and_failed_attempt(env,
     assert ingest(db, bundle(work3, [row()]), root) == "accepted"
     assert db.conn.execute("SELECT COUNT(*) FROM transactions WHERE doc_id='ov3' AND source='house_pdf'").fetchone() == (0,)
     assert db.conn.execute("SELECT COUNT(*) FROM ticker_overlay WHERE doc_id='ov3'").fetchone() == (0,)
+
+
+def test_gemini_upright_pre_rotation_and_thought_part_filtering():
+    import base64
+    from PIL import Image, ImageDraw
+
+    # Build a synthetic upright portrait page with horizontal text lines -> stays upright.
+    upright = Image.new("L", (400, 600), 255)
+    draw_u = ImageDraw.Draw(upright)
+    sample_lines = [
+        "UNITED STATES HOUSE OF REPRESENTATIVES",
+        "Periodic Transaction Report - Filing 2025",
+        "Apple Inc. Common Stock (AAPL) Purchase 01/15/2025",
+        "Microsoft Corp (MSFT) Sale 01/20/2025 $15,001 - $50,000",
+        "Nvidia Corporation (NVDA) Purchase 01/22/2025 $1,001 - $15,000",
+    ]
+    for idx in range(20):
+        draw_u.text((30, 30 + idx * 26), sample_lines[idx % len(sample_lines)], fill=0)
+    assert not gemini.is_sideways_portrait(upright)
+
+    # Rotate a landscape text page 90° CW into a portrait canvas -> detected sideways and rotated 90° CCW!
+    landscape_src = Image.new("L", (600, 400), 255)
+    draw_l = ImageDraw.Draw(landscape_src)
+    for idx in range(14):
+        draw_l.text((30, 25 + idx * 24), sample_lines[idx % len(sample_lines)], fill=0)
+    sideways = landscape_src.transpose(Image.Transpose.ROTATE_270)
+    assert sideways.size == (400, 600)
+    assert gemini.is_sideways_portrait(sideways)
+
+    # Landscape image is never rotated.
+    landscape = sideways.transpose(Image.Transpose.ROTATE_90)
+    assert landscape.width > landscape.height
+    assert not gemini.is_sideways_portrait(landscape)
+
+    def _to_url(img: Image.Image) -> str:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    upright_url = _to_url(upright)
+    assert gemini.orient_page_data_url(upright_url) == upright_url
+
+    rotated_url = gemini.orient_page_data_url(_to_url(sideways))
+    rotated_bytes = base64.b64decode(rotated_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(rotated_bytes)) as out_img:
+        assert out_img.size == (600, 400)
+
+    # Non-PNG mock payload passes through untouched.
+    assert gemini.orient_page_data_url("data:image/png;base64,ZmFrZQ==") == "data:image/png;base64,ZmFrZQ=="
+
+    # Thought parts must never be concatenated into the schema-4 completion.
+    body = json.dumps({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [
+                    {"thought": True, "text": "internal chain of thought"},
+                    {"text": "SCHEMA: 4\nMEMBER: Jane Doe\nPAGES: 1\nPAGE: 1\nNO_TRANSACTIONS\n"},
+                ]
+            },
+        }]
+    })
+    extracted = gemini._extract_response_text(body)
+    assert "internal chain of thought" not in extracted
+    assert extracted.startswith("SCHEMA: 4")
+
+
+@pytest.mark.parametrize(("member_read", "expected"), [
+    ("Douglas L. Lamborn", "Doug Lamborn"),
+    ("Joshua Gottheimer", "Josh Gottheimer"),
+    ("DENNIS LYNN HECK", "Denny Heck"),
+    ("Alexander M. Crenshaw", "Ander Crenshaw"),
+    ("Brad Schneider", "Bradley S. Schneider"),
+    ("Nicola S Tsongas", "Niki Tsongas"),
+    ("George J. (Mike) Kelly, Jr.", "Mike Kelly"),
+    ("GEORGE J (MIKE) KELLY, JR", "Mike Kelly"),
+    ("LAURENCE FRANCIS ROONEY", "Francis Rooney"),
+    ("James Austin Scott", "Austin Scott"),
+    ("Clifford Scott Franklin", "Scott Franklin"),
+    ("Congressman Peter Welch", "Peter Welch"),
+    ("Congressman Van Hollen", "Chris Van Hollen"),
+    ("Congresswoman Laurel Lee", "Laurel Mrs Lee"),
+    ("SWALWELL, ERIC", "Eric Swalwell"),
+    ("Michael San Nicolas", "Michael Fq San Nicolas"),
+])
+def test_member_disagreement_accepts_benign_filing_variants(member_read, expected):
+    assert common.member_disagreement_reason(member_read, expected) is None
+    assert not common.member_reading_disagrees(member_read, expected)
+
+
+@pytest.mark.parametrize(("member_read", "expected", "expected_reason"), [
+    ("Thomas Price", "David E. Price", "distinct_first_name_mismatch"),
+    ("Natalia Henriquez", "Ada Norah Henriquez", "distinct_first_name_mismatch"),
+    ("Rep. Jamie Van Hollen", "Chris Van Hollen", "distinct_first_name_mismatch"),
+    ("Raja Krishnamoorthi", "Rohit Khanna", "member_identity_mismatch"),
+    ("David Jolly", "David Kustoff", "member_identity_mismatch"),
+    ("WHITNEY GUNNELL", "Vicente Gonzalez", "member_identity_mismatch"),
+    ("MICHAEL T. MCCUAL", "Michael T. McCaul", "member_identity_mismatch"),
+    ("MICHAEL T. MCCaul, MICHAEL T. MCCAUL", "Michael T. McCaul", "member_identity_mismatch"),
+    ("Vierte Gonzalez (illegible signature; likely Vicente Gonzalez)", "Vicente Gonzalez", "distinct_first_name_mismatch"),
+    ("John A Smith", "John B Smith", "member_identity_mismatch"),
+    ("John Adam Smith", "John Bruce Smith", "member_identity_mismatch"),
+])
+def test_member_disagreement_keeps_genuine_and_hallucinated_mismatches(member_read, expected, expected_reason):
+    assert common.member_disagreement_reason(member_read, expected) == expected_reason
+    assert common.member_reading_disagrees(member_read, expected)
+

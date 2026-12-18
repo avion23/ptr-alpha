@@ -1,15 +1,17 @@
-"""Native Gemini Flash vision lane: HTTPS generateContent client and PDF chunking.
+"""Native Gemini vision lane: HTTPS generateContent client and PDF chunking.
 
 Calls ``POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent``
 over stdlib ``urllib.request`` with the ``x-goog-api-key`` header (never a URL
 query parameter). Key resolution order: ``GEMINI_AI_ULTRA_API_KEY`` then
 ``GEMINI_API_KEY``. Model resolution: ``GEMINI_MODEL`` env var, defaulting to
-``gemini-3.5-flash-lite``.
+``gemini-4-hydrogen``.
 """
 
 from __future__ import annotations
 
+import base64
 import http.client
+import io
 import json
 import os
 import random
@@ -23,11 +25,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 
+import numpy as np
+from PIL import Image
+
 from analyzer.ocr import common, glm
 from analyzer.ocr.contracts import FailureKind
 
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_MEDIA_RESOLUTION = "MEDIA_RESOLUTION_HIGH"
+DEFAULT_THINKING_LEVEL = "medium"
+DEFAULT_PRE_ROTATE_UPRIGHT = True
 
 GEMINI_MODEL_ENV = "GEMINI_MODEL"
 GEMINI_AI_ULTRA_API_KEY_ENV = "GEMINI_AI_ULTRA_API_KEY"
@@ -35,6 +43,13 @@ GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 GEMINI_TIMEOUT_ENV = "GEMINI_TIMEOUT"
 GEMINI_DPI_ENV = "GEMINI_DPI"
 GEMINI_PAGES_ENV = "GEMINI_PAGES_PER_REQUEST"
+GEMINI_MEDIA_RESOLUTION_ENV = "GEMINI_MEDIA_RESOLUTION"
+GEMINI_THINKING_LEVEL_ENV = "GEMINI_THINKING_LEVEL"
+GEMINI_UPRIGHT_ROTATE_ENV = "GEMINI_UPRIGHT_ROTATE"
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_SIDEWAYS_VARIANCE_RATIO = 1.15
+_DISABLED_ENV_VALUES = frozenset({"0", "false", "no", "off", "none"})
 
 RENDER_DPI = glm.RENDER_DPI
 MAX_PAGES_PER_REQUEST = glm.MAX_PAGES_PER_REQUEST
@@ -89,7 +104,7 @@ def resolve_gemini_api_key(env: Mapping[str, str] | None = None) -> str:
 
 
 def resolve_gemini_model(env: Mapping[str, str] | None = None) -> str:
-    """Resolve model name from GEMINI_MODEL (default gemini-3.5-flash-lite)."""
+    """Resolve model name from GEMINI_MODEL (default gemini-4-hydrogen)."""
     source = os.environ if env is None else env
     raw = str(source.get(GEMINI_MODEL_ENV) or "").strip()
     if not raw:
@@ -98,6 +113,41 @@ def resolve_gemini_model(env: Mapping[str, str] | None = None) -> str:
         if raw.startswith(prefix):
             raw = raw[len(prefix):]
     return raw or DEFAULT_GEMINI_MODEL
+
+
+def resolve_gemini_media_resolution(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve generationConfig.mediaResolution (default MEDIA_RESOLUTION_HIGH; 'none'/'off' disables)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(GEMINI_MEDIA_RESOLUTION_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_MEDIA_RESOLUTION
+    if raw.lower() in _DISABLED_ENV_VALUES:
+        return None
+    normalized = raw.upper()
+    if not normalized.startswith("MEDIA_RESOLUTION_"):
+        normalized = f"MEDIA_RESOLUTION_{normalized}"
+    return normalized
+
+
+def resolve_gemini_thinking_level(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve generationConfig.thinkingConfig.thinkingLevel (default 'medium'; 'none'/'off' disables)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(GEMINI_THINKING_LEVEL_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_THINKING_LEVEL
+    lowered = raw.lower()
+    if lowered in _DISABLED_ENV_VALUES:
+        return None
+    return lowered
+
+
+def resolve_gemini_pre_rotate_upright(env: Mapping[str, str] | None = None) -> bool:
+    """Resolve whether portrait sideways scans are pre-rotated 90° CCW upright (default True)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(GEMINI_UPRIGHT_ROTATE_ENV) or "").strip().lower()
+    if not raw:
+        return DEFAULT_PRE_ROTATE_UPRIGHT
+    return raw not in _DISABLED_ENV_VALUES
 
 
 def _redact(text: str, secret: str | None) -> str:
@@ -131,6 +181,9 @@ class GeminiConfig:
     dpi: int = RENDER_DPI
     pages_per_request: int = MAX_PAGES_PER_REQUEST
     max_retries: int = MAX_RETRIES
+    media_resolution: str | None = DEFAULT_MEDIA_RESOLUTION
+    thinking_level: str | None = DEFAULT_THINKING_LEVEL
+    pre_rotate_upright: bool = DEFAULT_PRE_ROTATE_UPRIGHT
 
     def __post_init__(self) -> None:
         if not self.model or not self.model.strip():
@@ -170,7 +223,63 @@ class GeminiConfig:
             timeout=timeout,
             dpi=dpi,
             pages_per_request=pages,
+            media_resolution=resolve_gemini_media_resolution(source),
+            thinking_level=resolve_gemini_thinking_level(source),
+            pre_rotate_upright=resolve_gemini_pre_rotate_upright(source),
         )
+
+
+def is_sideways_portrait(image: Image.Image) -> bool:
+    """Detect portrait scans of sideways landscape forms via ink-projection variance.
+
+    Upright horizontal text produces stronger row-to-row variance than column-to-column
+    variance; 90-degree rotated text produces the opposite. Long solid table rules
+    (>=35% ink density) are excluded so grid borders do not skew the ratio.
+    """
+    if image.width >= image.height:
+        return False
+    w, h = image.size
+    scale = min(1.0, 1000.0 / max(w, h))
+    small = (
+        image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+        if scale < 1.0
+        else image
+    )
+    gray = np.asarray(small.convert("L"), dtype=np.float32)
+    ink = (gray < 200).astype(np.float32)
+    row_means = ink.mean(axis=1)
+    col_means = ink.mean(axis=0)
+    rm = row_means[row_means < 0.35]
+    cm = col_means[col_means < 0.35]
+    row_var = float(np.var(rm)) if len(rm) else 0.0
+    col_var = float(np.var(cm)) if len(cm) else 0.0
+    return col_var > row_var * _SIDEWAYS_VARIANCE_RATIO
+
+
+def orient_page_data_url(data_url: str) -> str:
+    """Rotate a sideways portrait PNG data URL 90° CCW upright; pass through upright or non-PNG inputs."""
+    prefix = "data:image/png;base64,"
+    if data_url.startswith(prefix):
+        b64 = data_url[len(prefix):]
+    elif data_url.startswith("data:") and ";base64," in data_url:
+        header, b64 = data_url.split(";base64,", 1)
+        if header[5:] != "image/png":
+            return data_url
+    else:
+        return data_url
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except ValueError:
+        return data_url
+    if not raw.startswith(_PNG_SIGNATURE):
+        return data_url
+    with Image.open(io.BytesIO(raw)) as img:
+        if not is_sideways_portrait(img):
+            return data_url
+        rotated = img.transpose(Image.Transpose.ROTATE_90)
+        buf = io.BytesIO()
+        rotated.save(buf, format="PNG")
+    return prefix + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _inline_image_part(data_url: str) -> dict:
@@ -305,7 +414,11 @@ def _extract_response_text(raw_body: str, *, secret: str | None = None) -> str:
     reason = str(choice.get("finishReason") or "").strip().upper()
     parts = ((choice.get("content") or {}).get("parts")) or []
     text = "".join(
-        part.get("text", "") for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("text"), str)
+        and not part.get("thought")
     )
     if reason == "MAX_TOKENS":
         raise GeminiReadError(
@@ -342,6 +455,11 @@ def _read_one_request(
 ) -> str:
     model_path = urllib.parse.quote(config.model, safe=".-_:")
     url = f"{GEMINI_API_BASE_URL}/models/{model_path}:generateContent"
+    generation_config: dict[str, object] = {"temperature": 0}
+    if config.media_resolution:
+        generation_config["mediaResolution"] = config.media_resolution
+    if config.thinking_level:
+        generation_config["thinkingConfig"] = {"thinkingLevel": config.thinking_level}
     payload = {
         "contents": [{
             "role": "user",
@@ -350,7 +468,7 @@ def _read_one_request(
                 {"text": prompt},
             ],
         }],
-        "generationConfig": {"temperature": 0},
+        "generationConfig": generation_config,
     }
     timeout = request_timeout(len(page_data_urls), config.timeout)
     last_error: GeminiReadError | None = None
@@ -413,9 +531,11 @@ def read_pdf(
     env: Mapping[str, str] | None = None,
     response_sink: Callable[[str], None] | None = None,
 ) -> tuple[str, common.ParsedGeminiOutput, str]:
-    """Rasterize ``pdf_path``, call native Gemini vision API, and parse schema-4 output."""
+    """Rasterize ``pdf_path``, orient sideways scans upright, call native Gemini API, and parse schema-4 output."""
     config = GeminiConfig.from_env(env)
     page_data_urls = glm.rasterize_page_data_urls(pdf_path, dpi=config.dpi)
+    if config.pre_rotate_upright:
+        page_data_urls = [orient_page_data_url(url) for url in page_data_urls]
     raw_output = read_pages(page_data_urls, config, response_sink=response_sink)
     parsed = common.parse_gemini_output(raw_output, expected_page_count=work.page_count)
     return raw_output, parsed, config.model

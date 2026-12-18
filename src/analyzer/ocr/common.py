@@ -829,26 +829,153 @@ def apply_verified_house_corrections(doc_id, artifact_sha256, transactions):
     return corrected
 
 
+_OCR_EXTRA_TITLES_RE = re.compile(
+    r"^\s*(?:congressman|congresswoman|representative|senator)\s+",
+    flags=re.IGNORECASE,
+)
+_OCR_SUFFIX_TOKENS = frozenset({"JR", "SR", "II", "III", "IV", "MD", "PHD", "JD", "ESQ", "FACS"})
+_OCR_EXTRA_NICKNAMES: dict[str, str] = {
+    "doug": "douglas",
+    "josh": "joshua",
+    "denny": "dennis",
+    "brad": "bradley",
+    "ander": "alexander",
+    "niki": "nicola",
+    "ben": "benjamin",
+    "sam": "samuel",
+    "tony": "anthony",
+    "andy": "andrew",
+    "ed": "edward",
+    "charlie": "charles",
+    "don": "donald",
+    "frank": "francis",
+    "jack": "john",
+    "jerry": "gerald",
+    "phil": "philip",
+    "rob": "robert",
+    "stephen": "steven",
+    "will": "william",
+    "pete": "peter",
+}
+
+
+def _ocr_same_given_name(first: str, candidate: str) -> bool:
+    a = first.lower()
+    b = candidate.lower()
+    if _same_person(a, b):
+        return True
+    for short, full in _OCR_EXTRA_NICKNAMES.items():
+        if {a, b} == {short, full}:
+            return True
+    return False
+
+
+def _ocr_member_candidate_keys(raw_name: str) -> tuple[list[str], bool]:
+    """Expand benign filing-header formats into canonical keys without mutating persisted IDs."""
+    text = str(raw_name or "").strip()
+    stripped_title = bool(_OCR_EXTRA_TITLES_RE.match(text))
+    cleaned = _OCR_EXTRA_TITLES_RE.sub("", text).strip()
+    candidates: list[str] = []
+
+    def _add(val: str) -> None:
+        key = canonical_member_key(val)
+        if key and key not in candidates:
+            candidates.append(key)
+
+    _add(cleaned)
+    # "LAST, FIRST [MIDDLE]" (ignore suffix commas like "Kelly, Jr." or duplicated names).
+    if cleaned.count(",") == 1 and "(" not in cleaned:
+        left, right = (part.strip() for part in cleaned.split(",", 1))
+        left_tokens = canonical_member_key(left).split()
+        right_tokens = canonical_member_key(right).split()
+        if (
+            1 <= len(left_tokens) <= 2
+            and 1 <= len(right_tokens) <= 3
+            and left_tokens != right_tokens
+            and not (len(right_tokens) <= 1 and right.upper().rstrip(".") in _OCR_SUFFIX_TOKENS)
+        ):
+            _add(f"{right} {left}")
+    # Parenthetical / quoted nicknames: "George J. (Mike) Kelly, Jr." -> "Mike Kelly".
+    base_tokens = canonical_member_key(cleaned).split()
+    if len(base_tokens) >= 2:
+        surname = base_tokens[-1]
+        for paren_nick, quoted_nick in re.findall(r'\(([^)]+)\)|"([^"]+)"', cleaned):
+            nick = (paren_nick or quoted_nick).strip()
+            nick_tokens = canonical_member_key(nick).split()
+            if len(nick_tokens) == 1 and nick_tokens[0] != surname:
+                _add(f"{nick_tokens[0]} {surname}")
+    return candidates, stripped_title
+
+
+def _ocr_keys_agree(filed_key: str, expected_key: str, *, stripped_title: bool) -> bool:
+    if same_member_identity(filed_key, expected_key):
+        return True
+    ft = filed_key.split()
+    et = expected_key.split()
+    if not ft or not et:
+        return False
+    # Surname-only filing ("Malliotakis", or titled multi-word surname "Congressman Van Hollen").
+    if len(ft) == 1 and len(et) > 1 and ft[0] == et[-1]:
+        return True
+    if stripped_title and len(ft) < len(et) and et[-len(ft):] == ft:
+        return True
+    if len(ft) < 2 or len(et) < 2 or ft[-1] != et[-1]:
+        return False
+    # Same first name (including extended filing nicknames) with compatible middle/surname tokens.
+    if _ocr_same_given_name(ft[0], et[0]):
+        fm = ft[1:-1]
+        em = et[1:-1]
+        if not fm or not em:
+            return True
+        if len(fm) == len(em) and all(
+            a == b or (len(a) == 1 and b.startswith(a)) or (len(b) == 1 and a.startswith(b))
+            for a, b in zip(fm, em)
+        ):
+            return True
+        # Multi-word surname with one optional middle token/initial ("Michael San Nicolas" vs "Michael Fq San Nicolas").
+        if abs(len(fm) - len(em)) == 1:
+            shorter, longer = (fm, em) if len(fm) < len(em) else (em, fm)
+            rem = iter(longer)
+            if all(any(tok == cand for cand in rem) for tok in shorter):
+                return True
+        return False
+    # Member goes by middle name ("Laurence Francis Rooney" <-> "Francis Rooney", "James Austin Scott" <-> "Austin Scott").
+    if 3 <= len(ft) <= 4 and len(et) == 2 and len(et[0]) >= 2:
+        if any(len(mid) >= 2 and _ocr_same_given_name(mid, et[0]) for mid in ft[1:-1]):
+            return True
+    if 3 <= len(et) <= 4 and len(ft) == 2 and len(ft[0]) >= 2:
+        if any(len(mid) >= 2 and _ocr_same_given_name(mid, ft[0]) for mid in et[1:-1]):
+            return True
+    return False
+
+
 def member_disagreement_reason(member, expected_member) -> str | None:
     """Classify a disagreement between the model-read name and filing-index member.
 
-    Surname-only filings ("Malliotakis") agree when the single filed token equals
-    the metadata surname. Rows always carry the filing-index member, so a
-    disagreement is evidence to record, never a reason to drop rows.
+    Handles benign filing-header formatting differences (titles like
+    "Congressman", "LAST, FIRST", parenthetical nicknames like "George J.
+    (Mike) Kelly, Jr.", middle-name-as-first like "Laurence Francis Rooney" vs
+    "Francis Rooney", extended filing nicknames, and surname-only filings).
+    Rows always carry the filing-index member, so a disagreement is evidence to
+    record, never a reason to drop rows.
     """
     if not str(member or "").strip() or not str(expected_member or "").strip():
         return None
     if same_member_identity(str(member), str(expected_member)):
         return None
-    filed_tokens = canonical_member_key(str(member)).split()
-    expected_tokens = canonical_member_key(str(expected_member)).split()
-    if len(filed_tokens) == 1 and len(expected_tokens) > 1 and filed_tokens[0] == expected_tokens[-1]:
-        return None
+    filed_keys, filed_titled = _ocr_member_candidate_keys(str(member))
+    expected_keys, _ = _ocr_member_candidate_keys(str(expected_member))
+    for fk in filed_keys:
+        for ek in expected_keys:
+            if _ocr_keys_agree(fk, ek, stripped_title=filed_titled):
+                return None
+    filed_tokens = (filed_keys[0] if filed_keys else canonical_member_key(str(member))).split()
+    expected_tokens = (expected_keys[0] if expected_keys else canonical_member_key(str(expected_member))).split()
     if (
         len(filed_tokens) >= 2
         and len(expected_tokens) >= 2
         and filed_tokens[-1] == expected_tokens[-1]
-        and not _same_person(filed_tokens[0].lower(), expected_tokens[0].lower())
+        and not _ocr_same_given_name(filed_tokens[0], expected_tokens[0])
     ):
         return "distinct_first_name_mismatch"
     return "member_identity_mismatch"

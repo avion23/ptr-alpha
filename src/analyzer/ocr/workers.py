@@ -59,6 +59,9 @@ def extraction_recipe(lane: ExtractionLane) -> str:
                 parser=common.GEMINI_PARSER_VERSION,
                 render_dpi=gemini.RENDER_DPI,
                 pages_per_request=gemini.MAX_PAGES_PER_REQUEST,
+                media_resolution=gemini.resolve_gemini_media_resolution(),
+                thinking_level=gemini.resolve_gemini_thinking_level(),
+                pre_rotate_upright=gemini.resolve_gemini_pre_rotate_upright(),
             )
         else:
             from analyzer.ocr import glm

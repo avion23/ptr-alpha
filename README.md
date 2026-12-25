@@ -1,12 +1,12 @@
 # PTR Alpha
 
-PTR Alpha ingests public US congressional financial disclosures (House PDFs and Senate eFD), resolves filings to members, tickers, and NYSE-session prices, and tests empirical-Bayes member purchase posteriors. Under the default sector benchmark with overlap-adjusted Scaled-Bartlett GLS (`180d`, snapshot `1f0f60c5`), between-member variance collapses to `tau = 0.000 pp` (`mu = -0.616 pp`, `117/132` walk-forward months at `tau = 0`, zero-overlap purged split-half Pearson `0.126 [-0.069, 0.312]`), none of the four validity checks separates the member score from an unranked list of disclosed purchases ([core algorithm & results](docs/core-algorithm.md#results)), and all four pre-registered families in the [falsification suite](docs/core-algorithm.md#first-principles-falsification-suite-2026-11-29-snapshot-04477649) resulted in `KILL`. All outputs are research measurements, not financial advice or claims of improper trading.
+PTR Alpha ingests public US congressional financial disclosures (House PDFs and Senate eFD), resolves filings to members, tickers, and NYSE-session prices, and tests empirical-Bayes member purchase posteriors. Under the default sector benchmark with overlap-adjusted Scaled-Bartlett GLS and conjugate Scaled-Inverse-chi² per-member variance (`180d`, snapshot `3f49ff52`, `2026-12-25`), between-member variance collapses to `tau = 0.000 pp` (`mu = -0.639 pp`, `124/133` walk-forward months at `tau = 0`, zero-overlap purged split-half Pearson `0.122 [-0.073, 0.308]`, Spearman `0.051 [-0.144, 0.243]`), none of the four validity checks separates the member score from an unranked list of disclosed purchases ([core algorithm & results](docs/core-algorithm.md#results)), and all four pre-registered families in the [falsification suite](docs/core-algorithm.md#first-principles-falsification-suite-2026-11-29-snapshot-04477649) resulted in `KILL`. All outputs are research measurements, not financial advice or claims of improper trading.
 
 ## How it works
 
 At public disclosure time `t`, a congressional trade is already days or weeks old, so the model separates past member outcomes from hypothetical post-disclosure returns:
 
-- **Member score (`Q1`):** Walk-forward two-level empirical-Bayes excess return (Scaled-Bartlett GLS accounting for overlapping `H`-month return windows and shared member-month shocks) of a member's own purchases from the first NYSE close on or after transaction date through `+180` days (`--horizon`), benchmarked against the stock's SIC Select Sector SPDR ETF (`--benchmark sector`, falling back to `SPY` when unmapped). Pass `--benchmark spy` to benchmark everything against `SPY`.
+- **Member score (`Q1`):** Walk-forward two-level empirical-Bayes excess return (Scaled-Bartlett GLS with conjugate Scaled-Inverse-chi² per-member idiosyncratic variance accounting for overlapping `H`-month return windows, shared member-month shocks, and high-churn volatility skew) of a member's own purchases from the first NYSE close on or after transaction date through `+180` days (`--horizon`), benchmarked against the stock's SIC Select Sector SPDR ETF (`--benchmark sector`, falling back to `SPY` when unmapped). Pass `--benchmark spy` to benchmark everything against `SPY`.
 - **Follower check (`Q2`):** Separate post-disclosure excess return starting at the first NYSE close after `disclosure_date` through `+180` days. Reported only in `member-score-eval` (alongside calibration, stock adding-up, and zero-overlap purged split-half checks) and never fed back into member scores.
 - **Stock ranking (`recommend`):** Combines active long buyers, put buyers, and above-average sellers disclosed within the prior 90 days into an expected-excess ranking (`below_entry` marks stocks at or below active long buyers' mean entry close). When between-member variance shrinks to zero or estimation fails, it warns, sets edges to zero, and ranks by buyer count instead of withholding output.
 
@@ -39,8 +39,8 @@ ptr-alpha pipeline --year 2026 --gemini-workers 4   # or --glm-workers 1; add --
 ptr-alpha fill-tickers --manifest manifest.json     # add --dry-run to preview
 
 # 3. Estimate posteriors, rank stocks, evaluate walk-forward, and check freshness
-ptr-alpha member-score --as-of 2026-12-18           # supports --sources all|electronic|scanned, --benchmark sector|spy, --horizon 180
-ptr-alpha recommend --as-of 2026-12-18 --top 25
+ptr-alpha member-score --as-of 2026-12-25           # supports --sources all|electronic|scanned, --benchmark sector|spy, --horizon 180
+ptr-alpha recommend --as-of 2026-12-25 --top 25
 ptr-alpha member-score-eval
 ptr-alpha health
 PYTHONPATH=$PWD/src python3 scripts/doctor.py

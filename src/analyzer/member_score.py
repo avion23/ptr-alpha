@@ -27,10 +27,13 @@ averaged first).
     sd_{i,a} = sqrt(s_u^2 + s_e^2 / k_{i,a}),
     K_H(d) = max(0, 1 - d / H),   H = max(1, ceil(horizon_days / 30))
 
-s_e^2 is the variance of one purchase around its member-month mean, s_u^2 the
-variance of a shock shared by all purchases a member makes in one month, and
-c_1 in [0, 0.999] captures within-member correlation across overlapping H-month
-return windows (c_1 = 0 or H = 1 reduces identically to IID). The shared shock
+s_e,i^2 is the empirical-Bayes posterior expectation of a member's purchase
+variance around its member-month mean under a conjugate Scaled-Inverse-chi^2
+prior fitted to matured within-month sums of squares (falling back to the
+pooled s_e^2 when evidence is homogeneous or sparse). s_u^2 is the variance of
+a shock shared by all purchases a member makes in one month, and c_1 in
+[0, 0.999] captures within-member correlation across overlapping H-month return
+windows (c_1 = 0 or H = 1 reduces identically to IID). The shared shock
 is measured, not assumed: a month with 100+ purchases has a mean whose variance
 is 13 times what independent purchases would give. Without it a member's
 evidence grows with the number of rows; with it, it grows with the number of
@@ -63,6 +66,7 @@ from enum import StrEnum
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from scipy.special import gammaln, polygamma
 from scipy.stats import norm
 
 from analyzer.excess_return import (
@@ -627,6 +631,7 @@ def _build_gls_batches(
     member: np.ndarray,
     n_persons: int,
     lag: int,
+    unit_episode_var: np.ndarray | None = None,
 ) -> dict:
     """Partition members into isolated (O(1) IID) and batched overlapping (Cholesky) groups."""
     order = np.lexsort((month_ord, member))
@@ -634,6 +639,7 @@ def _build_gls_batches(
     mo_s = month_ord[order]
     x_s = x[order]
     k_s = k[order]
+    ep_s = unit_episode_var[order] if unit_episode_var is not None else None
 
     changed = np.empty(len(order), dtype=bool)
     changed[0] = True
@@ -646,7 +652,7 @@ def _build_gls_batches(
 
     iso_slices: list[slice] = []
     iso_persons: list[int] = []
-    ov_groups: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    ov_groups: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]]] = {}
 
     for p_id, start, end in zip(person_ids.tolist(), starts.tolist(), ends.tolist()):
         length = end - start
@@ -656,12 +662,14 @@ def _build_gls_batches(
             iso_persons.append(p_id)
             continue
         bucket = next((edge for edge in _GLS_BUCKET_EDGES if length <= edge), length)
-        ov_groups.setdefault(bucket, []).append((p_id, x_s[start:end], k_s[start:end], mo))
+        ep_slice = ep_s[start:end] if ep_s is not None else None
+        ov_groups.setdefault(bucket, []).append((p_id, x_s[start:end], k_s[start:end], mo, ep_slice))
 
     if iso_slices:
         iso_idx = np.concatenate([np.arange(sl.start, sl.stop, dtype=np.int64) for sl in iso_slices])
         iso_x = x_s[iso_idx]
         iso_k = k_s[iso_idx]
+        iso_ep_var = ep_s[iso_idx] if ep_s is not None else None
         iso_mem_raw = m_s[iso_idx]
         iso_person_arr = np.asarray(iso_persons, dtype=np.int64)
         # Compact local member indices 0..len(iso_person_arr)-1 for bincount.
@@ -671,6 +679,7 @@ def _build_gls_batches(
     else:
         iso_x = np.empty(0, dtype=np.float64)
         iso_k = np.empty(0, dtype=np.float64)
+        iso_ep_var = np.empty(0, dtype=np.float64) if ep_s is not None else None
         iso_local_mem = np.empty(0, dtype=np.int64)
         iso_person_arr = np.empty(0, dtype=np.int64)
 
@@ -681,14 +690,17 @@ def _build_gls_batches(
         m_cnt = len(entries)
         x_pad = np.zeros((m_cnt, size), dtype=np.float64)
         k_pad = np.ones((m_cnt, size), dtype=np.float64)
+        ep_pad = np.ones((m_cnt, size), dtype=np.float64) if ep_s is not None else None
         mask = np.zeros((m_cnt, size), dtype=bool)
         b_mat = np.zeros((m_cnt, size, size), dtype=np.float64)
         p_arr = np.empty(m_cnt, dtype=np.int64)
-        for row, (p_id, xi, ki, mi) in enumerate(entries):
+        for row, (p_id, xi, ki, mi, epi) in enumerate(entries):
             n_i = len(xi)
             p_arr[row] = p_id
             x_pad[row, :n_i] = xi
             k_pad[row, :n_i] = ki
+            if ep_pad is not None and epi is not None:
+                ep_pad[row, :n_i] = epi
             mask[row, :n_i] = True
             b_mat[row, :n_i, :n_i] = _bartlett_offdiag(mi, lag)
         eye = np.broadcast_to(np.eye(size, dtype=np.float64), (m_cnt, size, size)).copy()
@@ -697,6 +709,7 @@ def _build_gls_batches(
                 "persons": p_arr,
                 "x": x_pad,
                 "k": k_pad,
+                "ep_var": ep_pad,
                 "mask": mask,
                 "b_mat": b_mat,
                 "eye": eye,
@@ -708,6 +721,7 @@ def _build_gls_batches(
         "lag": lag,
         "iso_x": iso_x,
         "iso_k": iso_k,
+        "iso_ep_var": iso_ep_var,
         "iso_local_mem": iso_local_mem,
         "iso_persons": iso_person_arr,
         "batches": batches,
@@ -732,9 +746,10 @@ def _gls_evaluate(
     iso_x = gls_data["iso_x"]
     if len(iso_x):
         iso_k = gls_data["iso_k"]
+        iso_ep = gls_data.get("iso_ep_var")
         iso_mem = gls_data["iso_local_mem"]
         n_iso = len(gls_data["iso_persons"])
-        variance = month_var + episode_var / iso_k
+        variance = month_var + (iso_ep if iso_ep is not None else episode_var) / iso_k
         weight = 1.0 / variance
         residual = iso_x - mu
         total_weight = np.bincount(iso_mem, weights=weight, minlength=n_iso)
@@ -763,7 +778,8 @@ def _gls_evaluate(
 
     for batch in gls_data["batches"]:
         mask = batch["mask"]
-        var = month_var + episode_var / batch["k"]
+        b_ep = batch.get("ep_var")
+        var = month_var + (b_ep if b_ep is not None else episode_var) / batch["k"]
         inv_v = np.where(mask, 1.0 / var, 0.0)
         d = np.sqrt(inv_v)
         r = np.where(mask, batch["x"] - mu, 0.0)
@@ -826,6 +842,99 @@ def _gls_negative_log_likelihood_and_grad(
     return nll, grad
 
 
+def _estimate_episode_var_eb(
+    within_ss: np.ndarray,
+    k: np.ndarray,
+    member: np.ndarray,
+    n_persons: int,
+) -> tuple[float, float, float]:
+    """Fit conjugate Scale-Inv-Chi2(nu_0, s_0^2) EB prior to per-member within-month SS.
+
+    Returns ``(prior_mean_var, pooled_var, episode_var_df)`` with ``nu_0 > 2`` so
+    the prior expectation ``E[sigma_{e,i}^2] = nu_0 / (nu_0 - 2) * s_0^2`` is
+    finite and the posterior mean variance is
+    ``((nu_0 - 2) * prior_mean_var + SS_i) / ((nu_0 - 2) + df_i)``.
+    Falls back to ``(pooled_var, pooled_var, inf)`` when fewer than 3 members
+    carry positive within-month degrees of freedom or when the Scaled-F
+    likelihood shows no improvement over the homoscedastic chi-squared limit.
+    """
+    within_df_total = float((k - 1.0).sum())
+    pooled_var = float(within_ss.sum()) / within_df_total if within_df_total > 0.0 else 0.0
+    wss_m = np.bincount(member, weights=within_ss, minlength=n_persons)
+    df_m = np.bincount(member, weights=k - 1.0, minlength=n_persons)
+    mask = (df_m > 0.0) & (wss_m > 0.0)
+    if int(mask.sum()) < 3 or not (pooled_var > 0.0):
+        return pooled_var, pooled_var, math.inf
+
+    ss = wss_m[mask]
+    df = df_m[mask]
+    s_pool_pos = float(ss.sum() / df.sum())
+    ll_inf = float((-0.5 * df * np.log(2.0 * s_pool_pos) - 0.5 * ss / s_pool_pos).sum())
+    b = 0.5 * df
+
+    def neg_ll_and_grad(u: np.ndarray) -> tuple[float, np.ndarray]:
+        d_nu = math.exp(float(u[0]))
+        nu0 = 2.0 + d_nu
+        s0 = math.exp(float(u[1]))
+        a = 0.5 * nu0
+        c = nu0 * s0
+        denom = c + ss
+        ll = float((gammaln(a + b) - gammaln(a) + a * math.log(c) - (a + b) * np.log(denom)).sum())
+        d_ll_nu0 = float(
+            (
+                0.5 * (polygamma(0, a + b) - polygamma(0, a) + math.log(c) + 1.0 - np.log(denom))
+                - (a + b) * s0 / denom
+            ).sum()
+        )
+        d_ll_s0 = float((a / s0 - (a + b) * nu0 / denom).sum())
+        return -ll, np.array([-d_ll_nu0 * d_nu, -d_ll_s0 * s0], dtype=np.float64)
+
+    bounds = [
+        (math.log(0.05), math.log(1e6)),
+        (math.log(1e-6 * s_pool_pos), math.log(1e6 * s_pool_pos)),
+    ]
+    best = None
+    for init_d in (1.0, 8.0, 64.0):
+        candidate = minimize(
+            neg_ll_and_grad,
+            np.array([math.log(init_d), math.log(s_pool_pos)], dtype=np.float64),
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+        )
+        if np.isfinite(candidate.fun) and (best is None or candidate.fun < best.fun):
+            best = candidate
+    if best is None or not np.isfinite(best.fun):
+        return pooled_var, pooled_var, math.inf
+
+    nu0_hat = 2.0 + math.exp(float(best.x[0]))
+    s0_hat = math.exp(float(best.x[1]))
+    lr = 2.0 * (-float(best.fun) - ll_inf)
+    if lr <= 1e-6 or nu0_hat >= 9.9e5:
+        return pooled_var, pooled_var, math.inf
+
+    prior_mean_var = (nu0_hat / (nu0_hat - 2.0)) * s0_hat
+    return float(prior_mean_var), float(pooled_var), float(nu0_hat)
+
+
+def _member_episode_vars(
+    within_ss: np.ndarray | None,
+    k: np.ndarray,
+    member: np.ndarray,
+    n_persons: int,
+    hyper: Mapping[str, object],
+) -> np.ndarray:
+    """Posterior mean per-member idiosyncratic variance ``E[sigma_{e,i}^2 | SS_i]``."""
+    ep_var = float(hyper["episode_var"])
+    nu0 = float(hyper.get("episode_var_df", math.inf))
+    if within_ss is None or not math.isfinite(nu0) or nu0 <= 2.0 or ep_var <= 0.0:
+        return np.full(n_persons, ep_var, dtype=np.float64)
+    wss_m = np.bincount(member, weights=within_ss, minlength=n_persons)
+    df_m = np.bincount(member, weights=k - 1.0, minlength=n_persons)
+    prior_df = nu0 - 2.0
+    return (prior_df * ep_var + wss_m) / (prior_df + np.maximum(df_m, 0.0))
+
+
 def _gls_posteriors_arrays(
     x: np.ndarray,
     k: np.ndarray,
@@ -833,6 +942,8 @@ def _gls_posteriors_arrays(
     member: np.ndarray,
     n_persons: int,
     hyper: dict,
+    *,
+    within_ss: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute exact GLS posterior summaries indexed by local member code 0..n_persons-1.
 
@@ -844,14 +955,18 @@ def _gls_posteriors_arrays(
     episode_var = float(hyper["episode_var"])
     c1 = float(hyper["overlap_corr"])
     lag = int(hyper["overlap_lag"])
+    member_ep_var = _member_episode_vars(within_ss, k, member, n_persons, hyper)
+    unit_ep_var = member_ep_var[member]
 
     if lag <= 1 or c1 == 0.0:
-        variance = month_var + episode_var / k
+        variance = month_var + unit_ep_var / k
         weight = 1.0 / variance
         total_weight = np.bincount(member, weights=weight, minlength=n_persons)
         weighted_sum = np.bincount(member, weights=weight * (x - mu), minlength=n_persons)
     else:
-        gls_data = _build_gls_batches(x, k, month_ord, member, n_persons, lag)
+        gls_data = _build_gls_batches(
+            x, k, month_ord, member, n_persons, lag, unit_episode_var=unit_ep_var
+        )
         _, _, total_weight, weighted_sum = _gls_evaluate(
             (mu, tau2, month_var, c1), gls_data, episode_var, need_grad=False
         )
@@ -988,26 +1103,51 @@ def _estimate_hyperparameters_arrays(
     within_ss_sum: float,
     month_ord: np.ndarray | None = None,
     horizon_days: int = HORIZON_DAYS,
+    *,
+    within_ss: np.ndarray | None = None,
 ) -> dict:
     if not len(x) or not np.isfinite(x).all():
         raise ValueError("no finite member-month units")
     if n_persons < 2 or len(x) - n_persons < 1:
         raise ValueError(f"cannot estimate: {n_persons} persons, {len(x)} member-months")
     lag = overlap_lag(horizon_days)
-    within_df = float((k - 1).sum())
-    episode_var = within_ss_sum / within_df if within_df > 0 else 0.0
+    if within_ss is not None:
+        episode_var, pooled_episode_var, episode_var_df = _estimate_episode_var_eb(
+            within_ss, k, member, n_persons
+        )
+        member_ep_var = _member_episode_vars(
+            within_ss,
+            k,
+            member,
+            n_persons,
+            {"episode_var": episode_var, "episode_var_df": episode_var_df},
+        )
+        unit_ep_var = member_ep_var[member]
+    else:
+        within_df = float((k - 1).sum())
+        episode_var = within_ss_sum / within_df if within_df > 0 else 0.0
+        pooled_episode_var = episode_var
+        episode_var_df = math.inf
+        unit_ep_var = None
     total_var = float(x.var(ddof=1))
     if not total_var > 0:
         raise ValueError("cannot estimate: member-month means do not vary")
     # month_var stays strictly positive so every unit variance is, even for k -> infinity.
     floor = 1e-6 * total_var
     mean_x = float(x.mean())
-    month_start = max(total_var - episode_var * float((1.0 / k).mean()), 0.1 * total_var)
+    ep_term_mean = (
+        float((unit_ep_var / k).mean())
+        if unit_ep_var is not None
+        else episode_var * float((1.0 / k).mean())
+    )
+    month_start = max(total_var - ep_term_mean, 0.1 * total_var)
 
     if lag > 1 and month_ord is None:
         raise ValueError("month_ord is required when overlap_lag > 1")
     gls_data = (
-        _build_gls_batches(x, k, month_ord, member, n_persons, lag)
+        _build_gls_batches(
+            x, k, month_ord, member, n_persons, lag, unit_episode_var=unit_ep_var
+        )
         if (lag > 1 and month_ord is not None)
         else None
     )
@@ -1015,10 +1155,11 @@ def _estimate_hyperparameters_arrays(
 
     if not has_overlap:
         start = np.array([mean_x, 0.1 * total_var, month_start], dtype=np.float64)
+        iid_ep_var = unit_ep_var if unit_ep_var is not None else episode_var
         fit = minimize(
             _negative_log_likelihood_and_grad,
             start,
-            args=(x, k, member, episode_var),
+            args=(x, k, member, iid_ep_var),
             method="L-BFGS-B",
             jac=True,
             bounds=[(None, None), (0.0, None), (floor, None)],
@@ -1068,6 +1209,8 @@ def _estimate_hyperparameters_arrays(
         "tau2": tau2,
         "month_var": month_var,
         "episode_var": episode_var,
+        "pooled_episode_var": pooled_episode_var,
+        "episode_var_df": episode_var_df,
         "outcome_var": month_var + episode_var,
         "overlap_corr": c1,
         "overlap_lag": lag,
@@ -1078,17 +1221,20 @@ def _estimate_hyperparameters_arrays(
 
 
 def estimate_hyperparameters(units: pd.DataFrame, horizon_days: int = HORIZON_DAYS) -> dict:
-    """mu, tau^2, s_u^2 (month_var), s_e^2 (episode_var) and c_1 (overlap_corr).
+    """mu, tau^2, s_u^2 (month_var), s_e^2 (episode_var prior mean) and c_1 (overlap_corr).
 
-    episode_var is the pooled variance of a ticker's outcome around its
-    member-month mean. mu, tau^2, month_var and overlap_corr maximise the
-    Scaled-Bartlett GLS marginal likelihood of the member-month means with
-    episode_var held fixed (bounded L-BFGS, deterministic starts, exact
-    analytical gradients). When ``overlap_lag(horizon_days) == 1`` or no member
-    has overlapping months, reduces identically to IID (``overlap_corr == 0``).
-    ``between_member_variance_detected`` is False when the maximum is at
-    tau^2 = 0: members cannot be told apart and no spread is fabricated. Raises
-    ValueError when the data cannot identify the variances.
+    ``episode_var`` and ``episode_var_df`` (``nu_0``) parameterize a conjugate
+    Scaled-Inverse-chi^2 empirical-Bayes prior over per-member within-month
+    variances (``pooled_episode_var`` retains the raw pooled variance, and
+    ``episode_var_df == inf`` reduces identically to pooled ``s_e^2``).
+    mu, tau^2, month_var and overlap_corr maximise the Scaled-Bartlett GLS
+    marginal likelihood of the member-month means with per-member
+    ``E[sigma_{e,i}^2 | SS_i]`` held fixed (bounded L-BFGS, deterministic starts,
+    exact analytical gradients). When ``overlap_lag(horizon_days) == 1`` or no
+    member has overlapping months, reduces identically to IID
+    (``overlap_corr == 0``). ``between_member_variance_detected`` is False when
+    the maximum is at tau^2 = 0: members cannot be told apart and no spread is
+    fabricated. Raises ValueError when the data cannot identify the variances.
     """
     x = units["y"].to_numpy(dtype=float)
     k = units["k"].to_numpy(dtype=float)
@@ -1096,14 +1242,16 @@ def estimate_hyperparameters(units: pd.DataFrame, horizon_days: int = HORIZON_DA
         raise ValueError("no finite member-month units")
     member, people = pd.factorize(units["person_id"])
     month_ord = _unit_month_ordinals(units)
+    within_ss = units["within_ss"].to_numpy(dtype=float)
     return _estimate_hyperparameters_arrays(
         x,
         k,
         member,
         len(people),
-        float(units["within_ss"].sum()),
+        float(within_ss.sum()),
         month_ord=month_ord,
         horizon_days=horizon_days,
+        within_ss=within_ss,
     )
 
 
@@ -1119,8 +1267,9 @@ def member_posteriors(units: pd.DataFrame, hyper: dict) -> pd.DataFrame:
     k = units["k"].to_numpy(dtype=float)
     person_codes, people = pd.factorize(units["person_id"], sort=True)
     month_ord = _unit_month_ordinals(units)
+    within_ss = units["within_ss"].to_numpy(dtype=float) if "within_ss" in units.columns else None
     ybar, shrink, post_mean, post_sd, p_informed, _ = _gls_posteriors_arrays(
-        x, k, month_ord, person_codes, len(people), hyper
+        x, k, month_ord, person_codes, len(people), hyper, within_ss=within_ss
     )
     n_months = np.bincount(person_codes, minlength=len(people))
     n_episodes = np.bincount(

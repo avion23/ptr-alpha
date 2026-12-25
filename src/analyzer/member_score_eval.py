@@ -50,6 +50,7 @@ from analyzer.member_score import (
     WINSOR_QUANTILES,
     _estimate_hyperparameters_arrays,
     _gls_posteriors_arrays,
+    _member_episode_vars,
     _member_months_arrays,
     _month_ordinals,
     _unit_month_ordinals,
@@ -305,12 +306,17 @@ def walk_forward(
                 float(within_ss_pm.sum()),
                 month_ord=m_pm,
                 horizon_days=horizon_days,
+                within_ss=within_ss_pm,
             )
         except ValueError:
             continue
         month_var = hyper["month_var"]
         episode_var = hyper["episode_var"]
         detected = hyper["between_member_variance_detected"]
+        ep_var_by_code = np.full(n_people_total, float(episode_var), dtype=np.float64)
+        ep_var_by_code[unique_persons] = _member_episode_vars(
+            within_ss_pm, k_pm.astype(np.float64), member_idx, len(unique_persons), hyper
+        )
 
         _, _, post_mean_sub, post_sd_sub, _, _ = _gls_posteriors_arrays(
             y_pm,
@@ -319,6 +325,7 @@ def walk_forward(
             member_idx,
             len(unique_persons),
             hyper,
+            within_ss=within_ss_pm,
         )
 
         # Lookup array indexed by ok_person_code; NaN marks unscored members.
@@ -345,7 +352,7 @@ def walk_forward(
                             "x_score": scores_b[scored_mask],
                             "y": y_b[scored_mask],
                             "precision": 1.0
-                            / (month_var + episode_var / k_b[scored_mask].astype(np.float64)),
+                            / (month_var + ep_var_by_code[p_b[scored_mask]] / k_b[scored_mask].astype(np.float64)),
                         }
                     )
                 )
@@ -411,7 +418,7 @@ def walk_forward(
                                 "x_score": scores_f[scored_mask],
                                 "y": y_f[scored_mask],
                                 "precision": 1.0
-                                / (month_var + episode_var / k_f[scored_mask].astype(np.float64)),
+                                / (month_var + ep_var_by_code[p_f[scored_mask]] / k_f[scored_mask].astype(np.float64)),
                             }
                         )
                     )
@@ -465,10 +472,20 @@ def split_half(
     hyper = estimate_hyperparameters(units, horizon_days=horizon_days)
     c1 = hyper["overlap_corr"]
     tau2 = hyper["tau2"]
+    units = units.assign(month_ord=_unit_month_ordinals(units)).sort_values(
+        ["person_id", "month_ord"], kind="stable"
+    )
+    p_codes, p_unique = pd.factorize(units["person_id"], sort=True)
+    member_ep_var = _member_episode_vars(
+        units["within_ss"].to_numpy(dtype=float),
+        units["k"].to_numpy(dtype=float),
+        p_codes,
+        len(p_unique),
+        hyper,
+    )
     units = units.assign(
-        month_ord=_unit_month_ordinals(units),
-        sd=np.sqrt(hyper["month_var"] + hyper["episode_var"] / units["k"]),
-    ).sort_values(["person_id", "month_ord"], kind="stable")
+        sd=np.sqrt(hyper["month_var"] + member_ep_var[p_codes] / units["k"].to_numpy(dtype=float)),
+    )
     first, second, implied = [], [], []
     dropped_by_purge = 0
     for _, member in units.groupby("person_id"):
@@ -507,6 +524,8 @@ def split_half(
         "tau2": tau2,
         "month_var": hyper["month_var"],
         "episode_var": hyper["episode_var"],
+        "pooled_episode_var": hyper.get("pooled_episode_var", hyper["episode_var"]),
+        "episode_var_df": hyper.get("episode_var_df", math.inf),
         "overlap_corr": c1,
         "overlap_lag": lag,
     }

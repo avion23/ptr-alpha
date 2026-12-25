@@ -1195,3 +1195,51 @@ def test_refresh_main_post_merge_fallback_escalates_full_refetch_tickers(tmp_pat
         ).fetchone()[0]
         assert max_d == date(2024, 1, 12)
     assert unmerged_keys(temp_db, canon_db, ["AAPL", "SPY"]) == 0
+
+
+def test_fetch_provider_dividends_retries_rate_limit():
+    from analyzer.price_source import _fetch_provider_dividends
+
+    ex_date = pd.Timestamp("2026-12-18")
+    attempts = 0
+
+    def flaky_ticker(symbol):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError("Too Many Requests. Rate limited. Try after a while.")
+        return SimpleNamespace(actions=pd.DataFrame({"Dividends": [2.337]}, index=[ex_date]))
+
+    sleeps = []
+    with (
+        patch("analyzer.price_source.yf.Ticker", side_effect=flaky_ticker),
+        patch("analyzer.price_source.time.sleep", side_effect=sleeps.append),
+    ):
+        rows = _fetch_provider_dividends("SPY", ("SPY",), sleep_s=0.05)
+
+    assert attempts == 3
+    assert sleeps == [0.5, 1.5, 0.05]
+    assert rows == [{"ticker": "SPY", "ex_date": date(2026, 12, 18), "cash_amount": 2.337}]
+
+
+def test_benchmark_comparability_warning_flags_unknown_etfs():
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE price_generation_state (ticker VARCHAR, comparability VARCHAR)"
+        )
+        con.executemany(
+            "INSERT INTO price_generation_state VALUES (?, ?)",
+            [("SPY", "comparable"), ("XLK", "comparable"), ("AAPL", "unknown")],
+        )
+        clean = {c.name: c for c in data_health_warnings(con)}
+        assert clean["prices.benchmark_comparability"].ok
+
+        con.execute("UPDATE price_generation_state SET comparability = 'unknown' WHERE ticker = 'XLK'")
+        con.execute("UPDATE price_generation_state SET comparability = 'unknown' WHERE ticker = 'SPY'")
+        flagged = {c.name: c for c in data_health_warnings(con)}
+        check = flagged["prices.benchmark_comparability"]
+        assert not check.ok
+        assert "SPY(unknown)" in check.detail and "XLK(unknown)" in check.detail
+    finally:
+        con.close()

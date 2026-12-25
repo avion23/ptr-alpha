@@ -476,11 +476,32 @@ def _ocr_member_disagreement_check(conn) -> FreshnessCheck:
     )
 
 
+def _benchmark_comparability_check(conn) -> FreshnessCheck:
+    name = "prices.benchmark_comparability"
+    state_cols = _table_columns(conn, "price_generation_state")
+    if not {"ticker", "comparability"}.issubset(state_cols):
+        return FreshnessCheck(name, "0 (price store absent)", True)
+    from analyzer.sectors import SECTOR_ETFS
+
+    benchmarks = sorted({"SPY"} | set(SECTOR_ETFS))
+    rows = conn.execute(
+        "SELECT ticker, comparability FROM price_generation_state "
+        "WHERE ticker IN (SELECT UNNEST(?)) AND comparability != ? "
+        "ORDER BY ticker",
+        [benchmarks, Comparability.COMPARABLE.value],
+    ).fetchall()
+    if not rows:
+        return FreshnessCheck(name, f"all stored benchmarks comparable ({len(benchmarks)} tracked)", True)
+    bad = ", ".join(f"{t}({c})" for t, c in rows)
+    return FreshnessCheck(name, f"{len(rows)} benchmark ETF(s) not comparable: {bad}", False)
+
+
 def data_health_warnings(conn) -> list[FreshnessCheck]:
     """Non-suppressing data-health checks for prices, dividends, dates, and OCR."""
     return [
         _guard("prices.null_adjustment_factors", lambda: _null_adjustment_factor_check(conn)),
         _guard("prices.single_day_served", lambda: _single_day_served_check(conn)),
+        _guard("prices.benchmark_comparability", lambda: _benchmark_comparability_check(conn)),
         _guard("prices.extreme_raw_jumps", lambda: _extreme_raw_jump_check(conn)),
         _guard("dividends.anomalies", lambda: _dividend_anomaly_check(conn)),
         _guard("transactions.non_trading_day", lambda: _non_trading_day_tx_check(conn)),

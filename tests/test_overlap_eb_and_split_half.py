@@ -425,3 +425,324 @@ def test_stock_signal_same_member_buy_and_sell_cancels_edge_var():
     # hi cancels on MIX, leaving only other's variance.
     assert sig.loc["MIX", "edge"] == pytest.approx(1.0)
     assert sig.loc["MIX", "edge_sd"] == pytest.approx(0.4)
+
+
+def _make_heteroscedastic_ma_episodes(
+    *,
+    sigmas: np.ndarray,
+    ks: np.ndarray,
+    n_months: int,
+    tau: float,
+    shock_sd: float,
+    lag: int,
+    seed: int,
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    n_persons = len(sigmas)
+    months = pd.date_range("2016-01-01", periods=n_months, freq="MS")
+    theta = rng.normal(0.0, tau, n_persons)
+    scale = shock_sd / np.sqrt(lag)
+    rows = []
+    for i in range(n_persons):
+        innov = rng.normal(0.0, scale, n_months + lag - 1)
+        sig = float(sigmas[i])
+        k_i = int(ks[i])
+        for m, start in enumerate(months):
+            shock = float(innov[m : m + lag].sum())
+            tx = start + pd.Timedelta(days=9)
+            noise = rng.normal(0.0, sig, k_i)
+            for j in range(k_i):
+                rows.append(
+                    {
+                        "person_id": f"P{i:04d}",
+                        "ticker": f"T{i}_{m}_{j}",
+                        "transaction_date": tx,
+                        "disclosure_date": tx + pd.Timedelta(days=30),
+                        "q1": float(theta[i] + shock + noise[j]),
+                        "q1_exit": tx + pd.Timedelta(days=HORIZON_DAYS),
+                        "q1_terminal_exit": pd.NaT,
+                        "benchmark": "SPY",
+                        "benchmark_fallback": False,
+                        "q1_status": ReturnStatus.OK.value,
+                        "q1_entry_close": 100.0,
+                        "side": 1,
+                        "option": False,
+                        "scanned": False,
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_inv_chi2_eb_gradient_and_homoscedastic_limit():
+    import math
+    from scipy.special import gammaln, polygamma
+    from analyzer.member_score import _estimate_episode_var_eb
+
+    rng = np.random.default_rng(17)
+    true_var = (8.0 * 324.0) / rng.chisquare(df=8.0, size=120)
+    df_m = rng.integers(1, 30, size=120).astype(float)
+    wss_m = np.array([rng.chisquare(df=d) * v for d, v in zip(df_m, true_var)])
+    ss = wss_m
+    b = 0.5 * df_m
+
+    def obj(u):
+        d_nu = math.exp(float(u[0]))
+        nu0 = 2.0 + d_nu
+        s0 = math.exp(float(u[1]))
+        a = 0.5 * nu0
+        c = nu0 * s0
+        denom = c + ss
+        ll = float((gammaln(a + b) - gammaln(a) + a * math.log(c) - (a + b) * np.log(denom)).sum())
+        d_ll_nu0 = float(
+            (0.5 * (polygamma(0, a + b) - polygamma(0, a) + math.log(c) + 1.0 - np.log(denom))
+             - (a + b) * s0 / denom).sum()
+        )
+        d_ll_s0 = float((a / s0 - (a + b) * nu0 / denom).sum())
+        return -ll, np.array([-d_ll_nu0 * d_nu, -d_ll_s0 * s0])
+
+    u0 = np.array([math.log(6.0), math.log(324.0)])
+    _, grad = obj(u0)
+    eps = 1e-6
+    fd = np.array([
+        (obj(u0 + [eps, 0.0])[0] - obj(u0 - [eps, 0.0])[0]) / (2.0 * eps),
+        (obj(u0 + [0.0, eps])[0] - obj(u0 - [0.0, eps])[0]) / (2.0 * eps),
+    ])
+    np.testing.assert_allclose(grad, fd, rtol=1e-6, atol=1e-7)
+
+    # Fewer than 3 positive-df members -> exact fallback to pooled variance and nu0 = inf.
+    k_small = np.array([2.0, 2.0, 1.0, 1.0])
+    m_small = np.array([0, 1, 2, 3])
+    wss_small = np.array([100.0, 400.0, 0.0, 0.0])
+    pmv, pvar, nu0 = _estimate_episode_var_eb(wss_small, k_small, m_small, 4)
+    assert math.isinf(nu0)
+    assert pmv == pytest.approx(pvar) == pytest.approx(250.0)
+
+    # Strictly homoscedastic SS/df ratios -> exact fallback to pooled variance.
+    k_hom = np.full(40, 10.0)
+    m_hom = np.arange(40)
+    wss_hom = np.full(40, 9.0 * 400.0)
+    pmv_h, pvar_h, nu0_h = _estimate_episode_var_eb(wss_hom, k_hom, m_hom, 40)
+    assert math.isinf(nu0_h)
+    assert pmv_h == pytest.approx(400.0) and pvar_h == pytest.approx(400.0)
+
+    # Hand-built hyper lacking episode_var_df reduces to pooled member_posteriors identically.
+    units = pd.DataFrame(
+        [
+            {"person_id": "A", "month": pd.Period("2020-01", "M"), "y": 2.0, "k": 2, "n_episodes": 2, "within_ss": 800.0},
+            {"person_id": "A", "month": pd.Period("2020-02", "M"), "y": -1.0, "k": 3, "n_episodes": 3, "within_ss": 1200.0},
+            {"person_id": "B", "month": pd.Period("2020-01", "M"), "y": 0.5, "k": 2, "n_episodes": 2, "within_ss": 50.0},
+            {"person_id": "B", "month": pd.Period("2020-08", "M"), "y": 1.5, "k": 1, "n_episodes": 1, "within_ss": 0.0},
+        ]
+    )
+    hyper_legacy = {
+        "mu": 0.2,
+        "tau2": 4.0,
+        "month_var": 9.0,
+        "episode_var": 400.0,
+        "overlap_corr": 0.35,
+        "overlap_lag": 6,
+        "between_member_variance_detected": True,
+    }
+    _, ref_posts = _naive_gls_nll_and_posteriors(units, (0.2, 4.0, 9.0, 0.35), 400.0, 6)
+    got = member_posteriors(units, hyper_legacy)
+    for pid, (ybar, shrink, pmean, psd) in ref_posts.items():
+        assert got.loc[pid, "ybar"] == pytest.approx(ybar, rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "shrink"] == pytest.approx(shrink, rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "posterior_mean"] == pytest.approx(pmean, rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "posterior_sd"] == pytest.approx(psd, rel=1e-10, abs=1e-10)
+
+
+def test_inv_chi2_eb_resists_mega_churner_leverage_and_recovers_heteroscedastic_truth():
+    from analyzer.member_score import _member_episode_vars
+
+    rng = np.random.default_rng(2026)
+    n_normal = 150
+    sig_true = np.sqrt((8.0 * 225.0) / rng.chisquare(df=8.0, size=3 + n_normal))
+    sig_true[:3] = 45.0  # 3 mega-churners supplying >75% of within_df
+    ks = np.full(3 + n_normal, 2, dtype=int)
+    ks[:3] = 80
+    # Build sufficient stats directly to keep test fast while testing real df skew.
+    df_m = np.where(np.arange(3 + n_normal) < 3, 36.0 * (ks - 1.0), 18.0 * (ks - 1.0))
+    assert float(df_m[:3].sum() / df_m.sum()) > 0.75
+    wss_m = np.array([rng.chisquare(df=d) * (s ** 2) for d, s in zip(df_m, sig_true)])
+    rows = []
+    for i in range(len(sig_true)):
+        # Split each member across 2 months so estimate_hyperparameters has n_units > n_persons.
+        half_df = int(df_m[i]) // 2
+        other_df = int(df_m[i]) - half_df
+        rows.append(
+            {
+                "person_id": f"P{i:04d}",
+                "month": pd.Period("2020-01", "M"),
+                "y": float(rng.normal(0.0, 5.0)),
+                "k": half_df + 1,
+                "n_episodes": half_df + 1,
+                "within_ss": float(wss_m[i]) * (half_df / df_m[i]),
+            }
+        )
+        rows.append(
+            {
+                "person_id": f"P{i:04d}",
+                "month": pd.Period("2020-02", "M"),
+                "y": float(rng.normal(0.0, 5.0)),
+                "k": other_df + 1,
+                "n_episodes": other_df + 1,
+                "within_ss": float(wss_m[i]) * (other_df / df_m[i]),
+            }
+        )
+    units = pd.DataFrame(rows)
+    hyper = estimate_hyperparameters(units, horizon_days=30)
+    pooled_sd = hyper["pooled_episode_var"] ** 0.5
+    prior_sd = hyper["episode_var"] ** 0.5
+    assert pooled_sd > 38.0
+    assert prior_sd < 24.0
+    assert np.isfinite(hyper["episode_var_df"])
+
+    p_codes, p_idx = pd.factorize(units["person_id"], sort=True)
+    eb_var = _member_episode_vars(
+        units["within_ss"].to_numpy(dtype=float),
+        units["k"].to_numpy(dtype=float),
+        p_codes,
+        len(p_idx),
+        hyper,
+    )
+    true_var = sig_true ** 2
+    rmse_eb = float(np.sqrt(np.mean((np.log(eb_var) - np.log(true_var)) ** 2)))
+    rmse_pool = float(np.sqrt(np.mean((np.log(hyper["pooled_episode_var"]) - np.log(true_var)) ** 2)))
+    assert rmse_eb < 0.5 * rmse_pool
+
+
+def test_gls_heteroscedastic_eb_matches_dense_per_member_reference_and_finite_diff():
+    from analyzer.member_score import _estimate_episode_var_eb, _member_episode_vars
+
+    rng = np.random.default_rng(33)
+    rows = []
+    for pid, offsets, wss_scale in (
+        ("A", [0, 1, 2, 4, 12, 13], 1600.0),
+        ("B", [0, 6, 12], 36.0),
+        ("C", [3], 0.0),
+        ("D", [0, 2, 3, 5, 6, 7], 400.0),
+        ("E", [1, 2, 3, 4], 9.0),
+        ("F", [0, 1, 4, 5, 9], 2500.0),
+    ):
+        for off in offsets:
+            k_val = 1 if wss_scale == 0.0 else int(rng.integers(2, 6))
+            wss_val = 0.0 if k_val == 1 else float((k_val - 1) * wss_scale)
+            rows.append(
+                {
+                    "person_id": pid,
+                    "month": pd.Period("2020-01", "M") + off,
+                    "y": float(rng.normal(0.5, 6.0)),
+                    "k": k_val,
+                    "n_episodes": k_val,
+                    "within_ss": wss_val,
+                }
+            )
+    units = pd.DataFrame(rows)
+    x = units["y"].to_numpy(dtype=float)
+    k = units["k"].to_numpy(dtype=float)
+    wss = units["within_ss"].to_numpy(dtype=float)
+    member, people = pd.factorize(units["person_id"], sort=True)
+    month_ord = _unit_month_ordinals(units)
+    pmv, pvar, nu0 = _estimate_episode_var_eb(wss, k, member, len(people))
+    assert np.isfinite(nu0) and nu0 > 2.0
+    hyper = {
+        "mu": 0.3,
+        "tau2": 5.0,
+        "month_var": 8.0,
+        "episode_var": pmv,
+        "pooled_episode_var": pvar,
+        "episode_var_df": nu0,
+        "overlap_corr": 0.4,
+        "overlap_lag": 6,
+        "between_member_variance_detected": True,
+    }
+    member_ep = _member_episode_vars(wss, k, member, len(people), hyper)
+    unit_ep = member_ep[member]
+    gls_data = _build_gls_batches(x, k, month_ord, member, len(people), 6, unit_episode_var=unit_ep)
+    params = np.array([0.3, 5.0, 8.0, 0.4])
+    nll, grad = _gls_negative_log_likelihood_and_grad(params, gls_data, pmv)
+
+    eps = 1e-5
+    fd = np.zeros(4)
+    for i in range(4):
+        step = np.zeros(4)
+        step[i] = eps
+        fd[i] = (
+            _gls_evaluate(params + step, gls_data, pmv, need_grad=False)[0]
+            - _gls_evaluate(params - step, gls_data, pmv, need_grad=False)[0]
+        ) / (2.0 * eps)
+    np.testing.assert_allclose(grad, fd, rtol=1e-6, atol=1e-7)
+
+    # Dense per-member covariance oracle
+    ref_nll = 0.0
+    got = member_posteriors(units, hyper)
+    for pid_idx, pid in enumerate(people):
+        g = units.loc[units["person_id"] == pid]
+        m = _unit_month_ordinals(g)
+        y_i = g["y"].to_numpy(dtype=float)
+        k_i = g["k"].to_numpy(dtype=float)
+        sd_i = np.sqrt(8.0 + member_ep[pid_idx] / k_i)
+        r_mat = _scaled_bartlett_cov(m, sd_i, 0.4, 6)
+        ones = np.ones(len(y_i))
+        sigma = 5.0 * np.outer(ones, ones) + r_mat
+        _, logdet = np.linalg.slogdet(sigma)
+        resid = y_i - 0.3
+        ref_nll += 0.5 * float(logdet + resid @ np.linalg.solve(sigma, resid))
+        w_i = float(ones @ np.linalg.solve(r_mat, ones))
+        b_i = float(ones @ np.linalg.solve(r_mat, resid))
+        assert got.loc[pid, "ybar"] == pytest.approx(0.3 + b_i / w_i, rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "shrink"] == pytest.approx(5.0 * w_i / (1.0 + 5.0 * w_i), rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "posterior_mean"] == pytest.approx(0.3 + 5.0 * b_i / (1.0 + 5.0 * w_i), rel=1e-10, abs=1e-10)
+        assert got.loc[pid, "posterior_sd"] == pytest.approx(np.sqrt(5.0 / (1.0 + 5.0 * w_i)), rel=1e-10, abs=1e-10)
+    assert nll == pytest.approx(ref_nll, rel=1e-10, abs=1e-10)
+
+
+def test_heteroscedastic_eb_preserves_positive_and_null_controls_under_overlap():
+    rng = np.random.default_rng(51)
+    sigmas = np.sqrt((8.0 * 144.0) / rng.chisquare(df=8.0, size=200))
+    ks = np.full(200, 4, dtype=int)
+    pos_eps = _make_heteroscedastic_ma_episodes(
+        sigmas=sigmas, ks=ks, n_months=24, tau=3.0, shock_sd=3.0, lag=6, seed=11
+    )
+    _, pos_hyper = fit_model(pos_eps, "2030-01-01", horizon_days=180)
+    assert pos_hyper["between_member_variance_detected"]
+    assert np.isfinite(pos_hyper["episode_var_df"])
+    assert pos_hyper["tau2"] ** 0.5 == pytest.approx(3.0, abs=0.8)
+
+    null_eps = _make_heteroscedastic_ma_episodes(
+        sigmas=sigmas, ks=ks, n_months=24, tau=0.0, shock_sd=3.0, lag=6, seed=12
+    )
+    _, null_hyper = fit_model(null_eps, "2030-01-01", horizon_days=180)
+    assert null_hyper["tau2"] ** 0.5 < 0.8
+
+
+def test_walk_forward_strict_causality_with_per_member_episode_var():
+    from analyzer.member_score_eval import walk_forward
+
+    rng = np.random.default_rng(88)
+    sigmas = np.sqrt((8.0 * 144.0) / rng.chisquare(df=8.0, size=35))
+    ks = np.full(35, 3, dtype=int)
+    episodes = _make_heteroscedastic_ma_episodes(
+        sigmas=sigmas, ks=ks, n_months=20, tau=3.5, shock_sd=3.0, lag=6, seed=88
+    )
+    episodes["q2"] = episodes["q1"] * 0.8
+    base = walk_forward(episodes, horizon_days=180, log_extreme_warnings=False)
+
+    cutoff = pd.Period("2017-02", "M")
+    t_cut = cutoff.start_time
+    perturbed = episodes.copy()
+    future = np.maximum(perturbed["disclosure_date"], perturbed["q1_exit"]) >= t_cut
+    # Perturb both q1 mean (+9999%) and within_ss dispersion (alternating signs per ticker).
+    signs = np.where(np.arange(len(perturbed)) % 2 == 0, 1.0, -1.0)
+    perturbed.loc[future, "q1"] = perturbed.loc[future, "q1"] + 9999.0 * signs[future]
+    after = walk_forward(perturbed, horizon_days=180, log_extreme_warnings=False)
+
+    for key, cols in (
+        ("members", ["month", "person_id", "x_score", "precision"]),
+        ("followers", ["month", "person_id", "x_score", "precision"]),
+        ("stocks", ["month", "ticker", "x"]),
+    ):
+        b_df = base[key].loc[base[key]["month"] <= cutoff, cols].reset_index(drop=True)
+        a_df = after[key].loc[after[key]["month"] <= cutoff, cols].reset_index(drop=True)
+        pd.testing.assert_frame_equal(b_df, a_df, check_exact=True)

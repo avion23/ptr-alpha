@@ -2502,29 +2502,47 @@ def _as_frame(value: object) -> pd.DataFrame:
     return value
 
 
+def _is_dividend_rate_limit(exc: BaseException) -> bool:
+    msg = str(exc)
+    name = type(exc).__name__
+    return (
+        "Too Many Requests" in msg
+        or "429" in msg
+        or "Rate limit" in msg
+        or "RateLimit" in name
+    )
+
+
 def _fetch_provider_dividends(
     provider: str, aliases: tuple[str, ...], sleep_s: float
 ) -> list[dict]:
     rows: list[dict] = []
-    try:
-        actions = yf.Ticker(provider).actions
-        if actions is not None and not actions.empty and "Dividends" in actions.columns:
-            pays = actions.loc[actions["Dividends"].fillna(0) > 0, "Dividends"]
-            for ex_date, cash in pays.items():
-                day = pd.to_datetime(ex_date, errors="coerce")
-                amount = float(cash)
-                if pd.isna(day) or not math.isfinite(amount) or amount <= 0:
-                    continue
-                rows.extend(
-                    {
-                        "ticker": alias,
-                        "ex_date": day.date(),
-                        "cash_amount": amount,
-                    }
-                    for alias in aliases
-                )
-    except Exception as exc:  # noqa: BLE001 - per-ticker fetch isolation
-        logger.warning("Dividend fetch failed for %s: %s", provider, exc)
+    backoffs = (0.5, 1.5)
+    for attempt in range(len(backoffs) + 1):
+        try:
+            actions = yf.Ticker(provider).actions
+            if actions is not None and not actions.empty and "Dividends" in actions.columns:
+                pays = actions.loc[actions["Dividends"].fillna(0) > 0, "Dividends"]
+                for ex_date, cash in pays.items():
+                    day = pd.to_datetime(ex_date, errors="coerce")
+                    amount = float(cash)
+                    if pd.isna(day) or not math.isfinite(amount) or amount <= 0:
+                        continue
+                    rows.extend(
+                        {
+                            "ticker": alias,
+                            "ex_date": day.date(),
+                            "cash_amount": amount,
+                        }
+                        for alias in aliases
+                    )
+            break
+        except Exception as exc:  # noqa: BLE001 - per-ticker fetch isolation
+            if attempt < len(backoffs) and _is_dividend_rate_limit(exc):
+                time.sleep(backoffs[attempt])
+                continue
+            logger.warning("Dividend fetch failed for %s: %s", provider, exc)
+            break
     if sleep_s > 0:
         time.sleep(sleep_s)
     return rows

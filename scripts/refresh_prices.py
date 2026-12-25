@@ -73,7 +73,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_PRICE_START = date(2014, 1, 1)
 DEFAULT_MAX_STALENESS_DAYS = 30
 DEFAULT_DOWNLOAD_BATCH_SIZE = 150
-DIVIDEND_FETCH_WORKERS = 8
+DIVIDEND_FETCH_WORKERS = 2
 
 # Non-equity identifiers rejected by the canonical transaction validation
 # matrix (source_refresh_validation.validate_ticker_origin_matrix) must not request prices.
@@ -639,19 +639,25 @@ def refresh_prices(
             incremental_candidates = [
                 t for t, (smin, _) in served_bounds.items() if smin < start
             ]
+            benchmarks = {BENCHMARK_TICKER} | set(SECTOR_ETFS)
             candidates = sorted(
                 set(_recent_active_tickers(source_db, start, end))
                 | set(incremental_candidates)
+                | benchmarks
             )
-            dividend_tickers = _shifted_or_new_dividend_tickers(
+            shifted_or_new = _shifted_or_new_dividend_tickers(
                 db.conn, ref_db, candidates
             )
+            # Fetch benchmark ETFs first so rate limits on tail symbols cannot starve benchmarks.
+            dividend_tickers = sorted(benchmarks) + [
+                t for t in shifted_or_new if t not in benchmarks
+            ]
             if dividend_tickers:
                 dividend_events = upsert_dividends(
                     db,
                     fetch_dividend_events(
                         dividend_tickers,
-                        sleep_s=0.0,
+                        sleep_s=0.05,
                         max_workers=DIVIDEND_FETCH_WORKERS,
                     ),
                 )

@@ -10,7 +10,12 @@ import pytest
 from analyzer import asset_ticker_map
 from analyzer.issuer_resolution import IssuerCatalog, IssuerNameResolver, company_key, description_class
 from analyzer.listings import listed_securities
-from analyzer.member_names import MemberResolver, PersonResolution
+from analyzer.member_names import (
+    MemberResolver,
+    PersonResolution,
+    same_actor_identity,
+    same_member_identity,
+)
 from analyzer.member_score_data import load_roster
 from analyzer.models import Chamber, TickerOrigin
 from analyzer.name_directory import NameDirectory, name_tokens
@@ -372,3 +377,13 @@ def test_member_resolver_explicit_aliases_and_non_member_candidate():
         day=date(2020, 6, 1),
     )
     assert henriquez == PersonResolution(None, "non_member_candidate")
+
+    mcbath = resolver.resolve(
+        "Lucia Kay Ms McBath",
+        source="house_pdf",
+        chamber=Chamber.HOUSE.value,
+        day=date(2026, 12, 22),
+    )
+    assert mcbath == PersonResolution("M001208", "bioguide_service_match")
+    assert same_member_identity("Lucia Kay Ms McBath", "Lucy McBath")
+    assert same_actor_identity("congress:LUCIA KAY MCBATH", "congress:LUCY MCBATH")

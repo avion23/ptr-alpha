@@ -1243,3 +1243,96 @@ def test_benchmark_comparability_warning_flags_unknown_etfs():
         assert "SPY(unknown)" in check.detail and "XLK(unknown)" in check.detail
     finally:
         con.close()
+
+
+def test_merge_generation_extension_uses_factor_scale_no_artificial_step():
+    # Late-print OTC quote noise (+0.5%) on the last shared session (2026-12-17)
+    # shifts close scale to 1.005 while factor scale remains exactly 1.0.
+    served_dates = pd.DatetimeIndex(["2026-12-15", "2026-12-16", "2026-12-17"])
+    incoming_dates = pd.DatetimeIndex(
+        ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21"]
+    )
+    served = ServedGeneration(
+        "served-otc",
+        PRICE_BASIS,
+        Comparability.COMPARABLE,
+        pd.DataFrame(
+            {"close": [100.0, 99.0, 98.49], "adjustment_factor": [1.0, 1.0, 1.0]},
+            index=served_dates,
+        ),
+    )
+    incoming = pd.DataFrame(
+        {
+            "close": [100.0, 99.0, 98.0, 98.2, 98.5],
+            "adjustment_factor": [1.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        index=incoming_dates,
+    )
+    merge = merge_generation("BAYRY", served, "g-inc", incoming)
+    assert merge.action is MergeAction.EXTENDED
+    _, _, ext_closes, ext_factors = merge.extension
+    assert np.allclose(ext_factors.to_numpy(), 1.0, atol=1e-12)
+    combined = pd.concat(
+        [
+            served.frame.reset_index().rename(columns={"index": "date"}),
+            pd.DataFrame(
+                {
+                    "date": ext_closes.index,
+                    "close": ext_closes.to_numpy(),
+                    "adjustment_factor": ext_factors.to_numpy(),
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    no_divs = pd.DataFrame(columns=["ex_date", "cash_amount"])
+    cert = certify_adjusted_price_generations({"served-otc": combined}, no_divs, min_rows=2)
+    assert cert["certified"], cert["reason"]
+
+
+def test_merge_generation_self_heals_comparable_served_with_backfilled_dividend_break(caplog):
+    full_dates = pd.DatetimeIndex(
+        ["2025-10-27", "2025-10-28", "2025-10-29", "2025-10-30", "2025-10-31", "2025-11-03"]
+    )
+    ext_dates = full_dates.append(pd.DatetimeIndex(["2025-11-04"]))
+    # Served generation missed a 1.00 dividend on 2025-10-30 (raw prior close 110.0 -> ~0.91% step,
+    # within the 2% path tolerance but failing the 0.1% dividend-step check).
+    served_raw = np.array([109.0, 110.0, 110.0, 108.5, 109.0, 109.5])
+    served = ServedGeneration(
+        "served-stale",
+        PRICE_BASIS,
+        Comparability.COMPARABLE,
+        pd.DataFrame(
+            {"close": served_raw, "adjustment_factor": np.ones(len(served_raw))},
+            index=full_dates,
+        ),
+    )
+    divs = pd.DataFrame({"ex_date": [pd.Timestamp("2025-10-30")], "cash_amount": [1.0]})
+
+    # Exact dividend factor step on 2025-10-30: factor rises by 1 / (1 - 1.0 / 110.0)
+    full_raw = np.array([109.0, 110.0, 110.0, 108.5, 109.0, 109.5, 110.0])
+    step = 1.0 / (1.0 - 1.0 / 110.0)
+    inc_factors = np.array([1.0, 1.0, 1.0, step, step, step, step])
+    incoming_full = pd.DataFrame(
+        {"close": full_raw * inc_factors, "adjustment_factor": inc_factors},
+        index=ext_dates,
+    )
+
+    # Incremental slice (starts after served_min) must request a full-history re-fetch, not truncate.
+    inc_slice = incoming_full.iloc[2:]
+    rej = merge_generation("BMO", served, "g-slice", inc_slice, dividends=divs)
+    assert rej.action is MergeAction.REJECTED
+    assert rej.requires_full_refetch is True
+
+    # Full-history valid incoming promotes over the broken served generation.
+    with caplog.at_level("WARNING"):
+        promoted = merge_generation("BMO", served, "g-full", incoming_full, dividends=divs)
+    assert promoted.action is MergeAction.PROMOTED
+    assert promoted.state[:4] == ("BMO", "g-full", Comparability.COMPARABLE, None)
+    assert "promoted valid adjusted fetch over invalid served generation" in caplog.text
+    cert = certify_adjusted_price_generations(
+        {"g-full": incoming_full.reset_index().rename(columns={"index": "date"})},
+        divs,
+        min_rows=2,
+    )
+    assert cert["certified"], cert["reason"]

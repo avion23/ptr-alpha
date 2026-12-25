@@ -167,6 +167,7 @@ _NICKNAMES = {
     "jeff": "jeffrey", "greg": "gregory", "ron": "ronald", "ken": "kenneth",
     "larry": "lawrence", "rick": "richard", "chuck": "charles", "ro": "rohit",
     "hal": "harold", "dick": "richard", "ned": "edward", "ted": "theodore",
+    "lucy": "lucia",
 }
 
 
@@ -417,6 +418,7 @@ def chamber_scoped_member_key(name: str, chamber: str) -> str:
 _EXPLICIT_MEMBER_BIOGUIDE_ALIASES: dict[str, str] = {
     "ASHLEY HINSON ARENHOLZ": "H001091",  # Ashley Elizabeth Hinson (IA)
     "JOHN THOMAS GRAVES": "G000560",  # Tom Graves (GA)
+    "LUCIA KAY MCBATH": "M001208",  # Lucy McBath (GA)
 }
 
 # Verified non-member candidates who filed disclosures but never served in

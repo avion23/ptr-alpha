@@ -145,6 +145,7 @@ class PathAgreement:
     max_close_error: float | None
     max_factor_error: float | None
     reason: str
+    factor_scale: float | None = None  # old factor / new factor at the last shared session
 
 
 def adjusted_paths_agree(old: pd.DataFrame, new: pd.DataFrame) -> PathAgreement:
@@ -182,6 +183,7 @@ def adjusted_paths_agree(old: pd.DataFrame, new: pd.DataFrame) -> PathAgreement:
         max_close_error=close["max_normalized_error"],
         max_factor_error=factor["max_normalized_error"],
         reason=reason,
+        factor_scale=factor["scale"],
     )
 
 
@@ -1398,6 +1400,36 @@ def _spanned_dividend_ex_dates(
     return sorted({ts.date() for ts in ex_dates.loc[mask]})
 
 
+def _clean_dividend_actions(dividends: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Return deduplicated positive finite ``(ex_date, cash_amount)`` rows, or None."""
+    if (
+        dividends is None
+        or dividends.empty
+        or not {"ex_date", "cash_amount"}.issubset(dividends.columns)
+    ):
+        return None
+    actions = dividends[["ex_date", "cash_amount"]].copy()
+    actions["ex_date"] = (
+        pd.to_datetime(actions["ex_date"], errors="coerce")
+        .dt.tz_localize(None)
+        .dt.normalize()
+    )
+    actions["cash_amount"] = pd.to_numeric(actions["cash_amount"], errors="coerce")
+    actions = actions.loc[
+        actions["ex_date"].notna()
+        & np.isfinite(actions["cash_amount"].to_numpy(dtype="float64"))
+        & (actions["cash_amount"] > 0)
+    ]
+    if actions.empty:
+        return None
+    return (
+        actions.groupby("ex_date", as_index=False, sort=True)["cash_amount"]
+        .max()
+        .sort_values("ex_date")
+        .reset_index(drop=True)
+    )
+
+
 def _unadjusted_spanned_dividend_reason(
     incoming: pd.DataFrame,
     dividends: pd.DataFrame | None,
@@ -1498,8 +1530,50 @@ def merge_generation(
         )
 
     agreement = None
+
+    def _rejected(
+        rej_reason: str, *, use_unique_alt: bool, requires_full_refetch: bool = False
+    ) -> GenerationMerge:
+        alt_generation = incoming_generation
+        if use_unique_alt and alt_generation == served.generation:
+            alt_generation = _generation_id(
+                ticker, incoming["close"], incoming["adjustment_factor"], PRICE_BASIS
+            )
+            if alt_generation == served.generation:
+                alt_generation = f"{incoming_generation}:alt"
+        alt_entry = (
+            ticker,
+            alt_generation,
+            incoming["close"],
+            incoming["adjustment_factor"],
+            PRICE_BASIS,
+        )
+        return GenerationMerge(
+            MergeAction.REJECTED,
+            incoming["close"].iloc[0:0],
+            (alt_entry,),
+            None,
+            (ticker, served.generation, served.comparability, alt_generation, rej_reason),
+            agreement,
+            rej_reason,
+            ohlcv=clean_ohlcv,
+            requires_full_refetch=requires_full_refetch,
+        )
+
     match served.comparability:
         case Comparability.UNKNOWN:
+            if (
+                _valid_adjusted_frame(served.frame)
+                and incoming.index.min() > served.frame.index.min()
+            ):
+                return _rejected(
+                    f"unknown served generation ({served.frame.index.min().date()}.."
+                    f"{served.frame.index.max().date()}) requires full-history re-fetch "
+                    f"rather than partial slice ({incoming.index.min().date()}.."
+                    f"{incoming.index.max().date()})",
+                    use_unique_alt=True,
+                    requires_full_refetch=True,
+                )
             return GenerationMerge(
                 MergeAction.PROMOTED,
                 incoming["close"],
@@ -1541,6 +1615,26 @@ def merge_generation(
             )
             if served_issue is None:
                 served_issue = _detect_price_corruption(served.frame)
+            if served_issue is None:
+                clean_divs = _clean_dividend_actions(dividends)
+                if clean_divs is not None:
+                    served_break, _ = _generation_break(
+                        served.generation, served.frame, clean_divs
+                    )
+                    if served_break is not None:
+                        if incoming.index.min() > served.frame.index.min():
+                            return _rejected(
+                                f"served generation has adjustment break ({served_break}) "
+                                f"and incremental fetch ({incoming.index.min().date()}.."
+                                f"{incoming.index.max().date()}) requires a full-history re-fetch",
+                                use_unique_alt=True,
+                                requires_full_refetch=True,
+                            )
+                        incoming_break, _ = _generation_break(
+                            incoming_generation, incoming, clean_divs
+                        )
+                        if incoming_break is None:
+                            served_issue = served_break
             if served_issue is not None:
                 promo_reason = (
                     f"promoted valid adjusted fetch over invalid served generation "
@@ -1597,34 +1691,6 @@ def merge_generation(
                 else "served generation remains comparable; new fetch stored "
                 f"as alternate, not merged: {agreement.reason}"
             )
-    def _rejected(
-        rej_reason: str, *, use_unique_alt: bool, requires_full_refetch: bool = False
-    ) -> GenerationMerge:
-        alt_generation = incoming_generation
-        if use_unique_alt and alt_generation == served.generation:
-            alt_generation = _generation_id(
-                ticker, incoming["close"], incoming["adjustment_factor"], PRICE_BASIS
-            )
-            if alt_generation == served.generation:
-                alt_generation = f"{incoming_generation}:alt"
-        alt_entry = (
-            ticker,
-            alt_generation,
-            incoming["close"],
-            incoming["adjustment_factor"],
-            PRICE_BASIS,
-        )
-        return GenerationMerge(
-            MergeAction.REJECTED,
-            incoming["close"].iloc[0:0],
-            (alt_entry,),
-            None,
-            (ticker, served.generation, served.comparability, alt_generation, rej_reason),
-            agreement,
-            rej_reason,
-            ohlcv=clean_ohlcv,
-            requires_full_refetch=requires_full_refetch,
-        )
 
     if reason is not None:
         return _rejected(reason, use_unique_alt=True)
@@ -1662,8 +1728,15 @@ def merge_generation(
             )
 
     # One constant puts the fetch on the served level; returns are unchanged.
+    # Use factor_scale (not close scale) so single-session OTC quote noise on
+    # the stitch boundary never injects an artificial adjustment-factor step.
+    ext_scale = (
+        agreement.factor_scale
+        if agreement.factor_scale is not None
+        else agreement.scale
+    )
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * agreement.scale
+        scaled = incoming.loc[new_sessions, ["close", "adjustment_factor"]] * ext_scale
     if not _valid_adjusted_frame(scaled, min_rows=1):
         return _rejected(
             "served generation remains comparable; incoming scale produces invalid values",
@@ -1680,11 +1753,11 @@ def merge_generation(
         (ticker, served.generation, scaled["close"], scaled["adjustment_factor"]),
         (
             ticker, served.generation, Comparability.COMPARABLE, None,
-            f"verified adjusted return paths; level scale={agreement.scale:.12g}",
+            f"verified adjusted return paths; level scale={ext_scale:.12g}",
         ),
         agreement,
         None,
-        ohlcv=_scale_ohlcv_extension(clean_ohlcv, new_sessions, agreement.scale),
+        ohlcv=_scale_ohlcv_extension(clean_ohlcv, new_sessions, ext_scale),
     )
 
 
